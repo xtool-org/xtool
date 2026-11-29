@@ -23,6 +23,9 @@ struct PackOperation {
             help: "Xcode scheme to build (overrides xtool.yml)"
         ) var scheme: String?
 
+        @Flag(help: "Let SwiftPM evaluate package manifests without its sandbox when the build runs inside an existing sandbox.")
+        var disablePackageManifestSandbox = false
+
         init() {}
 
         // this is load bearing: synthesized init doesn't work with ArgumentParser
@@ -34,6 +37,7 @@ struct PackOperation {
             self.configuration = configuration
             self.verbose = verbose
             self.scheme = scheme
+            self.disablePackageManifestSandbox = false
         }
     }
 
@@ -58,11 +62,15 @@ struct PackOperation {
 
         await project.tryEnsureLSPConfig()
 
-        var description = try await project.describe(
-            configuration: buildOptions.configuration,
-            triple: triple ?? Self.defaultTriple,
-            scheme: buildOptions.scheme
-        )
+        var description = try await withDependencies {
+            $0.swiftPMPIFDumper.disableManifestSandbox = buildOptions.disablePackageManifestSandbox
+        } operation: {
+            try await project.describe(
+                configuration: buildOptions.configuration,
+                triple: triple ?? Self.defaultTriple,
+                scheme: buildOptions.scheme
+            )
+        }
         description.hotReloadable = hotReloadable
         let coordinator = try await BuildCoordinator(description: description)
         defer { await coordinator.close() }
