@@ -19,9 +19,6 @@ public protocol AnisetteDataProvider: Sendable {
     /// The default implementation returns `nil`.
     var providerID: String? { get }
 
-    /// Whether anisette data is generated locally on this machine rather than by a remote service.
-    var isLocal: Bool { get }
-
     // This is a suggestion and not a requirement.
     func resetProvisioning() async
     func provisioningData() -> ProvisioningData?
@@ -39,7 +36,6 @@ public struct ProvisioningData: Hashable, Codable, Sendable {
 
 extension AnisetteDataProvider {
     public var providerID: String? { nil }
-    public var isLocal: Bool { false }
     public func provisioningData() -> ProvisioningData? { nil }
     public func resetProvisioning() async {}
 }

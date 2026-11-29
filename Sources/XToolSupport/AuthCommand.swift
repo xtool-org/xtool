@@ -77,7 +77,7 @@ struct AuthOperation {
     }
 
     private func logInWithPassword() async throws -> AuthToken {
-        let anisetteNote = d.anisetteDataProvider.isLocal ? """
+        let anisetteNote = d.rawADIProvider.isLocal ? """
           Anisette data is generated locally using Apple's ADI code. The first login
           downloads and verifies the required runtime and Apple files.
           Your credentials are only ever sent to Apple.

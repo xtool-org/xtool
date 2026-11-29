@@ -29,36 +29,6 @@ struct FileLockTests {
         #expect(!overlapped.value)
     }
 
-    @Test func notifiesOnceOnContention() async throws {
-        let tmp = try TemporaryDirectory(name: "file-lock-contention")
-        let url = tmp.url.appendingPathComponent("state.lock")
-
-        let notifications = LockIsolated(0)
-        let acquired = LockIsolated(false)
-
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask {
-                try await withFileLock(at: url) {
-                    acquired.setValue(true)
-                    try await Task.sleep(for: .milliseconds(120))
-                }
-            }
-            while !acquired.value {
-                try await Task.sleep(for: .milliseconds(5))
-            }
-            group.addTask {
-                try await withFileLock(
-                    at: url,
-                    contentionDelay: .milliseconds(30),
-                    onContention: { notifications.withValue { $0 += 1 } },
-                    { /* no-op */ }
-                )
-            }
-            try await group.waitForAll()
-        }
-        #expect(notifications.value == 1)
-    }
-
     @Test func honorsCancellationWhileWaiting() async throws {
         let tmp = try TemporaryDirectory(name: "file-lock-cancel")
         let url = tmp.url.appendingPathComponent("state.lock")

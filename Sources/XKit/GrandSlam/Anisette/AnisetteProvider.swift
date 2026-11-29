@@ -52,10 +52,6 @@ struct AnisetteProvider: RawADIProvider {
         return (result.machineID, result.password)
     }
 
-    func reset() async {
-        await contextCache.removeAll()
-    }
-
     private static func openContext(userID: UUID, state: Data = Data()) async throws -> AnisetteContext {
         @Dependency(\.anisetteConfiguration) var configuration
         do {

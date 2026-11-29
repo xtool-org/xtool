@@ -23,13 +23,6 @@ public protocol RawADIProvider: Sendable {
         routingInfo: inout UInt64,
         provisioningInfo: inout Data
     ) async throws -> (machineID: Data, otp: Data)
-
-    /// Releases any cached in-memory session state (for example after provisioning is reset).
-    func reset() async
-}
-
-extension RawADIProvider {
-    public func reset() async {}
 }
 
 public struct ClientInfoWithUserAgent: Sendable {
@@ -200,26 +193,13 @@ public struct ADIDataProvider: AnisetteDataProvider {
         persistentDirectory.appendingPathComponent("anisette-state.lock")
     }
 
-    private static var supportsLocalProvider: Bool {
-        #if os(macOS) || os(Linux)
-        true
-        #else
-        false
-        #endif
-    }
-
     /// Serializes the read → generate → persist transaction on the stored ADI state.
-    private func withStateLock<T: Sendable>(
-        useFileLock: Bool? = nil,
-        _ operation: @Sendable () async throws -> T
-    ) async throws -> T {
+    private func withStateLock<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
         try await ADIStateGate.shared.run {
             // Local ADI advances the stored state as it issues OTPs, so other xtool
             // processes have to be kept out too. Remote state never changes.
-            guard useFileLock ?? rawProvider.isLocal else { return try await operation() }
-            return try await withFileLock(at: stateLockURL, onContention: {
-                stderrPrint("Waiting for another xtool process to finish generating Anisette data...")
-            }, operation)
+            guard rawProvider.isLocal else { return try await operation() }
+            return try await withFileLock(at: stateLockURL, operation)
         }
     }
 
@@ -406,14 +386,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
         return try await endProvisioning(session: session, identity: identity, cpim: cpim)
     }
 
-    private struct OTPResult: Sendable {
-        let identity: Identity
-        let routingInfo: UInt64
-        let machineID: Data
-        let otp: Data
-    }
-
-    private func requestOTP(identity: Identity, state: State) async throws -> OTPResult {
+    private func requestOTP(identity: Identity, state: State) async throws -> AnisetteData {
         let providerID = rawProvider.providerID
         var routingInfo = state.routingInfo
         var provisioningInfo = state.provisioningInfo
@@ -428,23 +401,28 @@ public struct ADIDataProvider: AnisetteDataProvider {
         if routingInfo != state.routingInfo {
             try storage.setString("\(routingInfo)", forKey: Self.routingInfoKey(for: providerID))
         }
-        return OTPResult(identity: identity, routingInfo: routingInfo, machineID: mid, otp: otp)
+        return AnisetteData(
+            clientTime: Date(),
+            routingInfo: routingInfo,
+            machineID: mid.base64EncodedString(),
+            localUserID: identity.localUserID,
+            oneTimePassword: otp.base64EncodedString(),
+            deviceInfo: try await deviceInfo(for: identity),
+        )
     }
 
     /// Forgets the device for every provider, not only the active one.
     public func resetProvisioning() async {
-        try? await withStateLock(useFileLock: rawProvider.isLocal || Self.supportsLocalProvider) {
+        try? await withStateLock {
             for providerID in knownProviderIDs {
                 try? storage.setData(nil, forKey: Self.provisioningKey(for: providerID))
                 try? storage.setString(nil, forKey: Self.routingInfoKey(for: providerID))
             }
             try? storage.setString(nil, forKey: Self.providerIDKey)
-            await rawProvider.reset()
         }
     }
 
     public var providerID: String? { rawProvider.providerID }
-    public var isLocal: Bool { rawProvider.isLocal }
 
     public func provisioningData() -> ProvisioningData? {
         guard let identity = try? storedIdentity(),
@@ -458,30 +436,10 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     public func fetchAnisetteData() async throws -> AnisetteData {
-        let result: OTPResult
-        if rawProvider.isLocal {
-            result = try await withStateLock {
-                let (identity, state) = try await ensureProvisioned()
-                return try await requestOTP(identity: identity, state: state)
-            }
-        } else {
-            // Remote state never changes once provisioned, so its OTP requests can run concurrently.
-            let (identity, state): (Identity, State)
-            if let existingIdentity = try storedIdentity(), let existingState = try storedState() {
-                (identity, state) = (existingIdentity, existingState)
-            } else {
-                (identity, state) = try await withStateLock { try await ensureProvisioned() }
-            }
-            result = try await requestOTP(identity: identity, state: state)
+        try await withStateLock {
+            let (identity, state) = try await ensureProvisioned()
+            return try await requestOTP(identity: identity, state: state)
         }
-        return AnisetteData(
-            clientTime: Date(),
-            routingInfo: result.routingInfo,
-            machineID: result.machineID.base64EncodedString(),
-            localUserID: result.identity.localUserID,
-            oneTimePassword: result.otp.base64EncodedString(),
-            deviceInfo: try await deviceInfo(for: result.identity),
-        )
     }
 
     private func ensureProvisioned() async throws -> (Identity, State) {

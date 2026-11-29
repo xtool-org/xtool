@@ -29,8 +29,7 @@ struct ADIDataProviderTests {
 
     private struct StubProvider: RawADIProvider {
         let providerID: String
-        var isLocal = true
-        var onReset: (@Sendable () async -> Void)?
+        let isLocal = true
         let otp: @Sendable (inout UInt64, inout Data) async throws -> (Data, Data)
 
         func localUserID(for userID: UUID) -> String { userID.uuidString }
@@ -50,10 +49,6 @@ struct ADIDataProviderTests {
             provisioningInfo: inout Data
         ) async throws -> (machineID: Data, otp: Data) {
             try await otp(&routingInfo, &provisioningInfo)
-        }
-
-        func reset() async {
-            await onReset?()
         }
     }
 
@@ -143,7 +138,6 @@ struct ADIDataProviderTests {
             #expect(provider.provisioningData()?.adiPb == Data("new".utf8))
             #expect(provider.provisioningData()?.routingInfo == 456)
             #expect(provider.providerID == Self.updatingProvider.providerID)
-            #expect(provider.isLocal)
         }
     }
 
@@ -169,7 +163,6 @@ struct ADIDataProviderTests {
             let omni = ADIDataProvider()
             #expect(omni.provisioningData()?.adiPb == Data("omni".utf8))
             #expect(omni.provisioningData()?.routingInfo == 11)
-            #expect(!omni.isLocal)
         }
     }
 
@@ -205,15 +198,10 @@ struct ADIDataProviderTests {
         #expect(try storage.data(forKey: ADIDataProvider.provisioningKey(for: OmnisetteADIProvider.id)) == Data("old".utf8))
     }
 
-    @Test func resetProvisioningClearsAllKnownProvidersAndResetsProvider() async throws {
+    @Test func resetProvisioningClearsAllKnownProviders() async throws {
         let tmp = try TemporaryDirectory(name: "adi-reset")
         let storage = MemoryKeyValueStorage()
-        let resetCalled = LockIsolated(false)
-        let provider = StubProvider(
-            providerID: "test-local-adi",
-            onReset: { resetCalled.setValue(true) },
-            otp: { _, _ in (Data(), Data()) }
-        )
+        let provider = StubProvider(providerID: "test-local-adi") { _, _ in (Data(), Data()) }
         let userID = UUID()
         try Self.seed(storage, providerID: OmnisetteADIProvider.id, state: Data("omni".utf8), userID: userID)
         try Self.seed(storage, providerID: provider.providerID, state: Data("local".utf8), userID: userID)
@@ -229,7 +217,6 @@ struct ADIDataProviderTests {
             await ADIDataProvider().resetProvisioning()
         }
 
-        #expect(resetCalled.value)
         #expect(try storage.data(forKey: ADIDataProvider.provisioningKey(for: OmnisetteADIProvider.id)) == nil)
         #expect(try storage.data(forKey: ADIDataProvider.provisioningKey(for: provider.providerID)) == nil)
         #expect(try storage.string(forKey: ADIDataProvider.providerIDKey) == nil)
