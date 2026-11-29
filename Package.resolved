@@ -1,5 +1,5 @@
 {
-  "originHash" : "90974e527d6b13c924b60ede3cbcef4bcc2c4eb28f7963ba8128aa08aa74c2ac",
+  "originHash" : "964f987d18bf8c3a2ace31645e3927140baf6d546dd0f06731800016b3aeef08",
   "pins" : [
     {
       "identity" : "aexml",
@@ -40,9 +40,9 @@
     {
       "identity" : "libzbitmap",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/KishanBagaria/libzbitmap",
+      "location" : "https://github.com/eafer/libzbitmap",
       "state" : {
-        "revision" : "9163616ae7bf724f17907dde761a05f3788f3540",
+        "revision" : "2fcb0809f5879697c6f97df8058e9f7b1df96e0d",
         "version" : "0.1.0"
       }
     },
@@ -58,10 +58,10 @@
     {
       "identity" : "machokit",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/KishanBagaria/MachOKit",
+      "location" : "https://github.com/p-x9/MachOKit",
       "state" : {
-        "revision" : "86e3a0734c9f7fbb959ccbd4be233b378ed59815",
-        "version" : "0.55.1"
+        "revision" : "7513ef032ce3c99bedfcfa3a4a35f985dc80a154",
+        "version" : "0.56.2"
       }
     },
     {
@@ -123,8 +123,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/KishanBagaria/swift-anisette",
       "state" : {
-        "revision" : "4ac58c2fe9a5fca158bc0d5cc7c4f89764559006",
-        "version" : "0.1.0"
+        "revision" : "7e726030f3dfb5426f6348f70405e6e33443030a",
+        "version" : "0.1.1"
       }
     },
     {
@@ -294,8 +294,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/p-x9/swift-fileio.git",
       "state" : {
-        "revision" : "13a83389fb4844f279b43012c4b8d7a3f95773bf",
-        "version" : "0.15.1"
+        "revision" : "02198978c92aad9339ae2258e5d419fe366c157b",
+        "version" : "0.16.1"
       }
     },
     {
