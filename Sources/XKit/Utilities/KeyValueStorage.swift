@@ -95,19 +95,25 @@ public struct DirectoryStorage: KeyValueStorage {
     }
 
     public func data(forKey key: String) throws -> Data? {
-        try? Data(contentsOf: url(for: key))
+        do {
+            return try Data(contentsOf: url(for: key))
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+            return nil
+        }
     }
 
     public func setData(_ data: Data?, forKey key: String) throws {
         let url = url(for: key)
-        if !FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path) {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard let data else {
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch CocoaError.fileNoSuchFile {
+                // Deleting a missing key is a no-op, matching KeychainStorage.
+            }
+            return
         }
-        if let data = data {
-            try data.write(to: url, options: .atomic)
-        } else {
-            try FileManager.default.removeItem(at: url)
-        }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
     }
 }
 
@@ -120,8 +126,6 @@ public struct KeychainStorage: KeyValueStorage {
     public init(service: String? = nil) {
         self.service = service
     }
-
-    private let lock = NSLock()
 
     private static func check(_ result: OSStatus, ignoreNotFound: Bool = false) throws {
         if result != errSecSuccess {
@@ -148,9 +152,6 @@ public struct KeychainStorage: KeyValueStorage {
     }
 
     public func data(forKey key: String) throws -> Data? {
-        lock.lock()
-        defer { lock.unlock() }
-
         let query = makeQuery(forKey: key, [
             kSecReturnData: true
         ])
@@ -162,29 +163,28 @@ public struct KeychainStorage: KeyValueStorage {
     }
 
     public func setData(_ data: Data?, forKey key: String) throws {
-        lock.lock()
-        defer { lock.unlock() }
-
         let query = makeQuery(forKey: key, [:])
         guard let data else {
             try Self.check(SecItemDelete(query), ignoreNotFound: true)
             return
         }
 
-        let update = SecItemUpdate(query, [kSecValueData: data] as CFDictionary)
-        if update == errSecItemNotFound {
-            let add = makeQuery(forKey: key, [
-                kSecValueData: data,
-                kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock
-            ])
-            let result = SecItemAdd(add, nil)
-            if result == errSecDuplicateItem {
-                try Self.check(SecItemUpdate(query, [kSecValueData: data] as CFDictionary))
-            } else {
-                try Self.check(result)
-            }
-        } else {
+        let attributes = [kSecValueData: data] as CFDictionary
+        let update = SecItemUpdate(query, attributes)
+        guard update == errSecItemNotFound else {
             try Self.check(update)
+            return
+        }
+
+        let add = makeQuery(forKey: key, [
+            kSecValueData: data,
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock
+        ])
+        let result = SecItemAdd(add, nil)
+        if result == errSecDuplicateItem {
+            try Self.check(SecItemUpdate(query, attributes))
+        } else {
+            try Self.check(result)
         }
     }
 

@@ -123,10 +123,9 @@ struct DevBuildCommand: AsyncParsableCommand {
     func run() async throws {
         let signingAuthToken: AuthToken?
         if sign {
-            guard let token = try AuthToken.savedIfPresent() else {
-                throw Console.Error("`build --sign` requires logging in with `xtool auth`")
-            }
-            signingAuthToken = token
+            signingAuthToken = try AuthToken.saved(
+                missingMessage: "`build --sign` requires logging in with `xtool auth`"
+            )
         } else {
             signingAuthToken = nil
         }

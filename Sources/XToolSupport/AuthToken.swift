@@ -2,7 +2,6 @@ import XCLIUtils
 import XUtils
 import Foundation
 import XKit
-import Dependencies
 
 enum AuthToken: Codable, CustomStringConvertible {
     struct Xcode: Codable {
@@ -42,54 +41,65 @@ enum AuthToken: Codable, CustomStringConvertible {
 
 extension AuthToken {
 
-    private static var storage: KeyValueStorage {
-        @Dependency(\.keyValueStorage) var storage
-        return storage
-    }
-
+    private static let storageKey = "XTLAuthToken"
     private static let encoder = JSONEncoder()
     private static let decoder = JSONDecoder()
 
-    static func saved() throws -> Self {
-        let (token, anisetteProviderChanged) = try load()
-        guard let token else {
-            throw Console.Error(anisetteProviderChanged ? """
-            You were logged out because xtool now generates Anisette data differently. \
-            Please log in again with `xtool auth`.
-            """ : "Please log in with `xtool auth` before running this command.")
+    static let otherAnisetteProviderMessage = """
+    Your saved login was created with a different Anisette provider than the one xtool is using now. \
+    Please log in again with `xtool auth`. To keep using the previous login instead, set \
+    XTL_ANISETTE_PROVIDER to the provider it was created with (`omnisette` if you logged in \
+    before xtool generated Anisette data locally).
+    """
+
+    static func saved(
+        missingMessage: String = "Please log in with `xtool auth` before running this command."
+    ) throws -> Self {
+        switch try load() {
+        case .token(let token):
+            return token
+        case .otherAnisetteProvider:
+            throw Console.Error(otherAnisetteProviderMessage)
+        case .none:
+            throw Console.Error(missingMessage)
         }
-        return token
     }
 
-    static func savedIfPresent() throws -> Self? {
-        try load().token
+    /// Whether any login is stored, even one made with another Anisette provider.
+    static func isStored() throws -> Bool {
+        try d.keyValueStorage.data(forKey: storageKey) != nil
     }
 
-    private static func load() throws -> (token: Self?, anisetteProviderChanged: Bool) {
-        guard let data = try storage.data(forKey: "XTLAuthToken") else {
-            return (nil, false)
+    enum Loaded {
+        case none
+        case token(AuthToken)
+        /// Kept rather than deleted, so switching `XTL_ANISETTE_PROVIDER` back restores it.
+        case otherAnisetteProvider
+    }
+
+    static func load() throws -> Loaded {
+        guard let data = try d.keyValueStorage.data(forKey: storageKey) else {
+            return .none
         }
         let decoded = try decoder.decode(AuthToken.self, from: data)
         switch decoded {
         case .xcode(let xcode):
-            @Dependency(\.anisetteDataProvider) var anisetteProvider
-            guard xcode.anisetteProviderID == anisetteProvider.providerID else {
-                try? clear()
-                return (nil, true)
+            guard xcode.anisetteProviderID == d.anisetteDataProvider.providerID else {
+                return .otherAnisetteProvider
             }
         case .appStoreConnect:
             break
         }
-        return (decoded, false)
+        return .token(decoded)
     }
 
     static func clear() throws {
-        try Self.storage.setData(nil, forKey: "XTLAuthToken")
+        try d.keyValueStorage.setData(nil, forKey: storageKey)
     }
 
     func save() throws {
         let data = try Self.encoder.encode(self)
-        try Self.storage.setData(data, forKey: "XTLAuthToken")
+        try d.keyValueStorage.setData(data, forKey: Self.storageKey)
     }
 
     func authData() -> DeveloperAPIAuthData {

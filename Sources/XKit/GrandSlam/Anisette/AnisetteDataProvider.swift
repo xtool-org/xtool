@@ -10,13 +10,17 @@ import Foundation
 import Dependencies
 
 public protocol AnisetteDataProvider: Sendable {
-    /// Stored alongside login data. If the provider reports a new ID, we log out.
-    /// 
+    /// Stored alongside login data. If the provider reports a different ID, the
+    /// saved login is not used for the active provider.
+    ///
     /// This is useful when switching Anisette provider implementations if the old
     /// implementation's provisioning data won't work with the new implementation.
     ///
     /// The default implementation returns `nil`.
     var providerID: String? { get }
+
+    /// Whether anisette data is generated locally on this machine rather than by a remote service.
+    var isLocal: Bool { get }
 
     // This is a suggestion and not a requirement.
     func resetProvisioning() async
@@ -35,6 +39,7 @@ public struct ProvisioningData: Hashable, Codable, Sendable {
 
 extension AnisetteDataProvider {
     public var providerID: String? { nil }
+    public var isLocal: Bool { false }
     public func provisioningData() -> ProvisioningData? { nil }
     public func resetProvisioning() async {}
 }

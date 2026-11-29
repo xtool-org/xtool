@@ -4,7 +4,6 @@ import Foundation
 import XKit
 import ArgumentParser
 import Crypto
-import Dependencies
 
 enum AuthMode: String, CaseIterable, CustomStringConvertible, ExpressibleByArgument {
     case key
@@ -78,7 +77,7 @@ struct AuthOperation {
     }
 
     private func logInWithPassword() async throws -> AuthToken {
-        let anisetteNote = d.rawADIProvider.isLocal ? """
+        let anisetteNote = d.anisetteDataProvider.isLocal ? """
           Anisette data is generated locally using Apple's ADI code. The first login
           downloads and verifies the required runtime and Apple files.
           Your credentials are only ever sent to Apple.
@@ -128,15 +127,13 @@ struct AuthOperation {
             }
         )
 
-        @Dependency(\.anisetteDataProvider) var anisetteProvider
-
         return AuthToken.xcode(.init(
             appleID: username,
             adsid: token.adsid,
             token: token.token,
             expiry: token.expiry,
             teamID: team.id.rawValue,
-            anisetteProviderID: anisetteProvider.providerID
+            anisetteProviderID: d.anisetteDataProvider.providerID
         ))
     }
 }
@@ -182,7 +179,7 @@ struct AuthLogoutCommand: AsyncParsableCommand {
     ) var reset2FA = false
 
     func run() async throws {
-        if (try? AuthToken.saved()) != nil {
+        if (try? AuthToken.isStored()) == true {
             try AuthToken.clear()
             d.out.print("Logged out")
         } else {
@@ -190,8 +187,7 @@ struct AuthLogoutCommand: AsyncParsableCommand {
         }
 
         if reset2FA {
-            @Dependency(\.anisetteDataProvider) var anisetteProvider
-            await anisetteProvider.resetProvisioning()
+            await d.anisetteDataProvider.resetProvisioning()
             d.out.print("Forgot device")
         }
     }
@@ -204,9 +200,12 @@ struct AuthStatusCommand: AsyncParsableCommand {
     )
 
     func run() async throws {
-        if let token = try? AuthToken.saved() {
+        switch (try? AuthToken.load()) ?? .none {
+        case .token(let token):
             d.out.print("Logged in.\n\(token)")
-        } else {
+        case .otherAnisetteProvider:
+            d.out.print("Logged out for the current Anisette provider.\n\(AuthToken.otherAnisetteProviderMessage)")
+        case .none:
             d.out.print("Logged out")
         }
     }

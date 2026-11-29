@@ -5,7 +5,8 @@ import Dependencies
 struct OmnisetteADIProvider: RawADIProvider {
     @Dependency(\.httpClient) private var client
 
-    let providerID = "mac-omnisette"
+    static let id = "mac-omnisette"
+    var providerID: String { Self.id }
     let isLocal = false
 
     func localUserID(for userID: UUID) -> String {
@@ -191,7 +192,7 @@ private final class OmnisetteProvisioningSession: RawADIProvisioningSession {
 }
 
 extension UUID {
-    fileprivate var rawBytes: Data {
+    var rawBytes: Data {
         withUnsafeBytes(of: uuid) { Data($0) }
     }
 }

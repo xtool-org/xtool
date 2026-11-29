@@ -3,6 +3,7 @@ import Foundation
 import Dependencies
 import Testing
 import Anisette
+import XUtils
 @testable import XKit
 
 @Suite(.serialized)
@@ -16,9 +17,11 @@ struct AnisetteProviderTests {
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["XTOOL_TEST_LOCAL_ADI"] == "1"))
     func liveMachineProvisioningAndCachedOTP() async throws {
+        let tmp = try TemporaryDirectory(name: "live-adi")
         let storage = MemoryKeyValueStorage()
         let directory = ProcessInfo.processInfo.environment["XTOOL_TEST_ANISETTE_DIRECTORY"].map { URL(fileURLWithPath: $0) }
         try await withDependencies {
+            $0.persistentDirectory = tmp.url
             $0.anisetteConfiguration = AnisetteConfiguration(appleDirectory: directory)
             $0.keyValueStorage = storage
             $0.rawADIProvider = AnisetteProvider()

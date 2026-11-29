@@ -68,13 +68,12 @@ extension FileDescriptor {
     }
 
     public func tryLock(mode: LockMode) throws -> Bool {
-        if flock(rawValue, mode.raw | LOCK_NB) == 0 {
-            return true
+        while flock(rawValue, mode.raw | LOCK_NB) != 0 {
+            let err = errno
+            if err == EINTR { continue }
+            if err == EWOULDBLOCK { return false }
+            throw Errno(rawValue: err)
         }
-        let err = errno
-        if err == EWOULDBLOCK {
-            return false
-        }
-        throw Errno(rawValue: err)
+        return true
     }
 }

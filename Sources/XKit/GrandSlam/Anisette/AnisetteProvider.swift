@@ -7,13 +7,13 @@ import Dependencies
 
 /// Adapts the in-process virtual Mac runtime to XKit's provisioning flow.
 struct AnisetteProvider: RawADIProvider {
-    let providerID = "local-anisette-v1"
+    static let id = "local-anisette-v1"
+    var providerID: String { Self.id }
     let isLocal = true
     private let contextCache = OTPContextCache()
 
     func localUserID(for userID: UUID) -> String {
-        let bytes = withUnsafeBytes(of: userID.uuid) { Data($0) }
-        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        SHA256.hash(data: userID.rawBytes).map { String(format: "%02x", $0) }.joined()
     }
 
     func clientInfo() async throws -> ClientInfoWithUserAgent {
@@ -50,6 +50,10 @@ struct AnisetteProvider: RawADIProvider {
         let result = try await contextCache.requestOTP(userID: userID, state: provisioningInfo)
         provisioningInfo = result.provisioningState
         return (result.machineID, result.password)
+    }
+
+    func reset() async {
+        await contextCache.removeAll()
     }
 
     private static func openContext(userID: UUID, state: Data = Data()) async throws -> AnisetteContext {
@@ -98,8 +102,9 @@ struct AnisetteProvider: RawADIProvider {
                 // A caller's cancellation would permanently cancel the shared
                 // context, so let the OTP finish in its own task.
                 let otp = try await Task { try await context.requestOTP() }.value
-                await removeAll()
+                let replaced = entry?.context
                 entry = Entry(userID: userID, state: otp.provisioningState, context: context)
+                await replaced?.close()
                 return otp
             } catch {
                 await context.close()
@@ -124,7 +129,7 @@ struct AnisetteProvider: RawADIProvider {
     }
 }
 
-public struct LocalAnisetteSetupError: Error, CustomStringConvertible {
+public struct LocalAnisetteSetupError: Error, LocalizedError, CustomStringConvertible {
     public let underlying: any Error
 
     public var description: String {
@@ -135,6 +140,8 @@ public struct LocalAnisetteSetupError: Error, CustomStringConvertible {
         XTL_ANISETTE_PROVIDER=omnisette. You will need to log in again with `xtool auth`.
         """
     }
+
+    public var errorDescription: String? { description }
 }
 
 extension DependencyValues {
