@@ -23,8 +23,10 @@ struct PackOperation {
             help: "Xcode scheme to build (overrides xtool.yml)"
         ) var scheme: String?
 
-        @Flag(help: "Let SwiftPM evaluate package manifests without its sandbox when the build runs inside an existing sandbox.")
-        var disablePackageManifestSandbox = false
+        @Flag(
+            help: "Disable the sandbox when evaluating Swift Package manifests"
+        )
+        var disableSandbox = false
 
         init() {}
 
@@ -33,11 +35,12 @@ struct PackOperation {
             configuration: BuildConfiguration,
             verbose: Bool = false,
             scheme: String? = nil,
+            disableSandbox: Bool = false,
         ) {
             self.configuration = configuration
             self.verbose = verbose
             self.scheme = scheme
-            self.disablePackageManifestSandbox = false
+            self.disableSandbox = disableSandbox
         }
     }
 
@@ -63,7 +66,7 @@ struct PackOperation {
         await project.tryEnsureLSPConfig()
 
         var description = try await withDependencies {
-            $0.swiftPMPIFDumper.disableManifestSandbox = buildOptions.disablePackageManifestSandbox
+            $0.swiftPMPIFDumper.disableManifestSandbox = buildOptions.disableSandbox
         } operation: {
             try await project.describe(
                 configuration: buildOptions.configuration,
