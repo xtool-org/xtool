@@ -9,15 +9,18 @@ struct SwiftPMPIFDumper: DependencyKey, Sendable {
     static var liveValue: Self { Self() }
     static var testValue: Self { liveValue }
 
+    var disableManifestSandbox = false
+
     func dump(packagePath: URL) async throws -> XPIF.Container {
+        var arguments = ["package", "--package-path", packagePath.path]
+        if disableManifestSandbox {
+            arguments.append("--disable-sandbox")
+        }
+        arguments += ["dump-pif", "--experimental-build-dylibs-as-frameworks"]
+
         let pif = try await Subprocess.run(
             .path(d.toolchain.swiftTool),
-            arguments: [
-                "package",
-                "--package-path", packagePath.path,
-                "dump-pif",
-                "--experimental-build-dylibs-as-frameworks",
-            ],
+            arguments: Arguments(arguments),
             environment: .inherit.updating([
                 // xcrun passes an SDKROOT that messes with our sdk configuration
                 "SDKROOT": nil,
