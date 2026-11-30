@@ -28,14 +28,25 @@ struct SwiftPMPIFDumper: DependencyKey, Sendable {
             platformOptions: .withGracefulShutDown,
             input: .none,
             output: .data(limit: .max),
-            error: .xtoolError(),
-        )
+            error: .sequence,
+        ) { execution in
+            for try await line in execution.standardError.strings() where !Self.isUnusedDependencyWarning(line) {
+                d.out.print(line, stream: .stderr)
+            }
+        }
         .checkSuccess()
         .standardOutput
 
         Signposter.track("Dumped PIF")
 
         return try XPIF.Container(data: pif).relocatingPluginTools()
+    }
+
+    // Matches SwiftPM's `warning: '<package>': dependency '<dependency>' is not used by any target`.
+    // When resolving Xcode package dependencies, we generate a package with no targets, so SwiftPM
+    // emits this warning and we need to hide it.
+    static func isUnusedDependencyWarning(_ line: String) -> Bool {
+        line.hasPrefix("warning: '") && line.contains("': dependency '") && line.hasSuffix("' is not used by any target")
     }
 }
 
