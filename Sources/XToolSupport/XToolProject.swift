@@ -79,17 +79,28 @@ enum XToolProject {
         let scheme = scheme ?? base.schema.scheme
         let pif: XPIF.Container
         var targetSelection: BuildDescription.TargetSelection?
+        var configurationName = configuration.swiftBuildValue
         switch self {
         case .swiftPM(let swiftPM):
             guard scheme == nil else { throw Console.Error("Scheme selection requires an Xcode project or workspace.") }
             pif = try await SwiftPMBuildDescriber(project: swiftPM).describe()
         case .xcode(let xcode):
             (pif, targetSelection) = try await XcodeBuildDescriber(project: xcode, scheme: scheme).describe()
+            if let targetSelection {
+                let schemeConfiguration = switch configuration {
+                case .debug:
+                    targetSelection.launchBuildConfiguration
+                case .release:
+                    targetSelection.archiveBuildConfiguration ?? targetSelection.profileBuildConfiguration
+                }
+                if let schemeConfiguration { configurationName = schemeConfiguration }
+            }
         }
         return BuildDescription(
             directory: base.rootDirectory,
             pif: pif,
             configuration: configuration,
+            configurationName: configurationName,
             triple: triple,
             targetSelection: targetSelection,
         )

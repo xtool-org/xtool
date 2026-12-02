@@ -10,10 +10,12 @@ extension XPIF.Container.Workspace {
         //
         // So if the user adds a new target, although we can't mutate the build
         // request, we can add the new target to the umbrella and have it covered.
+        let projectConfigurations = projects[projectIndex].buildConfigs.map(\.name)
+        let configurations = projectConfigurations.isEmpty ? ["Debug", "Release"] : projectConfigurations
         let umbrellaTarget = XPIF.AggregateTarget(
             id: Self.umbrellaTargetGUID,
             name: "Umbrella Target",
-            buildConfigs: ["Debug", "Release"].map { configuration in
+            buildConfigs: configurations.map { configuration in
                 XPIF.BuildConfig(
                     id: "\(Self.umbrellaTargetGUID):\(configuration)",
                     name: configuration,

@@ -54,7 +54,12 @@ struct XcodeBuildDescriber {
                 throw Console.Error("Scheme '\(scheme)' does not build its runnable application for running.")
             }
             targetSelection = .init(
-                application: app.id, buildTargets: targets, buildImplicitDependencies: selection.buildImplicitDependencies
+                application: app.id,
+                buildTargets: targets,
+                buildImplicitDependencies: selection.buildImplicitDependencies,
+                launchBuildConfiguration: selection.launchBuildConfiguration,
+                profileBuildConfiguration: selection.profileBuildConfiguration,
+                archiveBuildConfiguration: selection.archiveBuildConfiguration,
             )
         }
         return (pif, targetSelection)

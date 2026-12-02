@@ -22,17 +22,26 @@ public struct XcodeScheme: Sendable {
     public let buildTargets: [TargetReference]
     public let runnable: TargetReference?
     public let buildImplicitDependencies: Bool
+    public let launchBuildConfiguration: String?
+    public let profileBuildConfiguration: String?
+    public let archiveBuildConfiguration: String?
 
     public init(
         name: String,
         buildTargets: [TargetReference],
         runnable: TargetReference?,
         buildImplicitDependencies: Bool = true,
+        launchBuildConfiguration: String? = nil,
+        profileBuildConfiguration: String? = nil,
+        archiveBuildConfiguration: String? = nil,
     ) {
         self.name = name
         self.buildTargets = buildTargets
         self.runnable = runnable
         self.buildImplicitDependencies = buildImplicitDependencies
+        self.launchBuildConfiguration = launchBuildConfiguration
+        self.profileBuildConfiguration = profileBuildConfiguration
+        self.archiveBuildConfiguration = archiveBuildConfiguration
     }
 
     /// Finds shared schemes and the current user's schemes in the supplied containers.
@@ -65,6 +74,7 @@ public struct XcodeScheme: Sendable {
     }
 
     public init(url: URL, container: URL) throws {
+        let xml = try String(contentsOf: url, encoding: .utf8)
         let scheme = try XCScheme(pathString: url.path)
         name = scheme.name
         let base = Self.referenceBase(for: container)
@@ -87,6 +97,11 @@ public struct XcodeScheme: Sendable {
             .filter { $0.buildFor.contains(.running) }
             .map { try reference($0.buildableReference) }
         buildImplicitDependencies = scheme.buildAction?.buildImplicitDependencies ?? true
+        // XcodeProj synthesizes missing actions with default configurations. Only use a
+        // configuration when the scheme actually declares the corresponding action.
+        launchBuildConfiguration = xml.contains("<LaunchAction") ? scheme.launchAction?.buildConfiguration : nil
+        profileBuildConfiguration = xml.contains("<ProfileAction") ? scheme.profileAction?.buildConfiguration : nil
+        archiveBuildConfiguration = xml.contains("<ArchiveAction") ? scheme.archiveAction?.buildConfiguration : nil
         if let runnable = scheme.launchAction?.runnable {
             guard runnable is XCScheme.BuildableProductRunnable, let target = runnable.buildableReference else {
                 throw SchemeError("Scheme '\(name)' does not launch a target product.")
@@ -125,10 +140,12 @@ public struct XcodeScheme: Sendable {
                 buildImplicitDependencies: buildImplicitDependencies,
             ),
             testAction: XCScheme.TestAction(buildConfiguration: "Debug", macroExpansion: nil),
-            launchAction: XCScheme.LaunchAction(runnable: runnable, buildConfiguration: "Debug"),
-            profileAction: XCScheme.ProfileAction(runnable: runnable, buildConfiguration: "Release"),
+            launchAction: XCScheme.LaunchAction(runnable: runnable, buildConfiguration: launchBuildConfiguration ?? "Debug"),
+            profileAction: XCScheme.ProfileAction(runnable: runnable, buildConfiguration: profileBuildConfiguration ?? "Release"),
             analyzeAction: XCScheme.AnalyzeAction(buildConfiguration: "Debug"),
-            archiveAction: XCScheme.ArchiveAction(buildConfiguration: "Release", revealArchiveInOrganizer: true),
+            archiveAction: XCScheme.ArchiveAction(
+                buildConfiguration: archiveBuildConfiguration ?? "Release", revealArchiveInOrganizer: true
+            ),
         )
         let directory = container.appending(
             path: shared ? "xcshareddata/xcschemes" : "xcuserdata/\(NSUserName()).xcuserdatad/xcschemes",
