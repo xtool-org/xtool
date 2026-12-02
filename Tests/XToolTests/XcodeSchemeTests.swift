@@ -120,6 +120,26 @@ struct XcodeSchemeTests {
         expectNoDifference(description.configurationName, "Staging Release")
     }
 
+    @Test func rejectsSchemeConfigurationMissingFromProject() async throws {
+        let temporary = try TemporaryDirectory(name: "Schemes")
+        let root = temporary.url.appending(path: "Projects")
+        try copyProjectsWithCustomConfigurationNames(to: root)
+        let scheme = root.appending(path: "Schemes.xcworkspace/xcshareddata/xcschemes/Secondary.xcscheme")
+        let xml = try String(contentsOf: scheme, encoding: .utf8)
+        try xml.replacingOccurrences(of: "Staging Debug", with: "Missing Debug")
+            .write(to: scheme, atomically: true, encoding: .utf8)
+        await #expect(throws: Console.Error.self) { try await describe(scheme: "Secondary", root: root) }
+    }
+
+    @Test func rejectsDefaultConfigurationMissingFromProject() async throws {
+        let temporary = try TemporaryDirectory(name: "Schemes")
+        let root = temporary.url.appending(path: "Projects")
+        try copyProjectsWithCustomConfigurationNames(to: root)
+        await #expect(throws: Console.Error.self) {
+            try await describe(scheme: nil, container: "App.xcodeproj", root: root)
+        }
+    }
+
     @Test func rejectsUnknownScheme() async throws {
         await #expect(throws: XcodeScheme.SchemeError.self) { try await describe(scheme: "Missing") }
     }

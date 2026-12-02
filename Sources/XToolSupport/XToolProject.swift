@@ -95,6 +95,7 @@ enum XToolProject {
                 }
                 if let schemeConfiguration { configurationName = schemeConfiguration }
             }
+            try validateConfigurationName(configurationName, in: pif, targetSelection: targetSelection)
         }
         return BuildDescription(
             directory: base.rootDirectory,
@@ -104,6 +105,40 @@ enum XToolProject {
             triple: triple,
             targetSelection: targetSelection,
         )
+    }
+}
+
+private func validateConfigurationName(
+    _ name: String,
+    in pif: XPIF.Container,
+    targetSelection: BuildDescription.TargetSelection?
+) throws {
+    var targets: [(project: XPIF.Project, target: XPIF.BaseTarget)] = []
+    if let targetSelection {
+        let selected = Set(targetSelection.buildTargets + [targetSelection.application])
+        targets = pif.workspace.projects.filter { !$0.isPackage }.flatMap { project in
+            project.targets.filter { selected.contains($0.id) }.map { (project: project, target: $0) }
+        }
+    } else {
+        let apps = pif.workspace.projects.filter { !$0.isPackage }.flatMap { project in
+            project.targets.compactMap { target -> (project: XPIF.Project, target: XPIF.BaseTarget)? in
+                guard case .target(let native) = target, native.productType == .application else { return nil }
+                return (project: project, target: target)
+            }
+        }
+        guard apps.count == 1 else { return }
+        targets = apps
+    }
+
+    for (project, target) in targets {
+        if case .target(let native) = target, native.isPackageTarget { continue }
+        let configurations = target.common.buildConfigs.map(\.name)
+        guard configurations.contains(name) else {
+            throw Console.Error("""
+                Build configuration '\(name)' does not exist for Xcode target '\(target.common.name)' in project '\(project.name)'.
+                Available configurations: \(configurations.joined(separator: ", "))
+                """)
+        }
     }
 }
 
