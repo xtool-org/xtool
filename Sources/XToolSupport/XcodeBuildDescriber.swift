@@ -72,7 +72,10 @@ struct XcodeBuildDescriber {
         #endif
         let projectIndex = try pif.workspace.projects.indices.first
             .orThrow(Console.Error("Xcode workspace contains no projects."))
-        try pif.workspace.addUmbrellaTarget(toProjectAt: projectIndex)
+        try pif.workspace.addUmbrellaTarget(
+            toProjectAt: projectIndex,
+            configurations: pif.workspace.projects[projectIndex].buildConfigs.map(\.name),
+        )
         return pif
     }
 }

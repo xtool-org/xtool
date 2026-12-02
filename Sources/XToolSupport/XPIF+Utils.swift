@@ -3,15 +3,13 @@ import XPIF
 extension XPIF.Container.Workspace {
     static let umbrellaTargetGUID: XPIF.GUID = "xtool:UMBRELLA"
 
-    mutating func addUmbrellaTarget(toProjectAt projectIndex: Int) throws {
+    mutating func addUmbrellaTarget(toProjectAt projectIndex: Int, configurations: [String] = ["Debug", "Release"]) throws {
         // SwiftBuild's BSP impl allows for mutable PIF but requires an immutable
         // SWBBuildRequest. So we construct an SWBBuildRequest that points to this
         // umbrella target.
         //
         // So if the user adds a new target, although we can't mutate the build
         // request, we can add the new target to the umbrella and have it covered.
-        let projectConfigurations = projects[projectIndex].buildConfigs.map(\.name)
-        let configurations = projectConfigurations.isEmpty ? ["Debug", "Release"] : projectConfigurations
         let umbrellaTarget = XPIF.AggregateTarget(
             id: Self.umbrellaTargetGUID,
             name: "Umbrella Target",
