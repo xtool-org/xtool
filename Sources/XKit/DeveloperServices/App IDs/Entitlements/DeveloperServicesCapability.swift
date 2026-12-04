@@ -123,6 +123,12 @@ extension MultipathEntitlement: EntitlementWithCapability {
     }
 }
 
+extension NFCReaderSessionFormatsEntitlement: EntitlementWithCapability {
+    var capability: DeveloperServicesCapability {
+        DeveloperServicesCapability(.nfcTagReading, isFree: false)
+    }
+}
+
 extension NetworkExtensionEntitlement: EntitlementWithCapability {
     var capability: DeveloperServicesCapability {
         DeveloperServicesCapability(.networkExtensions, isFree: false)
