@@ -18,7 +18,7 @@ struct XcodeSchemeTests {
         let projectName = scheme == "Primary" ? "App" : "OtherApp"
         let app = try #require(description.pif.workspace.projects.first { $0.name == projectName }?.targets.first)
         expectNoDifference(selection.application, app.id)
-        expectNoDifference(description.configuration, .debug) // The CLI configuration still takes precedence.
+        expectNoDifference(description.configuration, .debug) // The CLI configuration still controls the build action.
         if scheme == "Primary" {
             expectNoDifference(selection.buildTargets, [app.id])
             #expect(selection.buildImplicitDependencies)
@@ -71,10 +71,73 @@ struct XcodeSchemeTests {
         expectNoDifference(written.buildTargets.map(\.buildableName), original.buildTargets.map(\.buildableName))
         expectNoDifference(written.runnable?.objectID, original.runnable?.objectID)
         expectNoDifference(written.buildImplicitDependencies, original.buildImplicitDependencies)
+        expectNoDifference(written.launchBuildConfiguration, original.launchBuildConfiguration)
+        expectNoDifference(written.profileBuildConfiguration, original.profileBuildConfiguration ?? "Release")
+        expectNoDifference(written.archiveBuildConfiguration, original.archiveBuildConfiguration ?? "Release")
         let selection = try #require(try await describe(scheme: "Secondary", root: root).targetSelection)
         expectNoDifference(selection.application, originalSelection.application)
         expectNoDifference(selection.buildTargets, originalSelection.buildTargets)
         expectNoDifference(selection.buildImplicitDependencies, originalSelection.buildImplicitDependencies)
+    }
+
+    @Test func usesSchemeRunConfigurationForDebugBuilds() async throws {
+        let temporary = try TemporaryDirectory(name: "Schemes")
+        let root = temporary.url.appending(path: "Projects")
+        try copyProjectsWithCustomConfigurationNames(to: root)
+        let description = try await describe(scheme: "Secondary", root: root)
+        expectNoDifference(description.configurationName, "Staging Debug")
+        let umbrella = try #require(description.pif.workspace.projects.flatMap(\.targets).first { $0.id == "xtool:UMBRELLA" })
+        expectNoDifference(umbrella.common.buildConfigs.map(\.name), ["Staging Debug", "Staging Release"])
+    }
+
+    @Test func usesSchemeArchiveConfigurationForReleaseBuilds() async throws {
+        let temporary = try TemporaryDirectory(name: "Schemes")
+        let root = temporary.url.appending(path: "Projects")
+        try copyProjectsWithCustomConfigurationNames(to: root)
+        let scheme = root.appending(path: "Schemes.xcworkspace/xcshareddata/xcschemes/Secondary.xcscheme")
+        let xml = try String(contentsOf: scheme, encoding: .utf8)
+        try xml.replacingOccurrences(of: "</Scheme>", with: """
+          <ArchiveAction buildConfiguration="Staging Release">
+          </ArchiveAction>
+        </Scheme>
+        """).write(to: scheme, atomically: true, encoding: .utf8)
+        let description = try await describe(scheme: "Secondary", root: root, configuration: .release)
+        expectNoDifference(description.configurationName, "Staging Release")
+    }
+
+    @Test func usesSchemeProfileConfigurationForReleaseBuildsWhenArchiveIsMissing() async throws {
+        let temporary = try TemporaryDirectory(name: "Schemes")
+        let root = temporary.url.appending(path: "Projects")
+        try copyProjectsWithCustomConfigurationNames(to: root)
+        let scheme = root.appending(path: "Schemes.xcworkspace/xcshareddata/xcschemes/Secondary.xcscheme")
+        let xml = try String(contentsOf: scheme, encoding: .utf8)
+        try xml.replacingOccurrences(of: "</Scheme>", with: """
+          <ProfileAction buildConfiguration="Staging Release">
+          </ProfileAction>
+        </Scheme>
+        """).write(to: scheme, atomically: true, encoding: .utf8)
+        let description = try await describe(scheme: "Secondary", root: root, configuration: .release)
+        expectNoDifference(description.configurationName, "Staging Release")
+    }
+
+    @Test func rejectsSchemeConfigurationMissingFromProject() async throws {
+        let temporary = try TemporaryDirectory(name: "Schemes")
+        let root = temporary.url.appending(path: "Projects")
+        try copyProjectsWithCustomConfigurationNames(to: root)
+        let scheme = root.appending(path: "Schemes.xcworkspace/xcshareddata/xcschemes/Secondary.xcscheme")
+        let xml = try String(contentsOf: scheme, encoding: .utf8)
+        try xml.replacingOccurrences(of: "Staging Debug", with: "Missing Debug")
+            .write(to: scheme, atomically: true, encoding: .utf8)
+        await #expect(throws: Console.Error.self) { try await describe(scheme: "Secondary", root: root) }
+    }
+
+    @Test func rejectsDefaultConfigurationMissingFromProject() async throws {
+        let temporary = try TemporaryDirectory(name: "Schemes")
+        let root = temporary.url.appending(path: "Projects")
+        try copyProjectsWithCustomConfigurationNames(to: root)
+        await #expect(throws: Console.Error.self) {
+            try await describe(scheme: nil, container: "App.xcodeproj", root: root)
+        }
     }
 
     @Test func rejectsUnknownScheme() async throws {
@@ -198,6 +261,7 @@ struct XcodeSchemeTests {
             expectNoDifference(productGUID, selection.application.value)
             let request = await coordinator.buildRequest
             expectNoDifference(request.configuredTargets.map(\.guid), selection.buildTargets.map(\.value))
+            expectNoDifference(request.parameters.configurationName, "Release")
             #expect(!request.useImplicitDependencies)
             let details = try await coordinator.mainProductDetails()
             expectNoDifference(details.productName, "OtherApp")
@@ -209,6 +273,23 @@ struct XcodeSchemeTests {
     }
     #endif
 
+    private func copyProjectsWithCustomConfigurationNames(to root: URL) throws {
+        try FileManager.default.copyItem(at: projects(), to: root)
+        for project in ["App", "OtherApp", "Features"] {
+            let url = root.appending(path: "\(project).xcodeproj/project.xcproj")
+            let contents = try String(contentsOf: url, encoding: .utf8)
+            try contents
+                .replacingOccurrences(of: "\"name\": \"Debug\"", with: "\"name\": \"Staging Debug\"")
+                .replacingOccurrences(of: "\"name\": \"Release\"", with: "\"name\": \"Staging Release\"")
+                .replacingOccurrences(of: "\"default-configuration\": \"Debug\"", with: "\"default-configuration\": \"Staging Debug\"")
+                .write(to: url, atomically: true, encoding: .utf8)
+        }
+        let scheme = root.appending(path: "Schemes.xcworkspace/xcshareddata/xcschemes/Secondary.xcscheme")
+        let xml = try String(contentsOf: scheme, encoding: .utf8)
+        try xml.replacingOccurrences(of: "buildConfiguration=\"Release\"", with: "buildConfiguration=\"Staging Debug\"")
+            .write(to: scheme, atomically: true, encoding: .utf8)
+    }
+
     private func projects() -> URL {
         fixtureURL("Projects")
     }
@@ -216,9 +297,10 @@ struct XcodeSchemeTests {
     private let triple = "arm64-apple-ios-simulator"
 
     private func describe(
-        scheme: String?, container: String = "Schemes.xcworkspace", root: URL? = nil
+        scheme: String?, container: String = "Schemes.xcworkspace", root: URL? = nil,
+        configuration: BuildConfiguration = .debug
     ) async throws -> BuildDescription {
         try await XToolProject.testXcode((root ?? projects()).appending(path: container))
-            .describe(configuration: .debug, triple: triple, scheme: scheme)
+            .describe(configuration: configuration, triple: triple, scheme: scheme)
     }
 }
