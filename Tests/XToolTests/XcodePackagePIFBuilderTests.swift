@@ -55,7 +55,7 @@ struct XcodePackagePIFBuilderTests {
         import PackageDescription
 
         let package = Package(
-            name: "XtoolDependencies",
+            name: "xtool-deps",
             dependencies: [
                 .package(url: "https://example.com/Library.git", \(expected)),
             ]
@@ -158,7 +158,7 @@ struct XcodePackagePIFBuilderTests {
             repositoryURL: repository.absoluteString, versionConstraint: .version("1.2.3")
         )), traits: [])]
         let builder = try XcodePIFBuilder(project: project)
-        let packages = try await XcodePackagePIFBuilder(builder: builder, rootDirectory: URL(filePath: ".")).build()
+        let packages = try await XcodePackagePIFBuilder(builder: builder, rootDirectory: temporary.url).build()
         let package = try #require(packages.first { $0.id == "PACKAGE:remotelibrary" })
         #expect(package.projectDir.contains("/checkouts/RemoteLibrary"))
         let product = try #require(package.targets.first { $0.common.name == "Library-product" })
