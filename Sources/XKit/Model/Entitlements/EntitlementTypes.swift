@@ -29,6 +29,7 @@ extension EntitlementContainer {
         WiFiAwareEntitlement.self,
         HomeKitEntitlement.self,
         HealthKitEntitlement.self,
+        HealthKitBackgroundDeliveryEntitlement.self,
         AppleSignInEntitlement.self,
     ]
 }
@@ -196,6 +197,15 @@ public struct HomeKitEntitlement: Entitlement, RawRepresentable {
 
 public struct HealthKitEntitlement: Entitlement, RawRepresentable {
     public static let identifier = "com.apple.developer.healthkit"
+
+    public var rawValue: Bool
+    public init(rawValue: Bool) { self.rawValue = rawValue }
+}
+
+/// Not a capability of its own: it only needs to be present on the signed binary,
+/// so unlike `HealthKitEntitlement` it has no `DeveloperServicesCapability`.
+public struct HealthKitBackgroundDeliveryEntitlement: Entitlement, RawRepresentable {
+    public static let identifier = "com.apple.developer.healthkit.background-delivery"
 
     public var rawValue: Bool
     public init(rawValue: Bool) { self.rawValue = rawValue }
