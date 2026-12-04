@@ -61,8 +61,6 @@ struct PackOperation {
     ) async throws -> R {
         let project = try await XToolProject.discover(start: URL(filePath: "."))
 
-        try await EnsureSDKOperation(quiet: true).run()
-
         await project.tryEnsureLSPConfig()
 
         var description = try await withDependencies {

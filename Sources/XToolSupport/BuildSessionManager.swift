@@ -10,7 +10,8 @@ actor BuildSessionManager {
     let session: SWBBuildServiceSession
 
     #if !os(macOS)
-    nonisolated let darwinSDK: DarwinSDK
+    nonisolated let darwinToolchain: DarwinToolchain
+    nonisolated let xcode: XcodeInstallation
     #endif
 
     private let planningDelegate = PlanningOperationDelegate()
@@ -19,13 +20,18 @@ actor BuildSessionManager {
 
     init() async throws {
         #if !os(macOS)
-        self.darwinSDK = try DarwinSDK.current().orThrow(Console.Error("Darwin SDK not installed"))
-        let toolsetPath = darwinSDK.bundle.appending(path: "toolset/bin").path
+        self.darwinToolchain = try await DarwinToolchain.current()
+        self.xcode = try XcodeInstallation.selected().orThrow(Console.Error("""
+        Xcode is not installed. Please download it from \(InstallXcodeOperation.link)
+        and then install it with
+          xtool xcode install <path to Xcode.xip or Xcode.app>
+        """))
+        let toolsetPath = darwinToolchain.binDirectory.path
         // swb looks here for tools first...
         setenv("__XCODE_BUILT_PRODUCTS_DIR_PATHS", toolsetPath, 1)
         // ...but also provide PATH as a fallback for nested tool invocations
         setenv("PATH", "\(toolsetPath):\(ProcessInfo.processInfo.environment["PATH"] ?? "")", 1)
-        setenv("XCODE_EXTRA_PLATFORM_FOLDERS", "\(darwinSDK.developerDirectory.path)/Platforms", 1)
+        setenv("XCODE_EXTRA_PLATFORM_FOLDERS", xcode.platformsDirectory.path, 1)
         if let executablePath = Bundle.main.executablePath {
             setenv("XTL_LOOPBACK_PATH", executablePath, 1)
         }

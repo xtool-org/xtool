@@ -23,6 +23,13 @@ extension Data {
     }
 }
 
+extension URL {
+    /// Like `fileExists` but doesn't follow a symlink at this path.
+    package var fileOrSymlinkExists: Bool {
+        (try? FileManager.default.attributesOfItem(atPath: path)) != nil
+    }
+}
+
 extension FileManager {
     /// Like `copyItem(at:to:)` but allows opting out of preserving the owner
     package func copyItem(
