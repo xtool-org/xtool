@@ -22,8 +22,37 @@ extension ProvisioningIdentifiers {
     }
 
     static func identifier(fromSanitized sanitized: String, context: SigningContext) -> String {
-        let uuid = context.auth.identityID.split(separator: "-")[0].uppercased()
+        identifier(fromSanitized: sanitized, identityID: context.auth.identityID)
+    }
+
+    static func identifier(fromSanitized sanitized: String, identityID: String) -> String {
+        let uuid = identityID.split(separator: "-")[0].uppercased()
         return "\(Self.idPrefix)\(uuid).\(sanitized)"
+    }
+
+    /// The keychain access group to sign with for a group that an app's
+    /// entitlements declare, such as `$(AppIdentifierPrefix)com.example.shared`
+    /// or `ABCDE12345.com.example.shared`.
+    ///
+    /// The group gets the signing team's prefix and the same `XTL-<id>.`
+    /// prefix as the bundle IDs, so an app and its extensions that declare the
+    /// same group share it, just as they do when Xcode signs them. A wildcard
+    /// group keeps its name.
+    static func keychainGroup(fromDeclared declared: String, teamID: String, identityID: String) -> String {
+        var group = Substring(declared)
+        for variable in ["$(AppIdentifierPrefix)", "$(TeamIdentifierPrefix)"] where group.hasPrefix(variable) {
+            group = group.dropFirst(variable.count)
+        }
+        if let dot = group.firstIndex(of: "."),
+            group.distance(from: group.startIndex, to: dot) == 10,
+            group[..<dot].allSatisfy({ ($0.isUppercase || $0.isNumber) && $0.isASCII }) {
+            group = group[group.index(after: dot)...]
+        }
+        if group.contains("*") {
+            return "\(teamID).\(group)"
+        }
+        let sanitized = sanitize(identifier: String(group))
+        return "\(teamID).\(identifier(fromSanitized: sanitized, identityID: identityID))"
     }
 
     static func safeify(identifier: String) -> String {
