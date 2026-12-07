@@ -40,10 +40,11 @@ extension ProvisioningIdentifiers {
     /// group keeps its name.
     static func keychainGroup(fromDeclared declared: String, teamID: String, identityID: String) -> String {
         var group = Substring(declared)
-        for variable in ["$(AppIdentifierPrefix)", "$(TeamIdentifierPrefix)"] where group.hasPrefix(variable) {
+        if let variable = ["$(AppIdentifierPrefix)", "$(TeamIdentifierPrefix)"].first(where: { group.hasPrefix($0) }) {
+            // The variable is the team prefix; what follows is the group's name,
+            // even if its first component looks like a team ID.
             group = group.dropFirst(variable.count)
-        }
-        if let dot = group.firstIndex(of: "."),
+        } else if let dot = group.firstIndex(of: "."),
             group.distance(from: group.startIndex, to: dot) == 10,
             group[..<dot].allSatisfy({ ($0.isUppercase || $0.isNumber) && $0.isASCII }) {
             group = group[group.index(after: dot)...]
@@ -53,6 +54,22 @@ extension ProvisioningIdentifiers {
         }
         let sanitized = sanitize(identifier: String(group))
         return "\(teamID).\(identifier(fromSanitized: sanitized, identityID: identityID))"
+    }
+
+    /// The keychain access groups to sign with for the groups an app declares.
+    ///
+    /// The first group is the default for keychain items that name no group.
+    /// If the app declares a wildcard first, its own group (`appGroup`, as
+    /// `TEAM.<bundle ID>`) goes first, so such items stay private to the app.
+    static func keychainGroups(
+        fromDeclared declared: [String], appGroup: String, teamID: String, identityID: String
+    ) -> [String] {
+        var groups = declared.map { keychainGroup(fromDeclared: $0, teamID: teamID, identityID: identityID) }
+        if let first = groups.first, first.contains("*") {
+            groups.removeAll { $0 == appGroup }
+            groups.insert(appGroup, at: 0)
+        }
+        return groups
     }
 
     static func safeify(identifier: String) -> String {

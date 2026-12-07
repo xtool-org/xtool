@@ -212,9 +212,12 @@ public struct DeveloperServicesAddAppOperation: DeveloperServicesOperation {
         )
         if !declaredKeychainGroups.isEmpty {
             let identityID = context.auth.identityID
-            let groups = declaredKeychainGroups.map {
-                ProvisioningIdentifiers.keychainGroup(fromDeclared: $0, teamID: teamID, identityID: identityID)
-            }
+            let groups = ProvisioningIdentifiers.keychainGroups(
+                fromDeclared: declaredKeychainGroups,
+                appGroup: "\(teamID).\(newBundleID)",
+                teamID: teamID,
+                identityID: identityID
+            )
             try entitlements.updateEntitlements { ents in
                 ents.removeAll { $0 is KeychainAccessGroupsEntitlement }
                 ents.append(KeychainAccessGroupsEntitlement(rawValue: groups))
