@@ -79,7 +79,7 @@ struct SDKBuilder {
     static let sdkEpoch = 6
 
     // tag from https://github.com/xtool-org/darwin-tools-linux-llvm
-    static let darwinToolsVersion = "1.2.0"
+    static let darwinToolsVersion = "1.3.0"
     // tag from https://github.com/xtool-org/OpenAppleMacros
     static let oamVersion = "1.4.1"
 
