@@ -54,7 +54,12 @@ struct XcodeBuildDescriber {
                 throw Console.Error("Scheme '\(scheme)' does not build its runnable application for running.")
             }
             targetSelection = .init(
-                application: app.id, buildTargets: targets, buildImplicitDependencies: selection.buildImplicitDependencies
+                application: app.id,
+                buildTargets: targets,
+                buildImplicitDependencies: selection.buildImplicitDependencies,
+                launchBuildConfiguration: selection.launchBuildConfiguration,
+                profileBuildConfiguration: selection.profileBuildConfiguration,
+                archiveBuildConfiguration: selection.archiveBuildConfiguration,
             )
         }
         return (pif, targetSelection)
@@ -67,7 +72,10 @@ struct XcodeBuildDescriber {
         #endif
         let projectIndex = try pif.workspace.projects.indices.first
             .orThrow(Console.Error("Xcode workspace contains no projects."))
-        try pif.workspace.addUmbrellaTarget(toProjectAt: projectIndex)
+        try pif.workspace.addUmbrellaTarget(
+            toProjectAt: projectIndex,
+            configurations: pif.workspace.projects[projectIndex].buildConfigs.map(\.name),
+        )
         return pif
     }
 }
