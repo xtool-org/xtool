@@ -63,8 +63,8 @@ struct XcodeBuildDescriberTests {
         try Data("import UIKit\n".utf8).write(to: directory.appending(path: "App.swift"))
         let description = try await XToolProject.testXcode(project).describe(configuration: .debug, triple: "arm64-apple-ios")
         #expect(description.configuration == .debug)
-        #expect(try !description.pif.data().isEmpty)
-        let targets = description.pif.workspace.projects.flatMap(\.targets)
+        #expect(try !description.basePIF.data().isEmpty)
+        let targets = description.basePIF.workspace.projects.flatMap(\.targets)
         let umbrella = try #require(targets.first { $0.id == "xtool:UMBRELLA" })
         guard case .aggregate(let aggregate) = umbrella else {
             Issue.record("Expected an aggregate umbrella target")

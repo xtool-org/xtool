@@ -8,6 +8,7 @@ import SwiftBuild
 import Testing
 import XcodeProjects
 import XPIF
+import XSwiftPM
 import XUtils
 @testable import XcodePIFConversion
 @testable import XToolSupport
@@ -24,7 +25,8 @@ struct XcodePackagePIFBuilderTests {
         #expect(builder.packageReferences.count == 1)
         let loaded = try #require(builder.projects.values.first)
         #expect(!loaded.references.contains { $0.url?.lastPathComponent == "Account.swift" })
-        let packages = try await XcodePackagePIFBuilder(builder: builder, rootDirectory: URL(filePath: ".")).build()
+        let temporary = try TemporaryDirectory(name: "DiscoveredPackages")
+        let packages = try await XcodePackagePIFBuilder(builder: builder, rootDirectory: temporary.url).build()
         let workspace = try builder.build(packageProjects: packages)
         let account = try #require(packages.flatMap(\.targets).first { $0.common.name == "Account-product" })
         #expect(workspace.projects[0].targets[0].common.dependencies.contains { $0.targetId == account.id })
@@ -40,28 +42,21 @@ struct XcodePackagePIFBuilderTests {
     #endif
 
     @Test(arguments: [
-        (XCSchema.SwiftPackageVersionConstraint.revision("abc123"), "revision: \"abc123\""),
-        (.branch("feature/\"quoted\""), "branch: \"feature/\\\"quoted\\\"\""),
-        (.version("1.2.3"), "exact: \"1.2.3\""),
-        (.versionRange(min: "1.0.0", max: "2.0.0"), "\"1.0.0\"..<\"2.0.0\""),
-        (.upToNextMinorVersion("1.2.3"), ".upToNextMinor(from: \"1.2.3\")"),
-        (.upToNextMajorVersion("1.2.3"), "from: \"1.2.3\""),
+        (XCSchema.SwiftPackageVersionConstraint.revision("abc123"), SwiftPMDependency.Requirement.revision("abc123")),
+        (.branch("feature/main"), .branch("feature/main")),
+        (.version("1.2.3"), .exact("1.2.3")),
+        (.versionRange(min: "1.0.0", max: "2.0.0"), .range("1.0.0", "2.0.0")),
+        (.upToNextMinorVersion("1.2.3"), .upToNextMinor(from: "1.2.3")),
+        (.upToNextMajorVersion("1.2.3"), .upToNextMajor(from: "1.2.3")),
     ])
-    func manifestRequirements(constraint: XCSchema.SwiftPackageVersionConstraint, expected: String) throws {
-        let reference = remote(constraint)
-        let manifest = try XcodePackagePIFBuilder.manifest(references: [reference])
-        expectNoDifference(manifest, """
-        // swift-tools-version: 6.1
-        import PackageDescription
-
-        let package = Package(
-            name: "xtool-deps",
-            dependencies: [
-                .package(url: "https://example.com/Library.git", \(expected)),
-            ]
-        )
-
-        """)
+    func dependencyRequirements(
+        constraint: XCSchema.SwiftPackageVersionConstraint,
+        expected: SwiftPMDependency.Requirement
+    ) throws {
+        let dependencies = try XcodePackagePIFBuilder.dependencies(references: [remote(constraint)])
+        expectNoDifference(dependencies, [
+            .init(location: .remote(url: "https://example.com/Library.git", requirement: expected), traits: []),
+        ])
     }
 
     @Test func deduplicatesReferencesAndResolvesLocalPaths() throws {
@@ -72,16 +67,16 @@ struct XcodePackagePIFBuilderTests {
         let second = XcodePIFBuilder.PackageReference(sourceRoot: root.appending(path: "Nested"), package: .init(
             location: .local(.init(path: "../Library")), traits: ["A", "Z"]
         ))
-        let manifest = try XcodePackagePIFBuilder.manifest(references: [first, second])
-        #expect(manifest.components(separatedBy: ".package(").count == 2)
-        #expect(manifest.contains("path: \(String(reflecting: root.appending(path: "Library").path))"))
-        #expect(manifest.contains("traits: [\"A\", \"Z\"]"))
+        let dependencies = try XcodePackagePIFBuilder.dependencies(references: [first, second])
+        expectNoDifference(dependencies, [
+            .init(location: .local(path: root.appending(path: "Library").path), traits: ["A", "Z"]),
+        ])
         let remote = remote(.version("1.2.3"))
-        #expect(throws: Console.Error.self) { try XcodePackagePIFBuilder.manifest(references: [first, remote]) }
+        #expect(throws: Console.Error.self) { try XcodePackagePIFBuilder.dependencies(references: [first, remote]) }
         #expect(throws: Console.Error.self) {
-            try XcodePackagePIFBuilder.manifest(references: [remote, self.remote(.branch("main"))])
+            try XcodePackagePIFBuilder.dependencies(references: [remote, self.remote(.branch("main"))])
         }
-        #expect(throws: Console.Error.self) { try XcodePackagePIFBuilder.manifest(references: [self.remote(nil)]) }
+        #expect(throws: Console.Error.self) { try XcodePackagePIFBuilder.dependencies(references: [self.remote(nil)]) }
     }
 
     // TODO: needs an installed Darwin SDK on Linux
@@ -97,7 +92,7 @@ struct XcodePackagePIFBuilderTests {
         #endif
         let description = try await XToolProject.testXcode(fixtures.appending(path: "Packages.xcodeproj"))
             .describe(configuration: .debug, triple: triple)
-        let package = try #require(description.pif.workspace.projects.first { $0.id == "PACKAGE:localpackage" })
+        let package = try #require(description.basePIF.workspace.projects.first { $0.id == "PACKAGE:localpackage" })
         #expect(package.targets.contains { $0.common.name == "Helper" })
         #expect(!package.targets.contains { $0.common.name.contains("Tests") })
         let coordinator = try await BuildCoordinator(description: description)
@@ -165,6 +160,11 @@ struct XcodePackagePIFBuilderTests {
         let workspace = try builder.build(packageProjects: packages)
         #expect(workspace.projects[0].targets[0].common.dependencies.contains { $0.targetId == product.id })
         #expect(FileManager.default.fileExists(atPath: URL(filePath: package.projectDir).appending(path: "Package.swift").path))
+        // Like Xcode, the pin is recorded in the project itself.
+        let resolved = try String(contentsOf: builder.packageWorkspaceURL.appending(
+            path: "xcshareddata/swiftpm/Package.resolved"
+        ), encoding: .utf8)
+        #expect(resolved.contains("\"version\" : \"1.2.3\""))
     }
     #endif
 

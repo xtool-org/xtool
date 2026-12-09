@@ -61,7 +61,7 @@ actor XToolBuildServer: QueueBasedMessageHandler {
             }
             let project = try await XToolProject.discover(start: directory)
             let description = try await project.describe(configuration: .debug, triple: triple, scheme: scheme)
-            let pif = description.pif
+            let pif = description.basePIF
             let coordinator = try await BuildCoordinator(description: description)
             var buildRequest = await coordinator.buildRequest
             // The transport may have closed while the coordinator was being created.

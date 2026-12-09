@@ -8,6 +8,8 @@ public struct Toolchain: Sendable {
     public var swiftTool: FilePath
     public var swiftVersion: SwiftVersion
     public var runtimeResourcePath: FilePath
+    /// The compiler's default target triple, i.e. the host.
+    public var hostTriple: String
 }
 
 public struct ToolchainProvider: DependencyKey, Sendable {
@@ -44,6 +46,10 @@ public struct ToolchainProvider: DependencyKey, Sendable {
 
         struct SwiftTargetInfo: Decodable {
             var compilerVersion: String
+            struct Target: Decodable {
+                var triple: String
+            }
+            var target: Target
             struct Paths: Decodable {
                 var runtimeResourcePath: String
             }
@@ -86,6 +92,7 @@ public struct ToolchainProvider: DependencyKey, Sendable {
             swiftTool: swiftTool,
             swiftVersion: swiftVersion,
             runtimeResourcePath: FilePath(runtimeResourcePath),
+            hostTriple: targetInfo.target.triple,
         )
     }
 }

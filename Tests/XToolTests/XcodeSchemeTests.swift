@@ -16,21 +16,21 @@ struct XcodeSchemeTests {
         let description = try await describe(scheme: scheme)
         let selection = try #require(description.targetSelection)
         let projectName = scheme == "Primary" ? "App" : "OtherApp"
-        let app = try #require(description.pif.workspace.projects.first { $0.name == projectName }?.targets.first)
+        let app = try #require(description.basePIF.workspace.projects.first { $0.name == projectName }?.targets.first)
         expectNoDifference(selection.application, app.id)
         expectNoDifference(description.configuration, .debug) // The CLI configuration still takes precedence.
         if scheme == "Primary" {
             expectNoDifference(selection.buildTargets, [app.id])
             #expect(selection.buildImplicitDependencies)
         } else {
-            let framework = try #require(description.pif.workspace.projects.first { $0.name == "Features" }?.targets.first)
+            let framework = try #require(description.basePIF.workspace.projects.first { $0.name == "Features" }?.targets.first)
             expectNoDifference(selection.buildTargets, [framework.id, app.id])
             #expect(!selection.buildImplicitDependencies)
         }
         let original = try await describe(scheme: nil)
         #expect(original.targetSelection == nil)
-        expectNoDifference(try description.pif.data(), try original.pif.data())
-        let targets = description.pif.workspace.projects.flatMap(\.targets)
+        expectNoDifference(try description.basePIF.data(), try original.basePIF.data())
+        let targets = description.basePIF.workspace.projects.flatMap(\.targets)
         let umbrella = try #require(targets.first { $0.id == "xtool:UMBRELLA" })
         expectNoDifference(umbrella.common.dependencies.map(\.targetId),
                            targets.filter { $0.id != umbrella.id }.map(\.id))
@@ -39,7 +39,7 @@ struct XcodeSchemeTests {
     @Test func findsSchemeForStandaloneProject() async throws {
         let description = try await describe(scheme: "Primary", container: "App.xcodeproj")
         let selection = try #require(description.targetSelection)
-        let app = try #require(description.pif.workspace.projects.first { $0.name == "App" }?.targets.first)
+        let app = try #require(description.basePIF.workspace.projects.first { $0.name == "App" }?.targets.first)
         expectNoDifference(selection.application, app.id)
     }
 
@@ -51,7 +51,7 @@ struct XcodeSchemeTests {
         try XcodeProject(url: projectURL).withFormat(.pbxproj).write()
         try FileManager.default.removeItem(at: projectURL.appending(path: "project.xcproj"))
         let description = try await describe(scheme: "Primary", container: "App.xcodeproj", root: root)
-        let app = try #require(description.pif.workspace.projects.first { $0.name == "App" }?.targets.first)
+        let app = try #require(description.basePIF.workspace.projects.first { $0.name == "App" }?.targets.first)
         expectNoDifference(description.targetSelection?.application, app.id)
     }
 
@@ -152,8 +152,8 @@ struct XcodeSchemeTests {
         let project = try await XToolProject.discover(start: root)
         let configured = try await project.describe(configuration: .debug, triple: triple)
         let overridden = try await project.describe(configuration: .debug, triple: triple, scheme: "Primary")
-        let other = try #require(configured.pif.workspace.projects.first { $0.name == "OtherApp" }?.targets.first)
-        let app = try #require(configured.pif.workspace.projects.first { $0.name == "App" }?.targets.first)
+        let other = try #require(configured.basePIF.workspace.projects.first { $0.name == "OtherApp" }?.targets.first)
+        let app = try #require(configured.basePIF.workspace.projects.first { $0.name == "App" }?.targets.first)
         expectNoDifference(configured.targetSelection?.application, other.id)
         expectNoDifference(overridden.targetSelection?.application, app.id)
     }

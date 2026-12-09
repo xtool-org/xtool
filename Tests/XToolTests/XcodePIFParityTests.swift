@@ -11,7 +11,7 @@ import Dependencies
 
 struct XcodePIFParityTests {
     #if os(macOS)
-    @Test(.requiresXcode("27.2"), arguments: [
+    @Test(.requiresXcode("27.3"), arguments: [
         "Features.xcodeproj",
         "Synchronized.xcodeproj",
         "App.xcodeproj",
@@ -43,7 +43,7 @@ struct XcodePIFParityTests {
         let packages = try await withDependencies {
             $0.out.write = { _, _, _ in }
         } operation: {
-            try await XcodePackagePIFBuilder(builder: builder, rootDirectory: URL(filePath: ".")).build()
+            try await XcodePackagePIFBuilder(builder: builder, rootDirectory: temporary.url).build()
         }
         let actual = try XPIF.Container(workspace: builder.build(packageProjects: packages)).data()
         let expected = try Data(contentsOf: dump)
