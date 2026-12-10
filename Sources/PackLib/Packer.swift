@@ -204,7 +204,7 @@ public struct Packer: Sendable {
             for product in plan.iosProducts {
                 try pack(
                     product: product,
-                    binDir: binDir,
+                    binDirs: [binDir],
                     executables: nil,
                     triple: buildSettings.triple,
                     outputURL: product.directory(inApp: outputURL),
@@ -215,7 +215,7 @@ public struct Packer: Sendable {
             if let watchApp = plan.watchApp, let primaryWatch = watchBuilds.first {
                 try pack(
                     product: watchApp,
-                    binDir: primaryWatch.binDir,
+                    binDirs: watchBuilds.map(\.binDir),
                     executables: watchBuilds.map(\.executable),
                     triple: primaryWatch.triple,
                     outputURL: watchApp.directory(inApp: outputURL),
@@ -243,12 +243,16 @@ public struct Packer: Sendable {
 
     @Sendable private func pack(
         product: Plan.Product,
-        binDir: URL,
+        binDirs: [URL],
         executables: [URL]?,
         triple: String,
         outputURL: URL,
         _ group: inout ThrowingTaskGroup<Void, Error>
     ) throws {
+        guard let primaryBinDir = binDirs.first else {
+            throw StringError("No build output directory available for '\(product.product)'.")
+        }
+
         @Sendable func packFileToRoot(srcName: String) async throws {
             let srcURL = URL(fileURLWithPath: srcName)
             let destURL = outputURL.appendingPathComponent(srcURL.lastPathComponent)
@@ -258,7 +262,7 @@ public struct Packer: Sendable {
         }
 
         @Sendable func packFile(srcName: String, dstName: String? = nil, sign: Bool = false) async throws {
-            let srcURL = URL(fileURLWithPath: srcName, relativeTo: binDir)
+            let srcURL = URL(fileURLWithPath: srcName, relativeTo: primaryBinDir)
             let dstURL = URL(fileURLWithPath: dstName ?? srcURL.lastPathComponent, relativeTo: outputURL)
             try? FileManager.default.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try FileManager.default.copyItem(at: srcURL, to: dstURL)
@@ -275,22 +279,9 @@ public struct Packer: Sendable {
                 case .bundle(let package, let target):
                     try await packFile(srcName: "\(package)_\(target).bundle")
                 case .binaryTarget(let name):
-                    let src = URL(fileURLWithPath: "\(name).framework/\(name)", relativeTo: binDir)
-                    let magic = Data("!<arch>\n".utf8)
-                    let thinMagic = Data("!<thin>\n".utf8)
-                    guard let bytes = try? FileHandle(forReadingFrom: src).read(upToCount: magic.count) else {
-                        // if we can't find the binary, it might be a static framework that SwiftPM
-                        // did not copy into the .build directory. we don't need to pack it anyway.
-                        break
-                    }
-                    // if the magic matches one of these it's a static archive; don't embed it.
-                    // https://github.com/apple/llvm-project/blob/e716ff14c46490d2da6b240806c04e2beef01f40/llvm/include/llvm/Object/Archive.h#L33
-                    // swiftlint:disable:previous line_length
-                    if bytes != magic && bytes != thinMagic {
-                        try await packFile(srcName: "\(name).framework", dstName: "Frameworks/\(name).framework", sign: true)
-                    }
+                    try await Self.packBinaryTarget(name: name, binDirs: binDirs, outputURL: outputURL)
                 case .library(let name):
-                    try await packFile(srcName: "lib\(name).dylib", dstName: "Frameworks/lib\(name).dylib", sign: true)
+                    try await Self.packDynamicLibrary(name: name, binDirs: binDirs, outputURL: outputURL)
                 case .root(let source):
                     try await packFileToRoot(srcName: source)
                 }
@@ -320,7 +311,76 @@ public struct Packer: Sendable {
         }
     }
 
-    private static func buildInfoPlist(for product: Plan.Product, triple: String) -> [String: any Sendable] {
+    private static func isDynamicBinary(at url: URL) -> Bool {
+        let magic = Data("!<arch>\n".utf8)
+        let thinMagic = Data("!<thin>\n".utf8)
+        guard let bytes = try? FileHandle(forReadingFrom: url).read(upToCount: magic.count) else {
+            // If we can't find the binary, it might be a static framework that SwiftPM
+            // did not copy into the .build directory; no need to embed it.
+            return false
+        }
+        // If the magic matches an archive header, it's a static archive; don't embed it.
+        // https://github.com/apple/llvm-project/blob/e716ff14c46490d2da6b240806c04e2beef01f40/llvm/include/llvm/Object/Archive.h#L33
+        return bytes != magic && bytes != thinMagic
+    }
+
+    private static func hasDistinctSlices(_ urls: [URL]) -> Bool {
+        guard urls.count > 1, let firstData = try? Data(contentsOf: urls[0]) else {
+            return false
+        }
+        return urls.dropFirst().contains { (try? Data(contentsOf: $0)) != firstData }
+    }
+
+    private static func packBinaryTarget(name: String, binDirs: [URL], outputURL: URL) async throws {
+        guard let primaryBinDir = binDirs.first else { return }
+        let primaryBinary = URL(fileURLWithPath: "\(name).framework/\(name)", relativeTo: primaryBinDir)
+        guard isDynamicBinary(at: primaryBinary) else { return }
+
+        let srcFramework = URL(fileURLWithPath: "\(name).framework", relativeTo: primaryBinDir)
+        let dstFramework = URL(fileURLWithPath: "Frameworks/\(name).framework", relativeTo: outputURL)
+        try? FileManager.default.createDirectory(
+            at: dstFramework.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.copyItem(at: srcFramework, to: dstFramework)
+
+        if binDirs.count > 1 {
+            let slices = binDirs
+                .map { URL(fileURLWithPath: "\(name).framework/\(name)", relativeTo: $0) }
+                .filter(isDynamicBinary)
+            if hasDistinctSlices(slices) {
+                try await combineExecutables(slices, to: dstFramework.appendingPathComponent(name))
+            }
+        }
+        try Task.checkCancellation()
+    }
+
+    private static func packDynamicLibrary(name: String, binDirs: [URL], outputURL: URL) async throws {
+        guard let primaryBinDir = binDirs.first else { return }
+        let dylibName = "lib\(name).dylib"
+        let dstURL = URL(fileURLWithPath: "Frameworks/\(dylibName)", relativeTo: outputURL)
+        try? FileManager.default.createDirectory(
+            at: dstURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+
+        if binDirs.count > 1 {
+            let slices = binDirs
+                .map { URL(fileURLWithPath: dylibName, relativeTo: $0) }
+                .filter { FileManager.default.fileExists(atPath: $0.path) }
+            if hasDistinctSlices(slices) {
+                try await combineExecutables(slices, to: dstURL)
+                try Task.checkCancellation()
+                return
+            }
+        }
+
+        let srcURL = URL(fileURLWithPath: dylibName, relativeTo: primaryBinDir)
+        try FileManager.default.copyItem(at: srcURL, to: dstURL)
+        try Task.checkCancellation()
+    }
+
+    internal static func buildInfoPlist(for product: Plan.Product, triple: String) -> [String: any Sendable] {
         var info = product.infoPlist
 
         if product.type == .application {
