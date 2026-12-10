@@ -265,30 +265,31 @@ public final class WatchLockdownClient: @unchecked Sendable {
         companion: CompanionProxyClient,
         watchUDID: String,
         pairTimeout: TimeInterval = 120,
-        status: @Sendable (String) -> Void = { _ in }
+        status: @escaping @Sendable (String) -> Void = { _ in }
     ) async throws -> WatchLockdownClient {
-        let forward = try companion.startForwardingServicePort(Self.lockdownPort)
-        let connection: Device.Connection
-        do {
-            connection = try phoneDevice.connect(to: forward.localPort)
-        } catch {
-            try? companion.stopForwardingServicePort(Self.lockdownPort)
-            throw error
+        let client = try await WatchAppInstaller.runBlockingIO {
+            let forward = try companion.startForwardingServicePort(Self.lockdownPort)
+            let connection: Device.Connection
+            do {
+                connection = try phoneDevice.connect(to: forward.localPort)
+            } catch {
+                try? companion.stopForwardingServicePort(Self.lockdownPort)
+                throw error
+            }
+            return WatchLockdownClient(
+                phoneDevice: phoneDevice,
+                companion: companion,
+                watchUDID: watchUDID,
+                channel: WatchChannel(connection: connection),
+                lockdownForward: forward
+            )
         }
-
-        let client = WatchLockdownClient(
-            phoneDevice: phoneDevice,
-            companion: companion,
-            watchUDID: watchUDID,
-            channel: WatchChannel(connection: connection),
-            lockdownForward: forward
-        )
 
         do {
             try await client.establishSession(pairTimeout: pairTimeout, status: status)
             return client
         } catch {
-            client.close()
+            await WatchAppInstaller.runBlockingIOIgnoringError { client.close() }
             throw error
         }
     }
@@ -329,30 +330,48 @@ public final class WatchLockdownClient: @unchecked Sendable {
 
     private func establishSession(
         pairTimeout: TimeInterval,
-        status: @Sendable (String) -> Void
+        status: @escaping @Sendable (String) -> Void
     ) async throws {
-        if let cached = Self.loadPairRecord(forWatchUDID: watchUDID),
-           try startSession(with: cached, allowRetryOnTLSError: true) {
-            self.pairRecord = cached
-            self.loadDeviceSummary()
-            return
+        if let cached = Self.loadPairRecord(forWatchUDID: watchUDID) {
+            let connected = try await WatchAppInstaller.runBlockingIO {
+                try self.startSession(with: cached, allowRetryOnTLSError: true)
+            }
+            if connected {
+                self.pairRecord = cached
+                await WatchAppInstaller.runBlockingIOIgnoringError { self.loadDeviceSummary() }
+                return
+            }
         }
 
         // Re-open a clean lockdown connection if the cached pair record failed TLS.
-        try reconnectLockdown()
+        try await WatchAppInstaller.runBlockingIO { try self.reconnectLockdown() }
         let freshRecord = try await pair(timeout: pairTimeout, status: status)
         Self.savePairRecord(freshRecord, forWatchUDID: watchUDID)
-        guard try startSession(with: freshRecord, allowRetryOnTLSError: false) else {
+        let connected = try await WatchAppInstaller.runBlockingIO {
+            try self.startSession(with: freshRecord, allowRetryOnTLSError: false)
+        }
+        guard connected else {
             throw Error.lockdownError("StartSession failed after pairing")
         }
         self.pairRecord = freshRecord
-        self.loadDeviceSummary()
+        await WatchAppInstaller.runBlockingIOIgnoringError { self.loadDeviceSummary() }
     }
 
     private func reconnectLockdown() throws {
+        for forward in portForwards where forward.remotePort == Self.lockdownPort {
+            try? companion.stopForwardingServicePort(forward.remotePort)
+        }
+        portForwards.removeAll { $0.remotePort == Self.lockdownPort }
+
         let forward = try companion.startForwardingServicePort(Self.lockdownPort)
+        let connection: Device.Connection
+        do {
+            connection = try phoneDevice.connect(to: forward.localPort)
+        } catch {
+            try? companion.stopForwardingServicePort(Self.lockdownPort)
+            throw error
+        }
         portForwards.append(forward)
-        let connection = try phoneDevice.connect(to: forward.localPort)
         self.channel = WatchChannel(connection: connection)
     }
 
@@ -394,14 +413,19 @@ public final class WatchLockdownClient: @unchecked Sendable {
 
     private func pair(
         timeout: TimeInterval,
-        status: @Sendable (String) -> Void
+        status: @escaping @Sendable (String) -> Void
     ) async throws -> WatchPairRecord {
-        guard let pubKeyData = try getValue(key: "DevicePublicKey") as? Data,
-              !pubKeyData.isEmpty else {
-            throw Error.missingDevicePublicKey
+        let (pubKeyData, wifiAddress) = try await WatchAppInstaller.runBlockingIO {
+            guard let pubKeyData = try self.getValue(key: "DevicePublicKey") as? Data,
+                  !pubKeyData.isEmpty else {
+                throw Error.missingDevicePublicKey
+            }
+            let wifiAddress = (try? self.getValue(key: "WiFiAddress")) as? String
+            return (pubKeyData, wifiAddress)
         }
-        let wifiAddress = (try? getValue(key: "WiFiAddress")) as? String
-        let certs = try Self.generatePairCertificates(devicePublicKeyPEM: pubKeyData)
+        let certs = try await WatchAppInstaller.runBlockingIO {
+            try Self.generatePairCertificates(devicePublicKeyPEM: pubKeyData)
+        }
 
         let hostID = UUID().uuidString.uppercased()
         let systemBUID = UUID().uuidString.uppercased()
@@ -417,19 +441,21 @@ public final class WatchLockdownClient: @unchecked Sendable {
             escrowBag: nil
         )
 
-        let pairFields: [String: Any] = [
-            "HostName": ProcessInfo.processInfo.hostName,
-            "PairRecord": candidate.toLockdownPairDictionary(),
-            "ProtocolVersion": "2",
-            "PairingOptions": ["ExtendedPairingErrors": true],
-        ]
-
         let deadline = Date().addingTimeInterval(timeout)
         var notifiedUser = false
         while true {
             try Task.checkCancellation()
             do {
-                let response = try request("Pair", fields: pairFields)
+                let escrowBag = try await WatchAppInstaller.runBlockingIO {
+                    let pairFields: [String: Any] = [
+                        "HostName": ProcessInfo.processInfo.hostName,
+                        "PairRecord": candidate.toLockdownPairDictionary(),
+                        "ProtocolVersion": "2",
+                        "PairingOptions": ["ExtendedPairingErrors": true],
+                    ]
+                    let response = try self.request("Pair", fields: pairFields)
+                    return response["EscrowBag"] as? Data
+                }
                 return WatchPairRecord(
                     deviceCertificate: candidate.deviceCertificate,
                     hostCertificate: candidate.hostCertificate,
@@ -439,7 +465,7 @@ public final class WatchLockdownClient: @unchecked Sendable {
                     hostID: candidate.hostID,
                     systemBUID: candidate.systemBUID,
                     wifiMACAddress: candidate.wifiMACAddress,
-                    escrowBag: response["EscrowBag"] as? Data
+                    escrowBag: escrowBag
                 )
             } catch Error.lockdownError("PairingDialogResponsePending") {
                 if !notifiedUser {

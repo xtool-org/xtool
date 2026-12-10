@@ -146,13 +146,15 @@ struct DSDevicesWatchCommand: AsyncParsableCommand {
 
     func run() async throws {
         let phone = try await connectionOptions.client()
-        let lockdown = try LockdownClient(
-            device: phone.device,
-            label: "xtool",
-            performHandshake: true
-        )
-        let companion = CompanionProxyClient(device: phone.device, lockdownClient: lockdown)
-        let watches = try companion.discoverPairedWatches()
+        let watches = try await WatchAppInstaller.runBlockingIO {
+            let lockdown = try LockdownClient(
+                device: phone.device,
+                label: "xtool",
+                performHandshake: true
+            )
+            let companion = CompanionProxyClient(device: phone.device, lockdownClient: lockdown)
+            return try companion.discoverPairedWatches()
+        }
 
         guard !watches.isEmpty else {
             d.out.print("No paired Apple Watches found on \(phone.deviceName).")

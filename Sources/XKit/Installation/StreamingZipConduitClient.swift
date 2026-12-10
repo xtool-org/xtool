@@ -97,6 +97,7 @@ public struct StreamingZipConduitClient: Sendable {
     public func install(
         appAt appURL: URL,
         developer: Bool = true,
+        isCancelled: @Sendable () -> Bool = { Task.isCancelled },
         progress: @Sendable (String, Double?) -> Void = { _, _ in }
     ) throws {
         let setup: [String: Any] = [
@@ -115,7 +116,7 @@ public struct StreamingZipConduitClient: Sendable {
 
         progress("Uploading \(appURL.lastPathComponent)", 0)
         for entry in entries {
-            try Task.checkCancellation()
+            if isCancelled() { throw CancellationError() }
             try channel.sendRaw(entry.localFileHeader())
             switch entry.payload {
             case .empty:
@@ -128,7 +129,7 @@ public struct StreamingZipConduitClient: Sendable {
                 let handle = try FileHandle(forReadingFrom: fileURL)
                 defer { try? handle.close() }
                 while true {
-                    try Task.checkCancellation()
+                    if isCancelled() { throw CancellationError() }
                     let chunk = try handle.read(upToCount: Self.chunkSize) ?? Data()
                     if chunk.isEmpty { break }
                     try channel.sendRaw(chunk)
@@ -138,9 +139,15 @@ public struct StreamingZipConduitClient: Sendable {
             }
         }
         try channel.sendRaw(Self.centralDirectoryMarker)
+        try waitForInstallCompletion(isCancelled: isCancelled, progress: progress)
+    }
 
+    private func waitForInstallCompletion(
+        isCancelled: @Sendable () -> Bool,
+        progress: @Sendable (String, Double?) -> Void
+    ) throws {
         while true {
-            try Task.checkCancellation()
+            if isCancelled() { throw CancellationError() }
             let response = try channel.receivePlist()
             if let error = response["Error"] as? String {
                 throw Error.conduitError(error)
