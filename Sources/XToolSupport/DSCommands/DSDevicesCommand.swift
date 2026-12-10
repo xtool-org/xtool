@@ -4,7 +4,7 @@ import ArgumentParser
 import XKit
 import DeveloperAPI
 import Subprocess
-import XUtils
+import XCLIUtils
 
 struct DSDevicesCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
@@ -35,14 +35,14 @@ struct DSDevicesCommand: AsyncParsableCommand {
         )
 
         if (try? response.conflict) != nil {
-            print("Device is already registered: \(name) (\(udid))")
+            d.out.print("Device is already registered: \(name) (\(udid))")
             return
         }
 
         let device = try response.created.body.json.data
         let deviceClass = device.attributes?.deviceClass?.rawValue ?? "UNKNOWN"
         let displayName = device.attributes?.name ?? name
-        print("Registered device: \(displayName) (\(udid)) [id: \(device.id), class: \(deviceClass)]")
+        d.out.print("Registered device: \(displayName) (\(udid)) [id: \(device.id), class: \(deviceClass)]")
     }
 }
 
@@ -171,18 +171,18 @@ struct DSDevicesWatchCommand: AsyncParsableCommand {
     func run() async throws {
         let watches = try await Self.discoverPairedWatches()
         guard !watches.isEmpty else {
-            print("No paired Apple Watches found on the connected iPhone.")
+            d.out.print("No paired Apple Watches found on the connected iPhone.")
             return
         }
 
         for watch in watches {
-            print("- udid: \(watch.udid)")
-            print("  name: \(watch.name ?? "Apple Watch")")
+            d.out.print("- udid: \(watch.udid)")
+            d.out.print("  name: \(watch.name ?? "Apple Watch")")
             if let productType = watch.productType {
-                print("  product type: \(productType)")
+                d.out.print("  product type: \(productType)")
             }
-            print("  os version: \(watch.displayOSVersion)")
-            print("  recommended arch: \(watch.recommendedArch)")
+            d.out.print("  os version: \(watch.displayOSVersion)")
+            d.out.print("  recommended arch: \(watch.recommendedArch)")
         }
 
         if register {

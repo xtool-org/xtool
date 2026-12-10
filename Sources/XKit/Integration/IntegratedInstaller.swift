@@ -197,6 +197,7 @@ public actor IntegratedInstaller {
         udid: String,
         lookupMode: LookupMode,
         configureDevice: Bool,
+        postInstallSignedApp: (@Sendable (URL) async throws -> Void)? = nil,
     ) async throws -> String {
         try await self.updateStage(to: "Unpacking app", initialProgress: nil)
 
@@ -286,6 +287,9 @@ public actor IntegratedInstaller {
                 }
             }
         )
+        if let postInstallSignedApp {
+            try await postInstallSignedApp(appDir)
+        }
         return bundleID
     }
 

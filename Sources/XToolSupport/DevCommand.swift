@@ -238,6 +238,10 @@ struct DevRunCommand: AsyncParsableCommand {
 
     @OptionGroup var connectionOptions: ConnectionOptions
 
+    @Flag(
+        help: "Skip installing embedded watchOS apps directly to a paired Apple Watch"
+    ) var skipWatch = false
+
     func run() async throws {
         let output = try await PackOperation(triple: triple, buildOptions: packOptions).run()
 
@@ -262,11 +266,17 @@ struct DevRunCommand: AsyncParsableCommand {
         defer { d.out.print() }
 
         do {
+            let skipWatch = self.skipWatch
+            let phoneUDID = client.udid
             try await installer.install(
                 app: output,
-                udid: client.udid,
+                udid: phoneUDID,
                 lookupMode: .only(client.connectionType),
                 configureDevice: false,
+                postInstallSignedApp: { signedApp in
+                    guard !skipWatch else { return }
+                    try await WatchInstaller.installEmbeddedWatchApps(in: signedApp, phoneUDID: phoneUDID)
+                }
             )
         } catch let error as CancellationError {
             throw error

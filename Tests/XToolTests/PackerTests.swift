@@ -115,8 +115,7 @@ import Testing
         deploymentTarget: "9.0",
         bundleID: "com.example.MyApp.MyWatchApp",
         infoPlist: [:],
-        resources: [],
-        modules: []
+        resources: []
     )
     let dir = watchProduct.directory(inApp: baseDir)
     #expect(dir.path == "/tmp/MyApp.app/Watch/MyWatchApp.app")
