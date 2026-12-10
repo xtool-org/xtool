@@ -1,4 +1,8 @@
 import Foundation
+#if canImport(CoreFoundation)
+import func CoreFoundation.CFBooleanGetTypeID
+import func CoreFoundation.CFGetTypeID
+#endif
 
 #if canImport(Darwin)
 import Darwin
@@ -186,9 +190,20 @@ public struct StreamingZipConduitClient: Sendable {
     }
 
     internal static func normalizedPercent(_ raw: Any?) -> Double? {
-        guard let value = (raw as? NSNumber)?.doubleValue,
-              value.isFinite,
-              (0.0...100.0).contains(value) else {
+        guard let raw else { return nil }
+        if type(of: raw) == Bool.self {
+            return nil
+        }
+        guard let number = raw as? NSNumber else {
+            return nil
+        }
+        #if canImport(CoreFoundation)
+        if CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return nil
+        }
+        #endif
+        let value = number.doubleValue
+        guard value.isFinite, (0.0...100.0).contains(value) else {
             return nil
         }
         return value / 100.0

@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <stdatomic.h>
@@ -22,11 +23,45 @@
 
 #include "watch_tls.h"
 
+struct xtl_tls_cancel_token {
+    atomic_int cancelled;
+};
+
 struct xtl_tls {
     SSL_CTX *ctx;
     SSL *ssl;
+    int fd;
+    int saved_fd_flags;
+    int restore_fd_flags;
     atomic_int cancelled;
+    xtl_tls_cancel_token_t cancel_token;
 };
+
+xtl_tls_cancel_token_t xtl_tls_cancel_token_create(void) {
+    xtl_tls_cancel_token_t token = calloc(1, sizeof(struct xtl_tls_cancel_token));
+    if (token) {
+        atomic_init(&token->cancelled, 0);
+    }
+    return token;
+}
+
+void xtl_tls_cancel_token_signal(xtl_tls_cancel_token_t token) {
+    if (token) {
+        atomic_store(&token->cancelled, 1);
+    }
+}
+
+int xtl_tls_cancel_token_is_cancelled(xtl_tls_cancel_token_t token) {
+    return (token && atomic_load(&token->cancelled) != 0) ? 1 : 0;
+}
+
+void xtl_tls_cancel_token_free(xtl_tls_cancel_token_t token) {
+    free(token);
+}
+
+static int is_cancelled_any(const atomic_int *a, const atomic_int *b) {
+    return (a && atomic_load(a) != 0) || (b && atomic_load(b) != 0);
+}
 
 static void set_openssl_error(char *err_buf, size_t err_buf_len, const char *fallback) {
     if (!err_buf || err_buf_len == 0) {
@@ -115,11 +150,17 @@ static EVP_PKEY *load_public_key_pem(const void *pem, size_t len) {
     return pkey;
 }
 
-static int wait_for_ssl_io(int fd, int ssl_err, int timeout_ms, const atomic_int *cancelled) {
+static int wait_for_ssl_io(
+    int fd,
+    int ssl_err,
+    int timeout_ms,
+    const atomic_int *cancelled_a,
+    const atomic_int *cancelled_b
+) {
     const int slice_ms = 250;
     int remaining = timeout_ms;
     while (remaining > 0) {
-        if (cancelled && atomic_load(cancelled) != 0) {
+        if (is_cancelled_any(cancelled_a, cancelled_b)) {
             return -1;
         }
         struct pollfd pfd;
@@ -168,13 +209,37 @@ xtl_tls_t xtl_tls_create(
     size_t host_key_len,
     const void *device_cert_pem,
     size_t device_cert_len,
+    xtl_tls_cancel_token_t cancel_token,
     char *err_buf,
     size_t err_buf_len
 ) {
     ERR_clear_error();
 
+    const atomic_int *cancel_flag = cancel_token ? &cancel_token->cancelled : NULL;
+    if (is_cancelled_any(cancel_flag, NULL)) {
+        set_openssl_error(err_buf, err_buf_len, "TLS handshake cancelled");
+        return NULL;
+    }
+
+    int saved_fd_flags = fcntl(fd, F_GETFL, 0);
+    if (saved_fd_flags < 0) {
+        set_openssl_error(err_buf, err_buf_len, "Failed to inspect socket flags");
+        return NULL;
+    }
+    int restore_fd_flags = 0;
+    if ((saved_fd_flags & O_NONBLOCK) == 0) {
+        if (fcntl(fd, F_SETFL, saved_fd_flags | O_NONBLOCK) < 0) {
+            set_openssl_error(err_buf, err_buf_len, "Failed to enable nonblocking socket mode");
+            return NULL;
+        }
+        restore_fd_flags = 1;
+    }
+
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) {
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
         set_openssl_error(err_buf, err_buf_len, "SSL_CTX_new failed");
         return NULL;
     }
@@ -188,6 +253,9 @@ xtl_tls_t xtl_tls_create(
         set_openssl_error(err_buf, err_buf_len, "Failed to load host certificate");
         X509_free(host_cert);
         SSL_CTX_free(ctx);
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
         return NULL;
     }
     X509_free(host_cert);
@@ -206,6 +274,9 @@ xtl_tls_t xtl_tls_create(
         set_openssl_error(err_buf, err_buf_len, "Failed to load host private key");
         EVP_PKEY_free(host_key);
         SSL_CTX_free(ctx);
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
         return NULL;
     }
     EVP_PKEY_free(host_key);
@@ -214,6 +285,9 @@ xtl_tls_t xtl_tls_create(
     if (!ssl) {
         set_openssl_error(err_buf, err_buf_len, "SSL_new failed");
         SSL_CTX_free(ctx);
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
         return NULL;
     }
 
@@ -221,25 +295,46 @@ xtl_tls_t xtl_tls_create(
         set_openssl_error(err_buf, err_buf_len, "SSL_set_fd failed");
         SSL_free(ssl);
         SSL_CTX_free(ctx);
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
         return NULL;
     }
 
     while (1) {
+        if (is_cancelled_any(cancel_flag, NULL)) {
+            set_openssl_error(err_buf, err_buf_len, "TLS handshake cancelled");
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            if (restore_fd_flags) {
+                (void)fcntl(fd, F_SETFL, saved_fd_flags);
+            }
+            return NULL;
+        }
         int ret = SSL_connect(ssl);
         if (ret == 1) {
             break;
         }
         int err = SSL_get_error(ssl, ret);
         if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-            if (wait_for_ssl_io(fd, err, 30000, NULL) == 0) {
+            if (wait_for_ssl_io(fd, err, 30000, cancel_flag, NULL) == 0) {
                 continue;
             }
-            set_openssl_error(err_buf, err_buf_len, "SSL_connect timed out");
+            set_openssl_error(
+                err_buf,
+                err_buf_len,
+                is_cancelled_any(cancel_flag, NULL)
+                    ? "TLS handshake cancelled"
+                    : "SSL_connect timed out"
+            );
         } else {
             set_openssl_error(err_buf, err_buf_len, "SSL_connect failed");
         }
         SSL_free(ssl);
         SSL_CTX_free(ctx);
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
         return NULL;
     }
 
@@ -254,6 +349,9 @@ xtl_tls_t xtl_tls_create(
         SSL_shutdown(ssl);
         SSL_free(ssl);
         SSL_CTX_free(ctx);
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
         return NULL;
     }
 
@@ -262,12 +360,19 @@ xtl_tls_t xtl_tls_create(
         SSL_shutdown(ssl);
         SSL_free(ssl);
         SSL_CTX_free(ctx);
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
         set_openssl_error(err_buf, err_buf_len, "Out of memory");
         return NULL;
     }
     handle->ctx = ctx;
     handle->ssl = ssl;
+    handle->fd = fd;
+    handle->saved_fd_flags = saved_fd_flags;
+    handle->restore_fd_flags = restore_fd_flags;
     atomic_init(&handle->cancelled, 0);
+    handle->cancel_token = cancel_token;
     return handle;
 }
 
@@ -281,8 +386,9 @@ int xtl_tls_write_all(xtl_tls_t tls, const void *data, size_t len) {
     const unsigned char *ptr = (const unsigned char *)data;
     size_t remaining = len;
     int fd = SSL_get_fd(tls->ssl);
+    const atomic_int *token_flag = tls->cancel_token ? &tls->cancel_token->cancelled : NULL;
     while (remaining > 0) {
-        if (atomic_load(&tls->cancelled) != 0) {
+        if (is_cancelled_any(&tls->cancelled, token_flag)) {
             return -1;
         }
         int chunk = remaining > (size_t)INT_MAX ? INT_MAX : (int)remaining;
@@ -293,7 +399,7 @@ int xtl_tls_write_all(xtl_tls_t tls, const void *data, size_t len) {
         } else {
             int err = SSL_get_error(tls->ssl, n);
             if ((err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
-                && wait_for_ssl_io(fd, err, 60000, &tls->cancelled) == 0) {
+                && wait_for_ssl_io(fd, err, 60000, &tls->cancelled, token_flag) == 0) {
                 continue;
             }
             return -1;
@@ -306,8 +412,9 @@ int xtl_tls_read_exact(xtl_tls_t tls, void *buf, size_t len) {
     unsigned char *ptr = (unsigned char *)buf;
     size_t remaining = len;
     int fd = SSL_get_fd(tls->ssl);
+    const atomic_int *token_flag = tls->cancel_token ? &tls->cancel_token->cancelled : NULL;
     while (remaining > 0) {
-        if (atomic_load(&tls->cancelled) != 0) {
+        if (is_cancelled_any(&tls->cancelled, token_flag)) {
             return -1;
         }
         int chunk = remaining > (size_t)INT_MAX ? INT_MAX : (int)remaining;
@@ -318,7 +425,7 @@ int xtl_tls_read_exact(xtl_tls_t tls, void *buf, size_t len) {
         } else {
             int err = SSL_get_error(tls->ssl, n);
             if ((err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
-                && wait_for_ssl_io(fd, err, 120000, &tls->cancelled) == 0) {
+                && wait_for_ssl_io(fd, err, 120000, &tls->cancelled, token_flag) == 0) {
                 continue;
             }
             return -1;
@@ -337,6 +444,9 @@ void xtl_tls_free(xtl_tls_t tls) {
     }
     if (tls->ctx) {
         SSL_CTX_free(tls->ctx);
+    }
+    if (tls->restore_fd_flags) {
+        (void)fcntl(tls->fd, F_SETFL, tls->saved_fd_flags);
     }
     free(tls);
 }

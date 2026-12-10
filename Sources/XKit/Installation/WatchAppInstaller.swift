@@ -78,6 +78,7 @@ public enum WatchAppInstaller {
             status: status
         )
 
+        let installError: (any Swift.Error)?
         do {
             let name = watchLockdown.displayName ?? "Apple Watch"
             let product = watchLockdown.productType.map { " (\($0))" } ?? ""
@@ -114,13 +115,19 @@ public enum WatchAppInstaller {
                 }
             } onCancel: {
                 cancelled.setValue(true)
+                watchLockdown.cancel()
                 activeChannel.value?.cancel()
             }
-            await runBlockingIOIgnoringError { watchLockdown.close() }
-            return .installed(watchApps.count)
+            installError = nil
         } catch {
-            await runBlockingIOIgnoringError { watchLockdown.close() }
-            throw error
+            installError = error
         }
+
+        await runBlockingIOIgnoringError { watchLockdown.close() }
+        if let installError {
+            throw installError
+        }
+        try Task.checkCancellation()
+        return .installed(watchApps.count)
     }
 }

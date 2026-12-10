@@ -159,15 +159,49 @@ import Testing
     #expect(PairedWatchInfo.recommendedArch(forProductType: "Unknown") == nil)
 }
 
-@Test func streamingZipConduitNormalizesOnlyValidPercentages() {
+@Test func streamingZipConduitNormalizesOnlyValidPercentages() throws {
     #expect(StreamingZipConduitClient.normalizedPercent(0) == 0.0)
+    #expect(StreamingZipConduitClient.normalizedPercent(1) == 0.01)
     #expect(StreamingZipConduitClient.normalizedPercent(50) == 0.5)
     #expect(StreamingZipConduitClient.normalizedPercent(100) == 1.0)
+    #expect(StreamingZipConduitClient.normalizedPercent(true) == nil)
+    #expect(StreamingZipConduitClient.normalizedPercent(false) == nil)
+    #expect(StreamingZipConduitClient.normalizedPercent(NSNumber(value: true)) == nil)
+    #expect(StreamingZipConduitClient.normalizedPercent(NSNumber(value: false)) == nil)
+    #expect(StreamingZipConduitClient.normalizedPercent(NSNumber(value: 0)) == 0.0)
+    #expect(StreamingZipConduitClient.normalizedPercent(NSNumber(value: 1)) == 0.01)
     #expect(StreamingZipConduitClient.normalizedPercent(-1) == nil)
     #expect(StreamingZipConduitClient.normalizedPercent(101) == nil)
     #expect(StreamingZipConduitClient.normalizedPercent(Double.nan) == nil)
     #expect(StreamingZipConduitClient.normalizedPercent(Double.infinity) == nil)
     #expect(StreamingZipConduitClient.normalizedPercent("50") == nil)
+
+    // Verify plist-decoded booleans are rejected while numeric 0 and 1 remain valid.
+    let plistXML = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+        <key>BoolTrue</key><true/>
+        <key>BoolFalse</key><false/>
+        <key>NumZero</key><integer>0</integer>
+        <key>NumOne</key><integer>1</integer>
+        <key>RealOne</key><real>1.0</real>
+    </dict>
+    </plist>
+    """
+    let plist = try #require(
+        PropertyListSerialization.propertyList(
+            from: Data(plistXML.utf8),
+            options: [],
+            format: nil
+        ) as? [String: Any]
+    )
+    #expect(StreamingZipConduitClient.normalizedPercent(plist["BoolTrue"]) == nil)
+    #expect(StreamingZipConduitClient.normalizedPercent(plist["BoolFalse"]) == nil)
+    #expect(StreamingZipConduitClient.normalizedPercent(plist["NumZero"]) == 0.0)
+    #expect(StreamingZipConduitClient.normalizedPercent(plist["NumOne"]) == 0.01)
+    #expect(StreamingZipConduitClient.normalizedPercent(plist["RealOne"]) == 0.01)
 }
 
 @Test func watchInstallerDiscoversOnlyEmbeddedWatchAppDirectories() throws {

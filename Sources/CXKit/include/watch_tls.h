@@ -7,12 +7,31 @@
 #pragma clang assume_nonnull begin
 
 typedef struct xtl_tls *xtl_tls_t;
+typedef struct xtl_tls_cancel_token *xtl_tls_cancel_token_t;
+
+/// Allocates a thread-safe cancellation token that can be passed to `xtl_tls_create`
+/// so cancellation is observed during both the TLS handshake and subsequent I/O.
+_Nullable xtl_tls_cancel_token_t xtl_tls_cancel_token_create(void);
+
+/// Signals cancellation on `token`. Safe to call from any thread while `token` is alive.
+void xtl_tls_cancel_token_signal(xtl_tls_cancel_token_t token);
+
+/// Returns non-zero if `token` has been signalled.
+int xtl_tls_cancel_token_is_cancelled(xtl_tls_cancel_token_t token);
+
+/// Frees `token`. Must only be called after any `xtl_tls_t` referencing it has been freed.
+void xtl_tls_cancel_token_free(xtl_tls_cancel_token_t token);
 
 /// Wraps an already-connected socket file descriptor in a TLS 1.2+ client session
 /// using the supplied PEM-encoded host certificate, optional root certificate, host
 /// private key, and expected Watch device certificate from the pairing record.
 /// Verifies the peer certificate matches `device_cert_pem` before returning.
-/// Does not take ownership of `fd`.
+///
+/// Ensures `O_NONBLOCK` is enabled on `fd` while the TLS session is active so
+/// cancellation is observed promptly by `SSL_connect`, `SSL_read`, and `SSL_write`;
+/// if `fd` was originally blocking, its previous descriptor flags are restored on
+/// failure or when `xtl_tls_free` is called. Does not take ownership of `fd` or
+/// `cancel_token`.
 _Nullable xtl_tls_t xtl_tls_create(
     int fd,
     const void *host_cert_pem,
@@ -23,6 +42,7 @@ _Nullable xtl_tls_t xtl_tls_create(
     size_t host_key_len,
     const void *device_cert_pem,
     size_t device_cert_len,
+    _Nullable xtl_tls_cancel_token_t cancel_token,
     char * _Nullable err_buf,
     size_t err_buf_len
 );
