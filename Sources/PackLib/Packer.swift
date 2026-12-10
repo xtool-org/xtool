@@ -393,7 +393,14 @@ public struct Packer: Sendable {
             }
             triples = filtered.isEmpty ? ["arm64-apple-watchos-simulator"] : filtered
         } else {
-            triples = archs.map { "\($0)-apple-watchos" }
+            let filtered = archs.compactMap { arch -> String? in
+                switch arch {
+                case "arm64": "arm64-apple-watchos"
+                case "arm64_32": "arm64_32-apple-watchos"
+                default: nil
+                }
+            }
+            triples = filtered.isEmpty ? ["arm64-apple-watchos", "arm64_32-apple-watchos"] : filtered
         }
         var seen: Set<String> = []
         return triples.filter { seen.insert($0).inserted }

@@ -41,6 +41,14 @@ import Testing
             == ["arm64-apple-watchos"]
     )
     #expect(
+        Packer.watchTriples(for: ["arm64", "x86_64"], hostTriple: "arm64-apple-ios")
+            == ["arm64-apple-watchos"]
+    )
+    #expect(
+        Packer.watchTriples(for: ["x86_64"], hostTriple: "arm64-apple-ios")
+            == ["arm64-apple-watchos", "arm64_32-apple-watchos"]
+    )
+    #expect(
         Packer.watchTriples(for: nil, hostTriple: "arm64-apple-ios-simulator")
             == ["arm64-apple-watchos-simulator"]
     )

@@ -266,10 +266,7 @@ struct DSDevicesWatchCommand: AsyncParsableCommand {
     }
 
     private static func discoverPairedWatches() async throws -> [DiscoveredWatch] {
-        var candidates: [Subprocess.Executable] = [.name("python3")]
-        if let venvPython = findPyMobileDevice3Python() {
-            candidates.append(.path(venvPython))
-        }
+        let candidates = WatchInstaller.pythonCandidates()
 
         var missingPyMobileDevice3 = false
         var lastError: String?
@@ -338,34 +335,5 @@ struct DSDevicesWatchCommand: AsyncParsableCommand {
         }
 
         return .failed(stderr.isEmpty ? "python exited with \(status)" : stderr)
-    }
-
-    private static func findPyMobileDevice3Python() -> FilePath? {
-        var searchDirs = (ProcessInfo.processInfo.environment["PATH"] ?? "")
-            .split(separator: ":")
-            .map(String.init)
-        let localBin = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".local/bin").path
-        if !searchDirs.contains(localBin) {
-            searchDirs.append(localBin)
-        }
-
-        for dir in searchDirs {
-            let cliPath = URL(fileURLWithPath: dir).appendingPathComponent("pymobiledevice3").path
-            guard FileManager.default.isExecutableFile(atPath: cliPath),
-                  let content = try? String(contentsOfFile: cliPath, encoding: .utf8),
-                  let firstLine = content.split(separator: "\n", maxSplits: 1).first,
-                  firstLine.hasPrefix("#!") else {
-                continue
-            }
-            let shebang = firstLine.dropFirst(2).trimmingCharacters(in: .whitespaces)
-            guard let interpreter = shebang.split(separator: " ").first.map(String.init),
-                  interpreter != "/usr/bin/env",
-                  FileManager.default.isExecutableFile(atPath: interpreter) else {
-                continue
-            }
-            return FilePath(interpreter)
-        }
-        return nil
     }
 }

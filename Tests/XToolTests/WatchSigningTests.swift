@@ -157,3 +157,26 @@ import Testing
     #expect(DSDevicesWatchCommand.recommendedArch(forProductType: "Watch5,1") == "arm64_32")
     #expect(DSDevicesWatchCommand.recommendedArch(forProductType: nil) == "arm64_32")
 }
+
+@Test func watchInstallerDiscoversOnlyEmbeddedWatchAppDirectories() throws {
+    let fm = FileManager.default
+    let tempRoot = fm.temporaryDirectory.appendingPathComponent("WatchInstallerTests-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: tempRoot) }
+
+    let appRoot = tempRoot.appendingPathComponent("Companion.app")
+    let watchAppA = appRoot.appendingPathComponent("Watch/Alpha.app")
+    let watchAppB = appRoot.appendingPathComponent("Watch/Beta.app")
+    let ignoredFramework = appRoot.appendingPathComponent("Watch/Helper.framework")
+    let ignoredFile = appRoot.appendingPathComponent("Watch/NotADir.app")
+
+    for dir in [watchAppA, watchAppB, ignoredFramework] {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    try Data("stub".utf8).write(to: ignoredFile)
+
+    let discovered = WatchInstaller.discoverWatchApps(in: appRoot).map { $0.standardizedFileURL.path }
+    #expect(discovered == [
+        watchAppA.standardizedFileURL.path,
+        watchAppB.standardizedFileURL.path,
+    ])
+}
