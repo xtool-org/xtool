@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <limits.h>
 #include <poll.h>
 #include <stdio.h>
@@ -117,7 +118,10 @@ static int wait_for_ssl_io(int fd, int ssl_err, int timeout_ms) {
     pfd.fd = fd;
     pfd.events = (ssl_err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
     pfd.revents = 0;
-    int rc = poll(&pfd, 1, timeout_ms);
+    int rc;
+    do {
+        rc = poll(&pfd, 1, timeout_ms);
+    } while (rc < 0 && errno == EINTR);
     return rc > 0 ? 0 : -1;
 }
 
@@ -459,6 +463,12 @@ cleanup:
 void xtl_pair_certs_free(xtl_pair_certs_t *certs) {
     if (!certs) {
         return;
+    }
+    if (certs->root_key_pem && certs->root_key_len > 0) {
+        OPENSSL_cleanse(certs->root_key_pem, certs->root_key_len);
+    }
+    if (certs->host_key_pem && certs->host_key_len > 0) {
+        OPENSSL_cleanse(certs->host_key_pem, certs->host_key_len);
     }
     free(certs->root_cert_pem);
     free(certs->root_key_pem);
