@@ -64,11 +64,15 @@ public struct AutoSigner {
 
         try didProvision()
 
+        var renamedBundleIDs: [String: String] = [:]
         for (url, info) in provisioningDict {
             let infoPlist = url.appendingPathComponent("Info.plist")
             guard let data = try? Data(contentsOf: infoPlist),
                 let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
                 else { throw Error.errorReading(infoPlist.lastPathComponent) }
+            if let oldBundleID = dict["CFBundleIdentifier"] as? String {
+                renamedBundleIDs[oldBundleID] = info.newBundleID
+            }
             let nsDict = NSMutableDictionary(dictionary: dict)
             nsDict["CFBundleIdentifier"] = info.newBundleID
             guard nsDict.write(to: infoPlist, atomically: true) else {
@@ -80,6 +84,16 @@ public struct AutoSigner {
                 try FileManager.default.removeItem(at: profURL)
             }
             try info.mobileprovision.data().write(to: profURL)
+        }
+
+        // Keep Watch companion/extension bundle ID references in sync with
+        // the provisioned bundle IDs before signing.
+        for url in provisioningDict.keys {
+            try Self.rewriteCompanionReferences(
+                in: url,
+                mainBundleID: mainInfo.newBundleID,
+                mapping: renamedBundleIDs
+            )
         }
 
         let encoder = PropertyListEncoder()
@@ -99,4 +113,56 @@ public struct AutoSigner {
         return mainInfo.newBundleID
     }
 
+    internal static func rewriteCompanionReferences(
+        in bundle: URL,
+        mainBundleID: String,
+        mapping: [String: String]
+    ) throws {
+        let infoPlist = bundle.appendingPathComponent("Info.plist")
+        var format = PropertyListSerialization.PropertyListFormat.xml
+        guard let data = try? Data(contentsOf: infoPlist),
+              var dict = try? PropertyListSerialization.propertyList(
+                  from: data,
+                  options: [],
+                  format: &format
+              ) as? [String: Any] else {
+            throw Error.errorReading(infoPlist.lastPathComponent)
+        }
+
+        var modified = false
+
+        if let oldCompanionID = dict["WKCompanionAppBundleIdentifier"] as? String {
+            let newCompanionID = mapping[oldCompanionID] ?? mainBundleID
+            if newCompanionID != oldCompanionID {
+                dict["WKCompanionAppBundleIdentifier"] = newCompanionID
+                modified = true
+            }
+        }
+
+        if var nsExtension = dict["NSExtension"] as? [String: Any],
+           var extAttributes = nsExtension["NSExtensionAttributes"] as? [String: Any],
+           let oldWatchAppID = extAttributes["WKAppBundleIdentifier"] as? String {
+            let newWatchAppID = mapping[oldWatchAppID] ?? oldWatchAppID
+            if newWatchAppID != oldWatchAppID {
+                extAttributes["WKAppBundleIdentifier"] = newWatchAppID
+                nsExtension["NSExtensionAttributes"] = extAttributes
+                dict["NSExtension"] = nsExtension
+                modified = true
+            }
+        }
+
+        guard modified else { return }
+
+        let outputFormat: PropertyListSerialization.PropertyListFormat = format == .binary ? .binary : .xml
+        do {
+            let serialized = try PropertyListSerialization.data(
+                fromPropertyList: dict,
+                format: outputFormat,
+                options: 0
+            )
+            try serialized.write(to: infoPlist, options: .atomic)
+        } catch {
+            throw Error.errorWriting(infoPlist.lastPathComponent)
+        }
+    }
 }

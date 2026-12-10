@@ -127,7 +127,7 @@ public struct DeveloperServicesFetchProfileOperation: DeveloperServicesOperation
 extension Components.Schemas.Device.AttributesPayload.DeviceClassPayload.Value1Payload {
     fileprivate var supportsIOSApps: Bool {
         switch self {
-        case .ipad, .iphone, .ipod: true
+        case .ipad, .iphone, .ipod, .appleWatch: true
         default: false
         }
     }

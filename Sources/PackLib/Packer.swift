@@ -24,6 +24,10 @@ public struct Packer: Sendable {
             )
         }
 
+        let platformDeclaration = buildSettings.triple.contains("watchos")
+            ? ".watchOS(\"\(plan.app.deploymentTarget)\")"
+            : ".iOS(\"\(plan.app.deploymentTarget)\")"
+
         let packageSwift = packageDir.appendingPathComponent("Package.swift")
         let contents = """
         // swift-tools-version: 6.0
@@ -31,14 +35,14 @@ public struct Packer: Sendable {
         let package = Package(
             name: "\(plan.app.product)-Builder",
             platforms: [
-                .iOS("\(plan.app.deploymentTarget)"),
+                \(platformDeclaration),
             ],
             dependencies: [
                 .package(name: "RootPackage", path: "../.."),
             ],
             targets: [
                 \(
-                    plan.allProducts.map {
+                    plan.iosProducts.map {
                         """
                         .executableTarget(
                             name: "\($0.targetName)",
@@ -56,7 +60,7 @@ public struct Packer: Sendable {
         """
         try Data(contents.utf8).write(to: packageSwift)
 
-        for product in plan.allProducts {
+        for product in plan.iosProducts {
             let sources: URL = packageDir.appendingPathComponent("Sources/\(product.targetName)", isDirectory: true)
             try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
             try Data().write(to: sources.appendingPathComponent("stub.c", isDirectory: false))
@@ -85,32 +89,136 @@ public struct Packer: Sendable {
         .checkSuccess()
     }
 
+    private struct WatchBuild: Sendable {
+        let triple: String
+        let binDir: URL
+        let executable: URL
+    }
+
+    private func buildWatchApp(_ watchApp: Plan.Product) async throws -> [WatchBuild] {
+        let watchTriples = Self.watchTriples(for: watchApp.architectures, hostTriple: buildSettings.triple)
+        guard !watchTriples.isEmpty else {
+            throw StringError("No watchOS target triples could be determined for '\(watchApp.product)'.")
+        }
+
+        let xtoolDir = URL(fileURLWithPath: "xtool")
+        let watchPackageDir = xtoolDir.appendingPathComponent(".xtool-watch-tmp")
+        try? FileManager.default.removeItem(at: watchPackageDir)
+        try FileManager.default.createDirectory(at: watchPackageDir, withIntermediateDirectories: true)
+
+        if URL(fileURLWithPath: "Packages").dirExists {
+            try FileManager.default.createSymbolicLink(
+                atPath: watchPackageDir.appendingPathComponent("Packages").path,
+                withDestinationPath: "../../Packages"
+            )
+        }
+
+        let packageSwift = watchPackageDir.appendingPathComponent("Package.swift")
+        let contents = """
+        // swift-tools-version: 6.0
+        import PackageDescription
+        let package = Package(
+            name: "\(watchApp.product)-WatchBuilder",
+            platforms: [
+                .watchOS("\(watchApp.deploymentTarget)"),
+            ],
+            dependencies: [
+                .package(name: "RootPackage", path: "../.."),
+            ],
+            targets: [
+                .executableTarget(
+                    name: "\(watchApp.targetName)",
+                    dependencies: [
+                        .product(name: "\(watchApp.product)", package: "RootPackage"),
+                    ],
+                    linkerSettings: \(watchApp.linkerSettings)
+                )
+            ]
+        )\n
+        """
+        try Data(contents.utf8).write(to: packageSwift)
+
+        let sources = watchPackageDir.appendingPathComponent("Sources/\(watchApp.targetName)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
+        try Data().write(to: sources.appendingPathComponent("stub.c", isDirectory: false))
+
+        var builds: [WatchBuild] = []
+        for watchTriple in watchTriples {
+            let scratchPath = ".build/watch-\(watchTriple)"
+            let buildConfig = try await buildSettings
+                .withTriple(watchTriple)
+                .withPackagePath(watchPackageDir.path)
+                .swiftPMInvocation(
+                    forTool: "build",
+                    arguments: [
+                        "--scratch-path", scratchPath,
+                        "--disable-automatic-resolution",
+                    ],
+                )
+            try await Subprocess.run(
+                buildConfig,
+                output: .currentStandardOutput,
+                error: .currentStandardError,
+            )
+            .checkSuccess()
+
+            let binDir = URL(
+                fileURLWithPath: "\(scratchPath)/\(binPath(for: watchTriple))",
+                isDirectory: true
+            )
+            let executable = binDir.appendingPathComponent(watchApp.targetName)
+            builds.append(WatchBuild(triple: watchTriple, binDir: binDir, executable: executable))
+        }
+
+        return builds
+    }
+
+    private func binPath(for triple: String) -> String {
+        switch buildSettings.buildSystem {
+        case .swiftPM:
+            "\(triple)/\(buildSettings.configuration.rawValue)"
+        case .swiftBuild:
+            "out/Products/\(buildSettings.configuration.swiftBuildValue)-\(Self.swiftBuildPlatformName(for: triple))"
+        }
+    }
+
     public func pack() async throws -> URL {
         try await build()
+
+        let watchBuilds: [WatchBuild] = if let watchApp = plan.watchApp {
+            try await buildWatchApp(watchApp)
+        } else {
+            []
+        }
 
         let output = try TemporaryDirectory(name: "\(plan.app.product).app")
 
         let outputURL = output.url
 
-        let binPath: String
-        switch buildSettings.buildSystem {
-        case .swiftPM:
-            binPath = "\(buildSettings.triple)/\(buildSettings.configuration.rawValue)"
-        case .swiftBuild:
-            let platformName = buildSettings.triple.contains("simulator") ? "iphonesimulator" : "iphoneos"
-            binPath = "out/Products/\(buildSettings.configuration.swiftBuildValue)-\(platformName)"
-        }
         let binDir = URL(
-            fileURLWithPath: ".build/\(binPath)",
+            fileURLWithPath: ".build/\(binPath(for: buildSettings.triple))",
             isDirectory: true
         )
 
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for product in plan.allProducts {
+            for product in plan.iosProducts {
                 try pack(
                     product: product,
                     binDir: binDir,
+                    executables: nil,
+                    triple: buildSettings.triple,
                     outputURL: product.directory(inApp: outputURL),
+                    &group
+                )
+            }
+
+            if let watchApp = plan.watchApp, let primaryWatch = watchBuilds.first {
+                try pack(
+                    product: watchApp,
+                    binDir: primaryWatch.binDir,
+                    executables: watchBuilds.map(\.executable),
+                    triple: primaryWatch.triple,
+                    outputURL: watchApp.directory(inApp: outputURL),
                     &group
                 )
             }
@@ -136,6 +244,8 @@ public struct Packer: Sendable {
     @Sendable private func pack(
         product: Plan.Product,
         binDir: URL,
+        executables: [URL]?,
+        triple: String,
         outputURL: URL,
         _ group: inout ThrowingTaskGroup<Void, Error>
     ) throws {
@@ -192,15 +302,23 @@ public struct Packer: Sendable {
             }
         }
         group.addTask {
-            try await packFile(srcName: product.targetName, dstName: product.product)
+            if let executables, executables.count > 1 {
+                try await Self.combineExecutables(executables, to: outputURL.appendingPathComponent(product.product))
+            } else {
+                try await packFile(srcName: product.targetName, dstName: product.product)
+            }
         }
         group.addTask {
             var info = product.infoPlist
 
             if product.type == .application {
-                info["UIRequiredDeviceCapabilities"] = ["arm64"]
-                info["LSRequiresIPhoneOS"] = true
-                info["CFBundleSupportedPlatforms"] = Packer.cfBundleSupportedPlatforms(for: buildSettings.triple)
+                if !triple.contains("watchos") {
+                    info["UIRequiredDeviceCapabilities"] = ["arm64"]
+                    info["LSRequiresIPhoneOS"] = true
+                }
+                info["CFBundleSupportedPlatforms"] = Packer.cfBundleSupportedPlatforms(for: triple)
+            } else if product.type == .watchApplication {
+                info["CFBundleSupportedPlatforms"] = Packer.cfBundleSupportedPlatforms(for: triple)
             }
 
             if let iconPath = product.iconPath {
@@ -218,6 +336,80 @@ public struct Packer: Sendable {
         }
     }
 
+    private static func locateLipo() async throws -> URL {
+        if let llvmLipo = try? await ToolRegistry.locate("llvm-lipo") {
+            return llvmLipo
+        }
+        if let lipo = try? await ToolRegistry.locate("lipo") {
+            return lipo
+        }
+        #if !os(macOS)
+        if let sdk = try? DarwinSDK.current() {
+            for name in ["llvm-lipo", "lipo"] {
+                let candidate = sdk.bundle.appendingPathComponent("toolset/bin/\(name)")
+                if FileManager.default.isExecutableFile(atPath: candidate.path) {
+                    return candidate
+                }
+            }
+        }
+        #endif
+        throw StringError("Could not find 'llvm-lipo' or 'lipo' in PATH to create a universal watchOS binary.")
+    }
+
+    private static func combineExecutables(_ executables: [URL], to destination: URL) async throws {
+        let lipoURL = try await locateLipo()
+        try await Subprocess.run(
+            .path(FilePath(lipoURL.path)),
+            arguments: .init(["-create"] + executables.map(\.path) + ["-output", destination.path]),
+            output: .currentStandardOutput,
+            error: .currentStandardError,
+        )
+        .checkSuccess()
+    }
+
+    static func watchTriples(for architectures: [String]?, hostTriple: String) -> [String] {
+        let archs = architectures ?? ["arm64", "arm64_32"]
+        let triples: [String]
+        if hostTriple.contains("simulator") {
+            let filtered = archs.compactMap { arch -> String? in
+                switch arch {
+                case "arm64": "arm64-apple-watchos-simulator"
+                case "x86_64": "x86_64-apple-watchos-simulator"
+                default: nil
+                }
+            }
+            triples = filtered.isEmpty ? ["arm64-apple-watchos-simulator"] : filtered
+        } else {
+            triples = archs.map { "\($0)-apple-watchos" }
+        }
+        var seen: Set<String> = []
+        return triples.filter { seen.insert($0).inserted }
+    }
+
+    static func swiftBuildPlatformName(for triple: String) -> String {
+        let components = triple.split(separator: "-").map(String.init)
+        guard let appleIndex = components.firstIndex(of: "apple"),
+              components.indices.contains(appleIndex + 1) else {
+            return triple.contains("simulator") ? "iphonesimulator" : "iphoneos"
+        }
+
+        let os = components[appleIndex + 1].prefix { !$0.isNumber }
+        switch os {
+        case "ios" where components.contains("simulator"):
+            return "iphonesimulator"
+        case "ios":
+            return "iphoneos"
+        case "watchos" where components.contains("simulator"):
+            return "watchsimulator"
+        case "watchos":
+            return "watchos"
+        case "macos", "macosx":
+            return "macosx"
+        default:
+            return components.contains("simulator") ? "iphonesimulator" : "iphoneos"
+        }
+    }
+
     static func cfBundleSupportedPlatforms(for triple: String) -> [String] {
         let components = triple.split(separator: "-").map(String.init)
         guard let appleIndex = components.firstIndex(of: "apple"),
@@ -231,6 +423,10 @@ public struct Packer: Sendable {
             return ["iPhoneSimulator"]
         case "ios":
             return ["iPhoneOS"]
+        case "watchos" where components.contains("simulator"):
+            return ["WatchSimulator"]
+        case "watchos":
+            return ["WatchOS"]
         case "macos", "macosx":
             return ["MacOSX"]
         default:
@@ -242,7 +438,7 @@ public struct Packer: Sendable {
 extension Plan.Product {
     fileprivate var linkerSettings: String {
         switch self.type {
-        case .application: """
+        case .application, .watchApplication: """
         [
             .unsafeFlags([
                 "-Xlinker", "-rpath", "-Xlinker", "@executable_path/Frameworks",
