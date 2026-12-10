@@ -84,8 +84,8 @@ public struct DeveloperServicesFetchProfileOperation: DeveloperServicesOperation
             .ok.body.json.data
             .filter { $0.attributes?.name == profileName }
 
-            for profile in matchingProfiles {
-                _ = try await context.developerAPIClient.profilesDeleteInstance(path: .init(id: profile.id)).noContent
+            _ = try await matchingProfiles.concurrentMap {
+                try await context.developerAPIClient.profilesDeleteInstance(path: .init(id: $0.id)).noContent
             }
         }
 
@@ -127,6 +127,7 @@ public struct DeveloperServicesFetchProfileOperation: DeveloperServicesOperation
 extension Components.Schemas.Device.AttributesPayload.DeviceClassPayload.Value1Payload {
     fileprivate var supportsIOSApps: Bool {
         switch self {
+        // watchOS apps use IOS_APP_DEVELOPMENT profiles and require registered Apple Watch UDIDs.
         case .ipad, .iphone, .ipod, .appleWatch: true
         default: false
         }

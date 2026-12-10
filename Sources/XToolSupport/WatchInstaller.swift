@@ -6,6 +6,7 @@ import XUtils
 enum WatchInstaller {
     private static let installScript = #"""
     import asyncio
+    import inspect
     import sys
     from pathlib import Path
 
@@ -17,6 +18,14 @@ enum WatchInstaller {
     except Exception:
         print("XTOOL_WATCH_STATUS:missing_pymobiledevice3", flush=True)
         sys.exit(42)
+
+    if not inspect.iscoroutinefunction(create_using_usbmux):
+        print(
+            "[Watch] Direct watch install requires pymobiledevice3 >= 6 (async API). "
+            "Upgrade with `uv tool upgrade pymobiledevice3` or pass `--skip-watch`.",
+            flush=True,
+        )
+        sys.exit(43)
 
     class CompanionLockdownClient(LockdownClient):
         def __init__(self, service, host_id, phone_udid, companion, identifier=None,
@@ -43,22 +52,38 @@ enum WatchInstaller {
                     pass
             self._forwarded_ports.clear()
 
+    def extract_udids(raw_watches):
+        udids = []
+        for entry in raw_watches or []:
+            udid = entry if isinstance(entry, str) else entry.get("UDID") if isinstance(entry, dict) else None
+            if udid:
+                udids.append(udid)
+        return udids
+
     async def main():
         phone_udid = sys.argv[1]
         watch_apps = [Path(p) for p in sys.argv[2:]]
         phone_ld = await create_using_usbmux(serial=phone_udid)
         companion = CompanionProxyService(phone_ld)
-        watches = await companion.list()
-        if not watches:
-            print("[Watch] No paired Apple Watch detected; skipping direct watch install.", flush=True)
-            return
-
-        watch_udid = watches[0]
-        lockdown_fwd = await companion.start_forwarding_service_port(62078)
-        service = await ServiceConnection.create_using_usbmux(phone_ld.udid, lockdown_fwd)
+        lockdown_fwd = None
+        service = None
         watch_ld = None
         try:
+            watch_udids = extract_udids(await companion.list())
+            if not watch_udids:
+                print("[Watch] No paired Apple Watch detected; skipping direct watch install.", flush=True)
+                return
+
+            watch_udid = watch_udids[0]
+            if len(watch_udids) > 1:
+                print(
+                    f"[Watch] Multiple paired Apple Watches found ({len(watch_udids)}); targeting {watch_udid}.",
+                    flush=True,
+                )
+            lockdown_fwd = await companion.start_forwarding_service_port(62078)
+            service = await ServiceConnection.create_using_usbmux(phone_ld.udid, lockdown_fwd)
             print(f"[Watch] Connecting to paired Apple Watch ({watch_udid})...", flush=True)
+            print("[Watch] If prompted on your Apple Watch, tap \"Trust\" to pair.", flush=True)
             watch_ld = await CompanionLockdownClient.create(
                 service,
                 identifier=watch_udid,
@@ -78,12 +103,13 @@ enum WatchInstaller {
             if watch_ld is not None:
                 await watch_ld.cleanup_forwards()
                 await watch_ld.close()
-            else:
+            elif service is not None:
                 await service.close()
-            try:
-                await companion.stop_forwarding_service_port(lockdown_fwd)
-            except Exception:
-                pass
+            if lockdown_fwd is not None:
+                try:
+                    await companion.stop_forwarding_service_port(lockdown_fwd)
+                except Exception:
+                    pass
             try:
                 await phone_ld.close()
             except Exception:
@@ -105,35 +131,50 @@ enum WatchInstaller {
         guard !watchApps.isEmpty else { return }
 
         d.out.print("")
+        let candidates = pythonCandidates()
+
+        var missingReason: String?
+        for executable in candidates {
+            let args = ["-c", installScript, phoneUDID] + watchApps.map(\.path)
+            let status: TerminationStatus
+            do {
+                let result = try await Subprocess.run(
+                    executable,
+                    arguments: .init(args),
+                    output: .currentStandardOutput,
+                    error: .currentStandardError
+                )
+                status = result.terminationStatus
+            } catch {
+                missingReason = error.localizedDescription
+                continue
+            }
+            if status.isSuccess {
+                return
+            }
+            if case .exited(42) = status {
+                missingReason = "pymobiledevice3 not found"
+                continue
+            }
+            throw Console.Error(
+                "Watch app installation failed (\(status)). "
+                + "Pass `--skip-watch` to skip direct Apple Watch deployment."
+            )
+        }
+
+        if let missingReason {
+            d.out.print("[Watch] Skipped direct watch install (\(missingReason)).")
+            d.out.print("        Install with `uv tool install pymobiledevice3` to enable direct Apple Watch deployment.")
+        }
+    }
+
+    static func pythonCandidates() -> [Subprocess.Executable] {
         var candidates: [Subprocess.Executable] = []
         if let venvPython = findPyMobileDevice3Python() {
             candidates.append(.path(venvPython))
         }
         candidates.append(.name("python3"))
-
-        var lastExit: TerminationStatus?
-        for executable in candidates {
-            let args = ["-c", installScript, phoneUDID] + watchApps.map(\.path)
-            let result = try await Subprocess.run(
-                executable,
-                arguments: .init(args),
-                output: .currentStandardOutput,
-                error: .currentStandardError
-            )
-            if result.terminationStatus.isSuccess {
-                return
-            }
-            if case .exited(42) = result.terminationStatus {
-                lastExit = result.terminationStatus
-                continue
-            }
-            throw Console.Error("Watch app installation failed (\(result.terminationStatus)).")
-        }
-
-        if let lastExit {
-            d.out.print("[Watch] Skipped direct watch install: pymobiledevice3 not found (\(lastExit)).")
-            d.out.print("        Install with `uv tool install pymobiledevice3` to enable direct Apple Watch deployment.")
-        }
+        return candidates
     }
 
     private static func findPyMobileDevice3Python() -> FilePath? {
