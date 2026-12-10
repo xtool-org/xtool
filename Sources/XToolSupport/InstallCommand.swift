@@ -12,6 +12,10 @@ struct InstallCommand: AsyncParsableCommand {
 
     @OptionGroup var connectionOptions: ConnectionOptions
 
+    @Flag(
+        help: "Skip installing embedded watchOS apps directly to a paired Apple Watch"
+    ) var skipWatch = false
+
     @Argument(
         help: "The path to a custom app/ipa to install"
     ) var path: String
@@ -30,11 +34,17 @@ struct InstallCommand: AsyncParsableCommand {
         )
 
         do {
+            let skipWatch = self.skipWatch
+            let phoneUDID = client.udid
             try await installer.install(
                 app: URL(fileURLWithPath: path),
-                udid: client.udid,
+                udid: phoneUDID,
                 lookupMode: .only(client.connectionType),
                 configureDevice: false,
+                postInstallSignedApp: { signedApp in
+                    guard !skipWatch else { return }
+                    try await WatchInstaller.installEmbeddedWatchApps(in: signedApp, phoneUDID: phoneUDID)
+                }
             )
             d.out.print("\nSuccessfully installed!")
         } catch let error as CancellationError {

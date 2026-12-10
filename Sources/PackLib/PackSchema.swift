@@ -81,32 +81,33 @@ public struct PackSchema: Sendable {
             throw StringError("xtool.yml: Must specify either orgID or bundleID")
         }
 
-        if let iconPath = base.iconPath {
-            let ext = URL(fileURLWithPath: iconPath).pathExtension
-            guard ext == "png" else {
-                throw StringError("xtool.yml: iconPath should have a 'png' path extension. Got '\(ext)'.")
-            }
-        }
+        try Self.validateIconPath(base.iconPath, key: "iconPath")
 
         if let watchApp = base.watchApp {
-            if let iconPath = watchApp.iconPath {
-                let ext = URL(fileURLWithPath: iconPath).pathExtension
-                guard ext == "png" else {
-                    throw StringError("xtool.yml: watchApp.iconPath should have a 'png' path extension. Got '\(ext)'.")
-                }
-            }
-            if let architectures = watchApp.architectures {
-                guard !architectures.isEmpty else {
-                    throw StringError("xtool.yml: watchApp.architectures must not be empty.")
-                }
-                let allowedArchitectures: Set<String> = ["arm64", "arm64_32", "x86_64"]
-                for arch in architectures {
-                    guard allowedArchitectures.contains(arch) else {
-                        throw StringError(
-                            "xtool.yml: Unsupported watchApp architecture '\(arch)'. Expected one of: arm64, arm64_32, x86_64."
-                        )
-                    }
-                }
+            try Self.validateWatchApp(watchApp)
+        }
+    }
+
+    private static func validateIconPath(_ iconPath: String?, key: String) throws {
+        guard let iconPath else { return }
+        let ext = URL(fileURLWithPath: iconPath).pathExtension
+        guard ext == "png" else {
+            throw StringError("xtool.yml: \(key) should have a 'png' path extension. Got '\(ext)'.")
+        }
+    }
+
+    private static func validateWatchApp(_ watchApp: PackSchemaBase.WatchApp) throws {
+        try validateIconPath(watchApp.iconPath, key: "watchApp.iconPath")
+        guard let architectures = watchApp.architectures else { return }
+        guard !architectures.isEmpty else {
+            throw StringError("xtool.yml: watchApp.architectures must not be empty.")
+        }
+        let allowedArchitectures: Set<String> = ["arm64", "arm64_32", "x86_64"]
+        for arch in architectures {
+            guard allowedArchitectures.contains(arch) else {
+                throw StringError(
+                    "xtool.yml: Unsupported watchApp architecture '\(arch)'. Expected one of: arm64, arm64_32, x86_64."
+                )
             }
         }
     }

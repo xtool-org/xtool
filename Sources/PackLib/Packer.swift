@@ -309,23 +309,7 @@ public struct Packer: Sendable {
             }
         }
         group.addTask {
-            var info = product.infoPlist
-
-            if product.type == .application {
-                if !triple.contains("watchos") {
-                    info["UIRequiredDeviceCapabilities"] = ["arm64"]
-                    info["LSRequiresIPhoneOS"] = true
-                }
-                info["CFBundleSupportedPlatforms"] = Packer.cfBundleSupportedPlatforms(for: triple)
-            } else if product.type == .watchApplication {
-                info["CFBundleSupportedPlatforms"] = Packer.cfBundleSupportedPlatforms(for: triple)
-            }
-
-            if let iconPath = product.iconPath {
-                let iconName = URL(fileURLWithPath: iconPath).deletingPathExtension().lastPathComponent
-                info["CFBundleIconFile"] = iconName
-            }
-
+            let info = Self.buildInfoPlist(for: product, triple: triple)
             let infoPath = outputURL.appendingPathComponent("Info.plist")
             let encodedPlist = try PropertyListSerialization.data(
                 fromPropertyList: info,
@@ -334,6 +318,35 @@ public struct Packer: Sendable {
             )
             try encodedPlist.write(to: infoPath)
         }
+    }
+
+    private static func buildInfoPlist(for product: Plan.Product, triple: String) -> [String: any Sendable] {
+        var info = product.infoPlist
+
+        if product.type == .application {
+            if !triple.contains("watchos") {
+                info["UIRequiredDeviceCapabilities"] = ["arm64"]
+                info["LSRequiresIPhoneOS"] = true
+            }
+            info["CFBundleSupportedPlatforms"] = Packer.cfBundleSupportedPlatforms(for: triple)
+        } else if product.type == .watchApplication {
+            info["CFBundleSupportedPlatforms"] = Packer.cfBundleSupportedPlatforms(for: triple)
+        }
+
+        if let iconPath = product.iconPath {
+            let iconName = URL(fileURLWithPath: iconPath).deletingPathExtension().lastPathComponent
+            info["CFBundleIconFile"] = iconName
+            if info["CFBundleIcons"] == nil {
+                info["CFBundleIcons"] = [
+                    "CFBundlePrimaryIcon": [
+                        "CFBundleIconFiles": [iconName],
+                        "UIPrerenderedIcon": true,
+                    ] as [String: any Sendable],
+                ] as [String: any Sendable]
+            }
+        }
+
+        return info
     }
 
     private static func locateLipo() async throws -> URL {

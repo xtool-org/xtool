@@ -133,7 +133,7 @@ public struct Planner: Sendable {
         return Plan(app: app, extensions: extensionProducts, watchApp: watchAppProduct)
     }
 
-    // swiftlint:disable cyclomatic_complexity function_parameter_count function_body_length
+    // swiftlint:disable cyclomatic_complexity function_parameter_count
     private func product(
         from graph: PackageGraph,
         matching name: String?,

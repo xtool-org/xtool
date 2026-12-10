@@ -84,8 +84,8 @@ public struct DeveloperServicesFetchProfileOperation: DeveloperServicesOperation
             .ok.body.json.data
             .filter { $0.attributes?.name == profileName }
 
-            _ = try await matchingProfiles.concurrentMap {
-                try await context.developerAPIClient.profilesDeleteInstance(path: .init(id: $0.id)).noContent
+            for profile in matchingProfiles {
+                _ = try await context.developerAPIClient.profilesDeleteInstance(path: .init(id: profile.id)).noContent
             }
         }
 
