@@ -197,7 +197,7 @@ public actor IntegratedInstaller {
         udid: String,
         lookupMode: LookupMode,
         configureDevice: Bool,
-        postInstallSignedApp: (@Sendable (URL) async throws -> Void)? = nil,
+        installWatchApps: Bool = true,
     ) async throws -> String {
         try await self.updateStage(to: "Unpacking app", initialProgress: nil)
 
@@ -287,8 +287,22 @@ public actor IntegratedInstaller {
                 }
             }
         )
-        if let postInstallSignedApp {
-            try await postInstallSignedApp(appDir)
+        if installWatchApps {
+            try await WatchAppInstaller.installEmbeddedWatchApps(
+                in: appDir,
+                phoneDevice: device,
+                phoneLockdown: lockdownClient,
+                status: { stage in
+                    self.queueUpdateTask {
+                        $0.updateStageIgnoringCancellation(to: stage)
+                    }
+                },
+                progress: { progress in
+                    self.queueUpdateTask {
+                        $0.updateProgressIgnoringCancellation(to: progress)
+                    }
+                }
+            )
         }
         return bundleID
     }

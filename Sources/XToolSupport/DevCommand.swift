@@ -266,17 +266,12 @@ struct DevRunCommand: AsyncParsableCommand {
         defer { d.out.print() }
 
         do {
-            let skipWatch = self.skipWatch
-            let phoneUDID = client.udid
             try await installer.install(
                 app: output,
-                udid: phoneUDID,
+                udid: client.udid,
                 lookupMode: .only(client.connectionType),
                 configureDevice: false,
-                postInstallSignedApp: { signedApp in
-                    guard !skipWatch else { return }
-                    try await WatchInstaller.installEmbeddedWatchApps(in: signedApp, phoneUDID: phoneUDID)
-                }
+                installWatchApps: !skipWatch
             )
         } catch let error as CancellationError {
             throw error

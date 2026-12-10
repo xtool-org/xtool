@@ -150,12 +150,12 @@ import Testing
 }
 
 @Test func watchRecommendedArchDistinguishesArm64AndArm64_32Models() {
-    #expect(DSDevicesWatchCommand.recommendedArch(forProductType: "Watch7,1") == "arm64")
-    #expect(DSDevicesWatchCommand.recommendedArch(forProductType: "Watch7,5") == "arm64")
-    #expect(DSDevicesWatchCommand.recommendedArch(forProductType: "Watch8,1") == "arm64")
-    #expect(DSDevicesWatchCommand.recommendedArch(forProductType: "Watch6,18") == "arm64_32")
-    #expect(DSDevicesWatchCommand.recommendedArch(forProductType: "Watch5,1") == "arm64_32")
-    #expect(DSDevicesWatchCommand.recommendedArch(forProductType: nil) == "arm64_32")
+    #expect(PairedWatchInfo.recommendedArch(forProductType: "Watch7,1") == "arm64")
+    #expect(PairedWatchInfo.recommendedArch(forProductType: "Watch7,5") == "arm64")
+    #expect(PairedWatchInfo.recommendedArch(forProductType: "Watch8,1") == "arm64")
+    #expect(PairedWatchInfo.recommendedArch(forProductType: "Watch6,18") == "arm64_32")
+    #expect(PairedWatchInfo.recommendedArch(forProductType: "Watch5,1") == "arm64_32")
+    #expect(PairedWatchInfo.recommendedArch(forProductType: nil) == "arm64_32")
 }
 
 @Test func watchInstallerDiscoversOnlyEmbeddedWatchAppDirectories() throws {
@@ -174,9 +174,56 @@ import Testing
     }
     try Data("stub".utf8).write(to: ignoredFile)
 
-    let discovered = WatchInstaller.discoverWatchApps(in: appRoot).map { $0.standardizedFileURL.path }
+    let discovered = WatchAppInstaller.discoverWatchApps(in: appRoot).map { $0.standardizedFileURL.path }
     #expect(discovered == [
         watchAppA.standardizedFileURL.path,
         watchAppB.standardizedFileURL.path,
     ])
+}
+
+@Test func streamingZipConduitCRC32MatchesStandardCheckValue() {
+    let checkData = Data("123456789".utf8)
+    #expect(StreamingZipConduitClient.crc32(of: checkData) == 0xCBF4_3926)
+}
+
+@Test func streamingZipConduitBuildsMetadataExecutableAndSymlinkEntries() throws {
+    let fm = FileManager.default
+    let tempRoot = fm.temporaryDirectory.appendingPathComponent("StreamingZipTests-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: tempRoot) }
+
+    let watchApp = tempRoot.appendingPathComponent("SampleWatch.app")
+    try fm.createDirectory(at: watchApp, withIntermediateDirectories: true)
+
+    let executableURL = watchApp.appendingPathComponent("SampleWatch")
+    try Data("binary-payload".utf8).write(to: executableURL)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executableURL.path)
+
+    let linkURL = watchApp.appendingPathComponent("CurrentLink")
+    try fm.createSymbolicLink(atPath: linkURL.path, withDestinationPath: "SampleWatch")
+
+    let entries = try StreamingZipConduitClient.buildStreamingEntries(forAppAt: watchApp)
+    let names = entries.map(\.name)
+    #expect(names.first == "META-INF/")
+    #expect(names[1] == "META-INF/com.apple.ZipMetadata.plist")
+    #expect(names.contains("Payload/"))
+    #expect(names.contains("Payload/SampleWatch.app/"))
+    #expect(names.contains("Payload/SampleWatch.app/SampleWatch"))
+    #expect(names.contains("Payload/SampleWatch.app/CurrentLink"))
+
+    // Executable entry has non-standard mode (0o755) -> emits "SZ" extra field.
+    let execEntry = try #require(entries.first { $0.name == "Payload/SampleWatch.app/SampleWatch" })
+    let execHeader = execEntry.localFileHeader()
+    #expect(execHeader.starts(with: Data([0x50, 0x4B, 0x03, 0x04])))
+    #expect(execHeader.suffix(6).starts(with: Data([0x53, 0x5A, 0x02, 0x00])))
+
+    // Metadata plist records total count including META-INF/ and ZipMetadata.plist itself.
+    if case .bytes(let metaData) = entries[1].payload {
+        let plist = try #require(
+            PropertyListSerialization.propertyList(from: metaData, format: nil) as? [String: Any]
+        )
+        #expect(plist["Version"] as? Int == 2)
+        #expect(plist["RecordCount"] as? Int == entries.count)
+    } else {
+        Issue.record("Expected bytes payload for ZipMetadata.plist")
+    }
 }
