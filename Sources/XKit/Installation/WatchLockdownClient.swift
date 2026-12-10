@@ -6,9 +6,10 @@ import XUtils
 
 /// A raw or TLS-upgraded connection over a forwarded Apple Watch port.
 public final class WatchChannel: @unchecked Sendable {
-    public enum Error: LocalizedError, Sendable {
+    public enum Error: LocalizedError, CustomStringConvertible, Sendable {
         case invalidFrameLength(UInt32)
         case unexpectedEOF
+        case timedOut
         case invalidPlistResponse
         case tlsHandshakeFailed(String)
         case tlsIOFailed
@@ -19,6 +20,9 @@ public final class WatchChannel: @unchecked Sendable {
                 return "Invalid plist frame length from Apple Watch: \(length)"
             case .unexpectedEOF:
                 return "Connection to Apple Watch closed unexpectedly."
+            case .timedOut:
+                return "Timed out waiting for a response from Apple Watch. "
+                    + "Make sure your Apple Watch is unlocked and near your iPhone."
             case .invalidPlistResponse:
                 return "Received a non-dictionary plist response from Apple Watch."
             case .tlsHandshakeFailed(let message):
@@ -27,12 +31,18 @@ public final class WatchChannel: @unchecked Sendable {
                 return "TLS read/write with Apple Watch failed."
             }
         }
+
+        public var description: String {
+            errorDescription ?? "WatchChannel error"
+        }
     }
 
     private static let maxPlistFrameBytes: UInt32 = 32 * 1024 * 1024
 
     private let connection: Device.Connection
+    private let tlsLock = NSLock()
     private var tls: xtl_tls_t?
+    private var isCancelled = false
 
     public init(connection: Device.Connection) {
         self.connection = connection
@@ -44,44 +54,67 @@ public final class WatchChannel: @unchecked Sendable {
         }
     }
 
+    /// Signals any active blocking TLS I/O on this channel to abort promptly.
+    public func cancel() {
+        tlsLock.lock()
+        isCancelled = true
+        let handle = tls
+        tlsLock.unlock()
+        if let handle {
+            xtl_tls_cancel(handle)
+        }
+    }
+
     public func enableTLS(
         hostCertificatePEM: Data,
         rootCertificatePEM: Data?,
-        hostPrivateKeyPEM: Data
+        hostPrivateKeyPEM: Data,
+        deviceCertificatePEM: Data
     ) throws {
-        guard tls == nil else { return }
+        let state = currentTLSState()
+        if state.cancelled {
+            throw CancellationError()
+        }
+        guard state.handle == nil else { return }
+
         let fileHandle = try connection.fileHandle()
         let fd = fileHandle.fileDescriptor
         var errBuf = [CChar](repeating: 0, count: 256)
 
         let handle: xtl_tls_t? = hostCertificatePEM.withUnsafeBytes { hostCertBuf in
             hostPrivateKeyPEM.withUnsafeBytes { hostKeyBuf in
-                if let rootCertificatePEM, !rootCertificatePEM.isEmpty {
-                    return rootCertificatePEM.withUnsafeBytes { rootCertBuf in
-                        xtl_tls_create(
-                            fd,
-                            hostCertBuf.baseAddress!,
-                            hostCertBuf.count,
-                            rootCertBuf.baseAddress,
-                            rootCertBuf.count,
-                            hostKeyBuf.baseAddress!,
-                            hostKeyBuf.count,
-                            &errBuf,
-                            errBuf.count
-                        )
+                deviceCertificatePEM.withUnsafeBytes { deviceCertBuf in
+                    if let rootCertificatePEM, !rootCertificatePEM.isEmpty {
+                        return rootCertificatePEM.withUnsafeBytes { rootCertBuf in
+                            xtl_tls_create(
+                                fd,
+                                hostCertBuf.baseAddress!,
+                                hostCertBuf.count,
+                                rootCertBuf.baseAddress,
+                                rootCertBuf.count,
+                                hostKeyBuf.baseAddress!,
+                                hostKeyBuf.count,
+                                deviceCertBuf.baseAddress!,
+                                deviceCertBuf.count,
+                                &errBuf,
+                                errBuf.count
+                            )
+                        }
                     }
+                    return xtl_tls_create(
+                        fd,
+                        hostCertBuf.baseAddress!,
+                        hostCertBuf.count,
+                        nil,
+                        0,
+                        hostKeyBuf.baseAddress!,
+                        hostKeyBuf.count,
+                        deviceCertBuf.baseAddress!,
+                        deviceCertBuf.count,
+                        &errBuf,
+                        errBuf.count
+                    )
                 }
-                return xtl_tls_create(
-                    fd,
-                    hostCertBuf.baseAddress!,
-                    hostCertBuf.count,
-                    nil,
-                    0,
-                    hostKeyBuf.baseAddress!,
-                    hostKeyBuf.count,
-                    &errBuf,
-                    errBuf.count
-                )
             }
         }
 
@@ -92,21 +125,50 @@ public final class WatchChannel: @unchecked Sendable {
             }
             throw Error.tlsHandshakeFailed(message)
         }
+
+        tlsLock.lock()
         self.tls = handle
+        let cancelledNow = isCancelled
+        tlsLock.unlock()
+        if cancelledNow {
+            xtl_tls_cancel(handle)
+            throw CancellationError()
+        }
+    }
+
+    private static let rawReceiveTimeout: Duration = .seconds(30)
+    private static let rawReceiveSliceSeconds: TimeInterval = 0.25
+
+    private func currentTLSState() -> (handle: xtl_tls_t?, cancelled: Bool) {
+        tlsLock.lock()
+        defer { tlsLock.unlock() }
+        return (tls, isCancelled)
     }
 
     public func sendRaw(_ data: Data) throws {
         guard !data.isEmpty else { return }
-        if let tls {
+        let state = currentTLSState()
+        if state.cancelled {
+            throw CancellationError()
+        }
+        if let tls = state.handle {
             let status = data.withUnsafeBytes { buf in
                 xtl_tls_write_all(tls, buf.baseAddress!, buf.count)
             }
-            guard status == 0 else { throw Error.tlsIOFailed }
+            if status != 0 {
+                if currentTLSState().cancelled {
+                    throw CancellationError()
+                }
+                throw Error.tlsIOFailed
+            }
             return
         }
 
         var offset = 0
         while offset < data.count {
+            if currentTLSState().cancelled {
+                throw CancellationError()
+            }
             let slice = data.subdata(in: offset..<data.count)
             let sent = try connection.send(slice)
             guard sent > 0 else { throw Error.unexpectedEOF }
@@ -116,21 +178,44 @@ public final class WatchChannel: @unchecked Sendable {
 
     public func receiveExact(_ count: Int) throws -> Data {
         guard count > 0 else { return Data() }
-        if let tls {
+        let state = currentTLSState()
+        if state.cancelled {
+            throw CancellationError()
+        }
+        if let tls = state.handle {
             var buffer = Data(count: count)
             let status = buffer.withUnsafeMutableBytes { buf in
                 xtl_tls_read_exact(tls, buf.baseAddress!, count)
             }
-            guard status == 0 else { throw Error.tlsIOFailed }
+            if status != 0 {
+                if currentTLSState().cancelled {
+                    throw CancellationError()
+                }
+                throw Error.tlsIOFailed
+            }
             return buffer
         }
 
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: Self.rawReceiveTimeout)
         var result = Data()
         result.reserveCapacity(count)
         while result.count < count {
-            let chunk = try connection.receive(maxLength: count - result.count)
-            guard !chunk.isEmpty else { throw Error.unexpectedEOF }
-            result.append(chunk)
+            if currentTLSState().cancelled {
+                throw CancellationError()
+            }
+            do {
+                let chunk = try connection.receive(
+                    maxLength: count - result.count,
+                    timeout: Self.rawReceiveSliceSeconds
+                )
+                guard !chunk.isEmpty else { throw Error.unexpectedEOF }
+                result.append(chunk)
+            } catch Device.Error.timeout {
+                if clock.now >= deadline {
+                    throw Error.timedOut
+                }
+            }
         }
         return result
     }
@@ -209,7 +294,7 @@ public struct WatchPairRecord: Codable, Sendable {
 public final class WatchLockdownClient: @unchecked Sendable {
     public static let lockdownPort: UInt16 = 62078
 
-    public enum Error: LocalizedError, Sendable {
+    public enum Error: LocalizedError, CustomStringConvertible, Sendable {
         case lockdownError(String)
         case missingDevicePublicKey
         case certGenerationFailed(String)
@@ -233,15 +318,27 @@ public final class WatchLockdownClient: @unchecked Sendable {
                 return "Apple Watch did not return a port for service '\(service)'."
             }
         }
+
+        public var description: String {
+            errorDescription ?? "WatchLockdownClient error"
+        }
     }
 
     private let phoneDevice: Device
     private let companion: CompanionProxyClient
     public let watchUDID: String
+    private let channelLock = NSLock()
     private var channel: WatchChannel
     private var pairRecord: WatchPairRecord?
     private var sessionID: String?
     private var portForwards: [CompanionProxyClient.PortForward] = []
+
+    private func cancelActiveChannel() {
+        channelLock.lock()
+        let active = channel
+        channelLock.unlock()
+        active.cancel()
+    }
 
     public private(set) var displayName: String?
     public private(set) var productType: String?
@@ -286,7 +383,11 @@ public final class WatchLockdownClient: @unchecked Sendable {
         }
 
         do {
-            try await client.establishSession(pairTimeout: pairTimeout, status: status)
+            try await withTaskCancellationHandler {
+                try await client.establishSession(pairTimeout: pairTimeout, status: status)
+            } onCancel: {
+                client.cancelActiveChannel()
+            }
             return client
         } catch {
             await WatchAppInstaller.runBlockingIOIgnoringError { client.close() }
@@ -322,7 +423,8 @@ public final class WatchLockdownClient: @unchecked Sendable {
             try serviceChannel.enableTLS(
                 hostCertificatePEM: pairRecord.hostCertificate,
                 rootCertificatePEM: pairRecord.rootCertificate,
-                hostPrivateKeyPEM: pairRecord.hostPrivateKey
+                hostPrivateKeyPEM: pairRecord.hostPrivateKey,
+                deviceCertificatePEM: pairRecord.deviceCertificate
             )
         }
         return serviceChannel
@@ -346,13 +448,13 @@ public final class WatchLockdownClient: @unchecked Sendable {
         // Re-open a clean lockdown connection if the cached pair record failed TLS.
         try await WatchAppInstaller.runBlockingIO { try self.reconnectLockdown() }
         let freshRecord = try await pair(timeout: pairTimeout, status: status)
-        Self.savePairRecord(freshRecord, forWatchUDID: watchUDID)
         let connected = try await WatchAppInstaller.runBlockingIO {
             try self.startSession(with: freshRecord, allowRetryOnTLSError: false)
         }
         guard connected else {
             throw Error.lockdownError("StartSession failed after pairing")
         }
+        Self.savePairRecord(freshRecord, forWatchUDID: watchUDID, status: status)
         self.pairRecord = freshRecord
         await WatchAppInstaller.runBlockingIOIgnoringError { self.loadDeviceSummary() }
     }
@@ -372,7 +474,9 @@ public final class WatchLockdownClient: @unchecked Sendable {
             throw error
         }
         portForwards.append(forward)
+        channelLock.lock()
         self.channel = WatchChannel(connection: connection)
+        channelLock.unlock()
     }
 
     private func loadDeviceSummary() {
@@ -392,14 +496,21 @@ public final class WatchLockdownClient: @unchecked Sendable {
             return false
         }
 
-        self.sessionID = response["SessionID"] as? String
+        guard let sessionID = response["SessionID"] as? String, !sessionID.isEmpty else {
+            return false
+        }
+        self.sessionID = sessionID
         if (response["EnableSessionSSL"] as? Bool) == true {
             do {
                 try channel.enableTLS(
                     hostCertificatePEM: record.hostCertificate,
                     rootCertificatePEM: record.rootCertificate,
-                    hostPrivateKeyPEM: record.hostPrivateKey
+                    hostPrivateKeyPEM: record.hostPrivateKey,
+                    deviceCertificatePEM: record.deviceCertificate
                 )
+            } catch is CancellationError {
+                self.sessionID = nil
+                throw CancellationError()
             } catch {
                 self.sessionID = nil
                 if allowRetryOnTLSError {
@@ -441,10 +552,14 @@ public final class WatchLockdownClient: @unchecked Sendable {
             escrowBag: nil
         )
 
-        let deadline = Date().addingTimeInterval(timeout)
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(timeout))
         var notifiedUser = false
         while true {
             try Task.checkCancellation()
+            if clock.now >= deadline {
+                throw Error.pairingTimedOut
+            }
             do {
                 let escrowBag = try await WatchAppInstaller.runBlockingIO {
                     let pairFields: [String: Any] = [
@@ -455,6 +570,9 @@ public final class WatchLockdownClient: @unchecked Sendable {
                     ]
                     let response = try self.request("Pair", fields: pairFields)
                     return response["EscrowBag"] as? Data
+                }
+                if clock.now >= deadline {
+                    throw Error.pairingTimedOut
                 }
                 return WatchPairRecord(
                     deviceCertificate: candidate.deviceCertificate,
@@ -472,7 +590,7 @@ public final class WatchLockdownClient: @unchecked Sendable {
                     status("If prompted on your Apple Watch, tap \"Trust\" to pair.")
                     notifiedUser = true
                 }
-                if Date() >= deadline {
+                if clock.now >= deadline {
                     throw Error.pairingTimedOut
                 }
                 try await Task.sleep(for: .seconds(1))
@@ -563,14 +681,22 @@ public final class WatchLockdownClient: @unchecked Sendable {
         return nil
     }
 
-    private static func savePairRecord(_ record: WatchPairRecord, forWatchUDID udid: String) {
+    private static func savePairRecord(
+        _ record: WatchPairRecord,
+        forWatchUDID udid: String,
+        status: @Sendable (String) -> Void
+    ) {
         let url = pairRecordURL(forWatchUDID: udid)
         let dir = url.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let encoder = PropertyListEncoder()
-        encoder.outputFormat = .xml
-        guard let data = try? encoder.encode(record) else { return }
-        try? data.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let encoder = PropertyListEncoder()
+            encoder.outputFormat = .xml
+            let data = try encoder.encode(record)
+            try data.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            status("Warning: could not cache Watch pairing record at \(url.path): \(error.localizedDescription)")
+        }
     }
 }

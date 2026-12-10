@@ -35,27 +35,27 @@ public struct PairedWatchInfo: Equatable, Sendable {
         }
     }
 
-    public var recommendedArch: String {
+    public var recommendedArch: String? {
         Self.recommendedArch(forProductType: productType)
     }
 
-    public static func recommendedArch(forProductType productType: String?) -> String {
+    public static func recommendedArch(forProductType productType: String?) -> String? {
         guard let productType, productType.hasPrefix("Watch") else {
-            return "arm64_32"
+            return nil
         }
         let versionPart = productType.dropFirst("Watch".count)
         let majorString = versionPart.prefix { $0.isNumber }
-        if let major = Int(majorString), major >= 7 {
-            return "arm64"
+        guard let major = Int(majorString) else {
+            return nil
         }
-        return "arm64_32"
+        return major >= 7 ? "arm64" : "arm64_32"
     }
 }
 
 public final class CompanionProxyClient: Sendable {
     public static let serviceIdentifier = "com.apple.companion_proxy"
 
-    public enum Error: LocalizedError, Sendable {
+    public enum Error: LocalizedError, CustomStringConvertible, Sendable {
         case serviceError(String)
         case missingForwardedPort
 
@@ -66,6 +66,10 @@ public final class CompanionProxyClient: Sendable {
             case .missingForwardedPort:
                 return "companion_proxy did not return a forwarded port."
             }
+        }
+
+        public var description: String {
+            errorDescription ?? "CompanionProxyClient error"
         }
     }
 
@@ -193,6 +197,9 @@ public final class CompanionProxyClient: Sendable {
 
         let service = try openService()
         try service.send(Request(GizmoRemotePortNumber: remotePort), format: .binary)
-        let _: Response = try service.receive()
+        let response: Response = try service.receive()
+        if let error = response.Error {
+            throw Error.serviceError(error)
+        }
     }
 }

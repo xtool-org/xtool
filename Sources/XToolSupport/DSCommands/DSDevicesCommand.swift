@@ -168,7 +168,8 @@ struct DSDevicesWatchCommand: AsyncParsableCommand {
                 d.out.print("  product type: \(productType)")
             }
             d.out.print("  os version: \(watch.displayOSVersion)")
-            d.out.print("  recommended arch: \(watch.recommendedArch)")
+            let archText = watch.recommendedArch ?? "unknown (keep default universal arm64 + arm64_32)"
+            d.out.print("  recommended arch: \(archText)")
         }
 
         if register {

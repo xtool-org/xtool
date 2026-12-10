@@ -288,23 +288,51 @@ public actor IntegratedInstaller {
             }
         )
         if installWatchApps {
-            try await WatchAppInstaller.installEmbeddedWatchApps(
-                in: appDir,
-                phoneDevice: device,
-                phoneLockdown: lockdownClient,
-                status: { stage in
-                    self.queueUpdateTask {
-                        $0.updateStageIgnoringCancellation(to: stage)
+            do {
+                let watchOutcome = try await WatchAppInstaller.installEmbeddedWatchApps(
+                    in: appDir,
+                    phoneDevice: device,
+                    phoneLockdown: lockdownClient,
+                    status: { stage in
+                        self.queueUpdateTask {
+                            $0.updateStageIgnoringCancellation(to: stage)
+                        }
+                    },
+                    progress: { progress in
+                        self.queueUpdateTask {
+                            $0.updateProgressIgnoringCancellation(to: progress)
+                        }
                     }
-                },
-                progress: { progress in
-                    self.queueUpdateTask {
-                        $0.updateProgressIgnoringCancellation(to: progress)
-                    }
+                )
+                if watchOutcome == .noPairedWatch {
+                    try await self.updateStage(
+                        to: "No paired Apple Watch detected; skipping direct watch install.",
+                        initialProgress: nil
+                    )
                 }
-            )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw WatchInstallError(underlyingError: error)
+            }
         }
         return bundleID
+    }
+
+    public struct WatchInstallError: LocalizedError, CustomStringConvertible, Sendable {
+        public let underlyingError: any Swift.Error
+
+        public var errorDescription: String? {
+            let detail = (underlyingError as? LocalizedError)?.errorDescription
+                ?? String(describing: underlyingError)
+            return "iPhone app installed successfully, but Apple Watch installation failed: "
+                + "\(detail) "
+                + "(pass `--skip-watch` to skip direct Apple Watch deployment)"
+        }
+
+        public var description: String {
+            errorDescription ?? String(describing: underlyingError)
+        }
     }
 
     @discardableResult

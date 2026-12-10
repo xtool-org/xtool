@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,7 @@
 struct xtl_tls {
     SSL_CTX *ctx;
     SSL *ssl;
+    atomic_int cancelled;
 };
 
 static void set_openssl_error(char *err_buf, size_t err_buf_len, const char *fallback) {
@@ -113,16 +115,47 @@ static EVP_PKEY *load_public_key_pem(const void *pem, size_t len) {
     return pkey;
 }
 
-static int wait_for_ssl_io(int fd, int ssl_err, int timeout_ms) {
-    struct pollfd pfd;
-    pfd.fd = fd;
-    pfd.events = (ssl_err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
-    pfd.revents = 0;
-    int rc;
-    do {
-        rc = poll(&pfd, 1, timeout_ms);
-    } while (rc < 0 && errno == EINTR);
-    return rc > 0 ? 0 : -1;
+static int wait_for_ssl_io(int fd, int ssl_err, int timeout_ms, const atomic_int *cancelled) {
+    const int slice_ms = 250;
+    int remaining = timeout_ms;
+    while (remaining > 0) {
+        if (cancelled && atomic_load(cancelled) != 0) {
+            return -1;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = (ssl_err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
+        pfd.revents = 0;
+        int wait_ms = remaining < slice_ms ? remaining : slice_ms;
+        int rc;
+        do {
+            rc = poll(&pfd, 1, wait_ms);
+        } while (rc < 0 && errno == EINTR);
+        if (rc > 0) {
+            return 0;
+        }
+        if (rc < 0) {
+            return -1;
+        }
+        remaining -= wait_ms;
+    }
+    return -1;
+}
+
+static int verify_peer_certificate(SSL *ssl, const void *device_cert_pem, size_t device_cert_len) {
+    X509 *expected = load_x509_pem(device_cert_pem, device_cert_len);
+    if (!expected) {
+        return -1;
+    }
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    X509 *peer = SSL_get1_peer_certificate(ssl);
+#else
+    X509 *peer = SSL_get_peer_certificate(ssl);
+#endif
+    int matched = (peer != NULL && X509_cmp(peer, expected) == 0) ? 0 : -1;
+    X509_free(peer);
+    X509_free(expected);
+    return matched;
 }
 
 xtl_tls_t xtl_tls_create(
@@ -133,6 +166,8 @@ xtl_tls_t xtl_tls_create(
     size_t root_cert_len,
     const void *host_key_pem,
     size_t host_key_len,
+    const void *device_cert_pem,
+    size_t device_cert_len,
     char *err_buf,
     size_t err_buf_len
 ) {
@@ -196,13 +231,27 @@ xtl_tls_t xtl_tls_create(
         }
         int err = SSL_get_error(ssl, ret);
         if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-            if (wait_for_ssl_io(fd, err, 30000) == 0) {
+            if (wait_for_ssl_io(fd, err, 30000, NULL) == 0) {
                 continue;
             }
             set_openssl_error(err_buf, err_buf_len, "SSL_connect timed out");
         } else {
             set_openssl_error(err_buf, err_buf_len, "SSL_connect failed");
         }
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return NULL;
+    }
+
+    // Verify the peer presented the exact DeviceCertificate from the pairing record
+    // before sending any lockdown or installation traffic.
+    if (verify_peer_certificate(ssl, device_cert_pem, device_cert_len) != 0) {
+        set_openssl_error(
+            err_buf,
+            err_buf_len,
+            "Apple Watch peer certificate did not match pairing record DeviceCertificate"
+        );
+        SSL_shutdown(ssl);
         SSL_free(ssl);
         SSL_CTX_free(ctx);
         return NULL;
@@ -218,7 +267,14 @@ xtl_tls_t xtl_tls_create(
     }
     handle->ctx = ctx;
     handle->ssl = ssl;
+    atomic_init(&handle->cancelled, 0);
     return handle;
+}
+
+void xtl_tls_cancel(xtl_tls_t tls) {
+    if (tls) {
+        atomic_store(&tls->cancelled, 1);
+    }
 }
 
 int xtl_tls_write_all(xtl_tls_t tls, const void *data, size_t len) {
@@ -226,6 +282,9 @@ int xtl_tls_write_all(xtl_tls_t tls, const void *data, size_t len) {
     size_t remaining = len;
     int fd = SSL_get_fd(tls->ssl);
     while (remaining > 0) {
+        if (atomic_load(&tls->cancelled) != 0) {
+            return -1;
+        }
         int chunk = remaining > (size_t)INT_MAX ? INT_MAX : (int)remaining;
         int n = SSL_write(tls->ssl, ptr, chunk);
         if (n > 0) {
@@ -234,7 +293,7 @@ int xtl_tls_write_all(xtl_tls_t tls, const void *data, size_t len) {
         } else {
             int err = SSL_get_error(tls->ssl, n);
             if ((err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
-                && wait_for_ssl_io(fd, err, 60000) == 0) {
+                && wait_for_ssl_io(fd, err, 60000, &tls->cancelled) == 0) {
                 continue;
             }
             return -1;
@@ -248,6 +307,9 @@ int xtl_tls_read_exact(xtl_tls_t tls, void *buf, size_t len) {
     size_t remaining = len;
     int fd = SSL_get_fd(tls->ssl);
     while (remaining > 0) {
+        if (atomic_load(&tls->cancelled) != 0) {
+            return -1;
+        }
         int chunk = remaining > (size_t)INT_MAX ? INT_MAX : (int)remaining;
         int n = SSL_read(tls->ssl, ptr, chunk);
         if (n > 0) {
@@ -256,7 +318,7 @@ int xtl_tls_read_exact(xtl_tls_t tls, void *buf, size_t len) {
         } else {
             int err = SSL_get_error(tls->ssl, n);
             if ((err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
-                && wait_for_ssl_io(fd, err, 120000) == 0) {
+                && wait_for_ssl_io(fd, err, 120000, &tls->cancelled) == 0) {
                 continue;
             }
             return -1;
