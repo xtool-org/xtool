@@ -113,6 +113,30 @@ public actor BuildCoordinator {
         }
 
         #if !os(macOS)
+        applyNonMacOSOverrides(to: &overrides, targetSwiftFlags: &targetSwiftFlags)
+        #endif
+
+        overrides["OTHER_LDFLAGS[__destination_platform=YES]"] = targetLinkerFlags
+        overrides["OTHER_SWIFT_FLAGS[__destination_platform=YES]"] = targetSwiftFlags
+
+        var overridesTable = SWBSettingsTable()
+        for (key, value) in overrides {
+            overridesTable.set(value: value, for: key)
+        }
+        parameters.overrides.synthesized = overridesTable
+
+        var request = SWBBuildRequest()
+        request.parameters = parameters
+        request.useImplicitDependencies = description.targetSelection?.buildImplicitDependencies ?? true
+        request.configuredTargets = description.targetSelection?.buildTargets.map {
+            SWBConfiguredTarget(guid: $0.value)
+        } ?? []
+        request.setDerivedDataPath(xtoolDir.appending(path: ".xtool-tmp/DerivedData"))
+        return request
+    }
+
+    #if !os(macOS)
+    private func applyNonMacOSOverrides(to overrides: inout [String: String], targetSwiftFlags: inout String) {
         let bundle = sessionManager.darwinSDK.bundle.path
         // we don't have appintentsmetadataprocessor yet
         overrides["LM_SKIP_METADATA_EXTRACTION"] = "1"
@@ -121,6 +145,9 @@ public actor BuildCoordinator {
         overrides["GENERATE_TEXT_BASED_STUBS"] = "NO"
         overrides["GENERATE_INTERMEDIATE_TEXT_BASED_STUBS"] = "NO"
         overrides["SUPPORTS_TEXT_BASED_API"] = "NO"
+        // CopyStringsFile can only auto-detect .strings encoding on Darwin; default
+        // files without an explicit FileTextEncoding (incl. compiled .xcstrings) to UTF-8.
+        overrides["STRINGS_FILE_INPUT_ENCODING"] = "$(inherited:default=$(InputFileTextEncoding:default=utf-8))"
         // equivalent of our SwiftPM-era `toolset.json` config
         let bin = "\(bundle)/toolset/bin"
         overrides["PBXCP_BITCODE_STRIP_TOOL[__destination_platform=YES]"] = "\(bin)/bitcode_strip"
@@ -146,26 +173,8 @@ public actor BuildCoordinator {
         -external-plugin-path "\(bundle)/toolset/plugins#\(bundle)/toolset/bin/OpenAppleMacrosServer" \
         -Xfrontend -enable-cross-import-overlays
         """
-        #endif
-
-        overrides["OTHER_LDFLAGS[__destination_platform=YES]"] = targetLinkerFlags
-        overrides["OTHER_SWIFT_FLAGS[__destination_platform=YES]"] = targetSwiftFlags
-
-        var overridesTable = SWBSettingsTable()
-        for (key, value) in overrides {
-            overridesTable.set(value: value, for: key)
-        }
-        parameters.overrides.synthesized = overridesTable
-
-        var request = SWBBuildRequest()
-        request.parameters = parameters
-        request.useImplicitDependencies = description.targetSelection?.buildImplicitDependencies ?? true
-        request.configuredTargets = description.targetSelection?.buildTargets.map {
-            SWBConfiguredTarget(guid: $0.value)
-        } ?? []
-        request.setDerivedDataPath(xtoolDir.appending(path: ".xtool-tmp/DerivedData"))
-        return request
     }
+    #endif
 
     func close() async {
         if let buildDescriptionID {
