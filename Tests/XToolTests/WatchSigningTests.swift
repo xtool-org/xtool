@@ -155,7 +155,19 @@ import Testing
     #expect(PairedWatchInfo.recommendedArch(forProductType: "Watch8,1") == "arm64")
     #expect(PairedWatchInfo.recommendedArch(forProductType: "Watch6,18") == "arm64_32")
     #expect(PairedWatchInfo.recommendedArch(forProductType: "Watch5,1") == "arm64_32")
-    #expect(PairedWatchInfo.recommendedArch(forProductType: nil) == "arm64_32")
+    #expect(PairedWatchInfo.recommendedArch(forProductType: nil) == nil)
+    #expect(PairedWatchInfo.recommendedArch(forProductType: "Unknown") == nil)
+}
+
+@Test func streamingZipConduitNormalizesOnlyValidPercentages() {
+    #expect(StreamingZipConduitClient.normalizedPercent(0) == 0.0)
+    #expect(StreamingZipConduitClient.normalizedPercent(50) == 0.5)
+    #expect(StreamingZipConduitClient.normalizedPercent(100) == 1.0)
+    #expect(StreamingZipConduitClient.normalizedPercent(-1) == nil)
+    #expect(StreamingZipConduitClient.normalizedPercent(101) == nil)
+    #expect(StreamingZipConduitClient.normalizedPercent(Double.nan) == nil)
+    #expect(StreamingZipConduitClient.normalizedPercent(Double.infinity) == nil)
+    #expect(StreamingZipConduitClient.normalizedPercent("50") == nil)
 }
 
 @Test func watchInstallerDiscoversOnlyEmbeddedWatchAppDirectories() throws {
@@ -226,4 +238,31 @@ import Testing
     } else {
         Issue.record("Expected bytes payload for ZipMetadata.plist")
     }
+}
+
+@Test func streamingZipConduitArchivePreparationHonorsCancellation() throws {
+    let fm = FileManager.default
+    let tempRoot = fm.temporaryDirectory.appendingPathComponent("StreamingZipCancelTests-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: tempRoot) }
+
+    let watchApp = tempRoot.appendingPathComponent("SampleWatch.app")
+    try fm.createDirectory(at: watchApp, withIntermediateDirectories: true)
+    try Data("payload".utf8).write(to: watchApp.appendingPathComponent("SampleWatch"))
+
+    #expect(throws: CancellationError.self) {
+        _ = try StreamingZipConduitClient.buildStreamingEntries(
+            forAppAt: watchApp,
+            isCancelled: { true }
+        )
+    }
+}
+
+@Test func watchInstallErrorDescribesPartialSuccessClearly() {
+    let wrapped = IntegratedInstaller.WatchInstallError(
+        underlyingError: WatchChannel.Error.timedOut
+    )
+    let description = String(describing: wrapped)
+    #expect(description.contains("iPhone app installed successfully"))
+    #expect(description.contains("--skip-watch"))
+    #expect(description.contains("Timed out waiting for a response from Apple Watch"))
 }

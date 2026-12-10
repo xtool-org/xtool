@@ -9,8 +9,10 @@
 typedef struct xtl_tls *xtl_tls_t;
 
 /// Wraps an already-connected socket file descriptor in a TLS 1.2+ client session
-/// using the supplied PEM-encoded host certificate, optional root certificate, and
-/// host private key. Does not take ownership of `fd`.
+/// using the supplied PEM-encoded host certificate, optional root certificate, host
+/// private key, and expected Watch device certificate from the pairing record.
+/// Verifies the peer certificate matches `device_cert_pem` before returning.
+/// Does not take ownership of `fd`.
 _Nullable xtl_tls_t xtl_tls_create(
     int fd,
     const void *host_cert_pem,
@@ -19,9 +21,15 @@ _Nullable xtl_tls_t xtl_tls_create(
     size_t root_cert_len,
     const void *host_key_pem,
     size_t host_key_len,
+    const void *device_cert_pem,
+    size_t device_cert_len,
     char * _Nullable err_buf,
     size_t err_buf_len
 );
+
+/// Signals any in-flight blocking TLS read/write on `tls` to abort promptly.
+/// Safe to call from another thread while `tls` is alive.
+void xtl_tls_cancel(xtl_tls_t tls);
 
 /// Writes all `len` bytes over the TLS session. Returns 0 on success, -1 on error.
 int xtl_tls_write_all(xtl_tls_t tls, const void *data, size_t len);

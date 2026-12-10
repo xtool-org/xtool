@@ -13,10 +13,11 @@ import Musl
 public struct StreamingZipConduitClient: Sendable {
     public static let serviceIdentifier = "com.apple.streaming_zip_conduit"
 
-    public enum Error: LocalizedError, Sendable {
+    public enum Error: LocalizedError, CustomStringConvertible, Sendable {
         case conduitError(String)
         case installFailed(code: String, description: String?)
         case entryTooLarge(String)
+        case statFailed(path: String, code: Int32)
 
         public var errorDescription: String? {
             switch self {
@@ -29,7 +30,13 @@ public struct StreamingZipConduitClient: Sendable {
                 return "Watch app installation failed (\(code))"
             case .entryTooLarge(let path):
                 return "Entry '\(path)' exceeds the 4 GiB streaming zip conduit limit."
+            case .statFailed(let path, let code):
+                return "Failed to inspect '\(path)' (errno \(code))."
             }
+        }
+
+        public var description: String {
+            errorDescription ?? "StreamingZipConduitClient error"
         }
     }
 
@@ -100,6 +107,9 @@ public struct StreamingZipConduitClient: Sendable {
         isCancelled: @Sendable () -> Bool = { Task.isCancelled },
         progress: @Sendable (String, Double?) -> Void = { _, _ in }
     ) throws {
+        let entries = try Self.buildStreamingEntries(forAppAt: appURL, isCancelled: isCancelled)
+        if isCancelled() { throw CancellationError() }
+
         let setup: [String: Any] = [
             "InstallOptionsDictionary": [
                 "PackageType": developer ? "Developer" : "Customer",
@@ -110,7 +120,6 @@ public struct StreamingZipConduitClient: Sendable {
         ]
         try channel.sendPlist(setup)
 
-        let entries = try Self.buildStreamingEntries(forAppAt: appURL)
         let totalBytes = max(1, entries.reduce(UInt64(0)) { $0 + UInt64($1.size) })
         var sentBytes: UInt64 = 0
 
@@ -148,7 +157,14 @@ public struct StreamingZipConduitClient: Sendable {
     ) throws {
         while true {
             if isCancelled() { throw CancellationError() }
-            let response = try channel.receivePlist()
+            let response: [String: Any]
+            do {
+                response = try channel.receivePlist()
+            } catch {
+                if isCancelled() { throw CancellationError() }
+                throw error
+            }
+            if isCancelled() { throw CancellationError() }
             if let error = response["Error"] as? String {
                 throw Error.conduitError(error)
             }
@@ -160,7 +176,7 @@ public struct StreamingZipConduitClient: Sendable {
                     )
                 }
                 let status = (installProgress["Status"] as? String) ?? "Installing"
-                let percent = (installProgress["PercentComplete"] as? NSNumber).map { $0.doubleValue / 100.0 }
+                let percent = Self.normalizedPercent(installProgress["PercentComplete"])
                 progress(status, percent)
             }
             if (response["Status"] as? String) == "DataComplete" {
@@ -169,7 +185,19 @@ public struct StreamingZipConduitClient: Sendable {
         }
     }
 
-    internal static func buildStreamingEntries(forAppAt appURL: URL) throws -> [Entry] {
+    internal static func normalizedPercent(_ raw: Any?) -> Double? {
+        guard let value = (raw as? NSNumber)?.doubleValue,
+              value.isFinite,
+              (0.0...100.0).contains(value) else {
+            return nil
+        }
+        return value / 100.0
+    }
+
+    internal static func buildStreamingEntries(
+        forAppAt appURL: URL,
+        isCancelled: @Sendable () -> Bool = { false }
+    ) throws -> [Entry] {
         var payloadEntries: [Entry] = [
             directoryEntry(name: "Payload/"),
             directoryEntry(name: "Payload/\(appURL.lastPathComponent)/"),
@@ -177,6 +205,7 @@ public struct StreamingZipConduitClient: Sendable {
         try walkDirectory(
             appURL,
             prefix: "Payload/\(appURL.lastPathComponent)",
+            isCancelled: isCancelled,
             into: &payloadEntries
         )
 
@@ -203,16 +232,21 @@ public struct StreamingZipConduitClient: Sendable {
     private static func walkDirectory(
         _ directory: URL,
         prefix: String,
+        isCancelled: @Sendable () -> Bool,
         into entries: inout [Entry]
     ) throws {
+        if isCancelled() { throw CancellationError() }
         let names = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
         var subdirs: [(name: String, url: URL, mode: UInt16)] = []
         var files: [(name: String, url: URL, mode: UInt16, size: UInt64)] = []
 
         for name in names {
+            if isCancelled() { throw CancellationError() }
             let childURL = directory.appendingPathComponent(name)
             var st = stat()
-            guard lstat(childURL.path, &st) == 0 else { continue }
+            guard lstat(childURL.path, &st) == 0 else {
+                throw Error.statFailed(path: childURL.path, code: errno)
+            }
             let mode = UInt16(st.st_mode & 0xFFFF)
             let fileType = mode & UInt16(S_IFMT)
             if fileType == UInt16(S_IFDIR) {
@@ -226,6 +260,7 @@ public struct StreamingZipConduitClient: Sendable {
             entries.append(directoryEntry(name: "\(prefix)/\(dir.name)/", mode: dir.mode))
         }
         for file in files {
+            if isCancelled() { throw CancellationError() }
             let entryPath = "\(prefix)/\(file.name)"
             if (file.mode & UInt16(S_IFMT)) == UInt16(S_IFLNK) {
                 let target = try FileManager.default.destinationOfSymbolicLink(atPath: file.url.path)
@@ -234,7 +269,7 @@ public struct StreamingZipConduitClient: Sendable {
                 guard let size32 = UInt32(exactly: file.size) else {
                     throw Error.entryTooLarge(entryPath)
                 }
-                let crc = try fileCRC32(at: file.url)
+                let crc = try fileCRC32(at: file.url, isCancelled: isCancelled)
                 entries.append(Entry(
                     name: entryPath,
                     mode: file.mode,
@@ -245,7 +280,12 @@ public struct StreamingZipConduitClient: Sendable {
             }
         }
         for dir in subdirs {
-            try walkDirectory(dir.url, prefix: "\(prefix)/\(dir.name)", into: &entries)
+            try walkDirectory(
+                dir.url,
+                prefix: "\(prefix)/\(dir.name)",
+                isCancelled: isCancelled,
+                into: &entries
+            )
         }
     }
 
@@ -283,11 +323,12 @@ public struct StreamingZipConduitClient: Sendable {
         return ~crc
     }
 
-    private static func fileCRC32(at url: URL) throws -> UInt32 {
+    private static func fileCRC32(at url: URL, isCancelled: @Sendable () -> Bool) throws -> UInt32 {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var crc: UInt32 = 0
         while true {
+            if isCancelled() { throw CancellationError() }
             let chunk = try handle.read(upToCount: chunkSize) ?? Data()
             if chunk.isEmpty { break }
             crc = crc32(of: chunk, seed: crc)

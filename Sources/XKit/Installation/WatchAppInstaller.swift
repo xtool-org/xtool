@@ -42,21 +42,27 @@ public enum WatchAppInstaller {
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
+    public enum Outcome: Equatable, Sendable {
+        case noWatchApps
+        case noPairedWatch
+        case installed(Int)
+    }
+
+    @discardableResult
     public static func installEmbeddedWatchApps(
         in signedAppDir: URL,
         phoneDevice: Device,
         phoneLockdown: LockdownClient,
         status: @escaping @Sendable (String) -> Void = { _ in },
         progress: @escaping @Sendable (Double?) -> Void = { _ in }
-    ) async throws {
+    ) async throws -> Outcome {
         let watchApps = discoverWatchApps(in: signedAppDir)
-        guard !watchApps.isEmpty else { return }
+        guard !watchApps.isEmpty else { return .noWatchApps }
 
         let companion = CompanionProxyClient(device: phoneDevice, lockdownClient: phoneLockdown)
         let watchUDIDs = try await runBlockingIO { try companion.listPairedWatchUDIDs() }
         guard let watchUDID = watchUDIDs.first else {
-            status("No paired Apple Watch detected; skipping direct watch install.")
-            return
+            return .noPairedWatch
         }
 
         if watchUDIDs.count > 1 {
@@ -78,6 +84,7 @@ public enum WatchAppInstaller {
             status("Connected to \(name)\(product)")
 
             let cancelled = LockIsolated(false)
+            let activeChannel = LockIsolated<WatchChannel?>(nil)
             try await withTaskCancellationHandler {
                 for watchApp in watchApps {
                     try Task.checkCancellation()
@@ -86,6 +93,12 @@ public enum WatchAppInstaller {
                         let serviceChannel = try watchLockdown.startService(
                             StreamingZipConduitClient.serviceIdentifier
                         )
+                        activeChannel.setValue(serviceChannel)
+                        defer { activeChannel.setValue(nil) }
+                        if cancelled.value {
+                            serviceChannel.cancel()
+                            throw CancellationError()
+                        }
                         let conduit = StreamingZipConduitClient(channel: serviceChannel)
                         try conduit.install(
                             appAt: watchApp,
@@ -101,8 +114,10 @@ public enum WatchAppInstaller {
                 }
             } onCancel: {
                 cancelled.setValue(true)
+                activeChannel.value?.cancel()
             }
             await runBlockingIOIgnoringError { watchLockdown.close() }
+            return .installed(watchApps.count)
         } catch {
             await runBlockingIOIgnoringError { watchLockdown.close() }
             throw error
