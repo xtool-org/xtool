@@ -39,7 +39,7 @@ enum WatchInstaller {
 
         async def create_service_connection(self, port, ssl_context=None, strip_ssl=False):
             fwd_port = await self.companion.start_forwarding_service_port(port)
-            self._forwarded_ports.append(fwd_port)
+            self._forwarded_ports.append(port)
             return await ServiceConnection.create_using_usbmux(
                 self.phone_udid, fwd_port, ssl_context=ssl_context, strip_ssl=strip_ssl
             )
@@ -107,7 +107,7 @@ enum WatchInstaller {
                 await service.close()
             if lockdown_fwd is not None:
                 try:
-                    await companion.stop_forwarding_service_port(lockdown_fwd)
+                    await companion.stop_forwarding_service_port(62078)
                 except Exception:
                     pass
             try:
@@ -145,6 +145,8 @@ enum WatchInstaller {
                     error: .currentStandardError
                 )
                 status = result.terminationStatus
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 missingReason = error.localizedDescription
                 continue

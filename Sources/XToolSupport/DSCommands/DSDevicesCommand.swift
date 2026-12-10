@@ -34,9 +34,26 @@ struct DSDevicesCommand: AsyncParsableCommand {
             )))
         )
 
-        if (try? response.conflict) != nil {
-            d.out.print("Device is already registered: \(name) (\(udid))")
-            return
+        if let conflict = try? response.conflict {
+            let existingDevices = try await DeveloperAPIPages(\.links.next) {
+                try await client.devicesGetCollection().ok.body.json
+            }
+            .map(\.data)
+            .reduce(into: [], +=)
+
+            if let existing = existingDevices.first(where: {
+                $0.attributes?.udid?.caseInsensitiveCompare(udid) == .orderedSame
+            }) {
+                let displayName = existing.attributes?.name ?? name
+                d.out.print("Device is already registered: \(displayName) (\(udid))")
+                return
+            }
+
+            let detail = (try? conflict.body.json.errors)?
+                .map { $0.detail.isEmpty ? $0.title : $0.detail }
+                .joined(separator: "; ")
+            let reason = (detail?.isEmpty == false ? detail : nil) ?? "HTTP 409 Conflict"
+            throw Console.Error("Failed to register device '\(name)' (\(udid)): \(reason)")
         }
 
         let device = try response.created.body.json.data
@@ -122,6 +139,9 @@ struct DSDevicesWatchCommand: AsyncParsableCommand {
         abstract: "Discover paired Apple Watches connected via a USB-attached iPhone"
     )
 
+    @Option(name: .shortAndLong, help: "UDID of the USB-attached iPhone to query")
+    var udid: String?
+
     @Flag(name: .long, help: "Register discovered Apple Watch UDIDs with Apple Developer Services")
     var register = false
 
@@ -169,7 +189,7 @@ struct DSDevicesWatchCommand: AsyncParsableCommand {
     }
 
     func run() async throws {
-        let watches = try await Self.discoverPairedWatches()
+        let watches = try await Self.discoverPairedWatches(phoneUDID: udid)
         guard !watches.isEmpty else {
             d.out.print("No paired Apple Watches found on the connected iPhone.")
             return
@@ -218,8 +238,9 @@ struct DSDevicesWatchCommand: AsyncParsableCommand {
             print(json.dumps({"error": "missing_pymobiledevice3", "message": str(e)}))
             sys.exit(2)
 
+        phone_udid = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
         try:
-            lockdown = await maybe_await(create_using_usbmux())
+            lockdown = await maybe_await(create_using_usbmux(serial=phone_udid))
         except Exception as e:
             print(json.dumps({"error": "no_iphone", "message": str(e)}))
             sys.exit(3)
@@ -265,14 +286,14 @@ struct DSDevicesWatchCommand: AsyncParsableCommand {
         case failed(String)
     }
 
-    private static func discoverPairedWatches() async throws -> [DiscoveredWatch] {
+    private static func discoverPairedWatches(phoneUDID: String?) async throws -> [DiscoveredWatch] {
         let candidates = WatchInstaller.pythonCandidates()
 
         var missingPyMobileDevice3 = false
         var lastError: String?
 
         for executable in candidates {
-            let outcome = try await runDiscovery(using: executable)
+            let outcome = try await runDiscovery(using: executable, phoneUDID: phoneUDID)
             switch outcome {
             case .found(let watches):
                 return watches
@@ -283,6 +304,13 @@ struct DSDevicesWatchCommand: AsyncParsableCommand {
             }
         }
 
+        if let lastError {
+            throw Console.Error(
+                "Failed to discover paired Apple Watches: \(lastError). "
+                + "Ensure Python 3 and pymobiledevice3 are installed."
+            )
+        }
+
         if missingPyMobileDevice3 {
             throw Console.Error(
                 "pymobiledevice3 is required to discover paired Apple Watches. "
@@ -291,19 +319,26 @@ struct DSDevicesWatchCommand: AsyncParsableCommand {
         }
 
         throw Console.Error(
-            "Failed to run python3 with pymobiledevice3: \(lastError ?? "unknown error"). "
+            "Failed to run python3 with pymobiledevice3: unknown error. "
             + "Ensure Python 3 and pymobiledevice3 are installed."
         )
     }
 
-    private static func runDiscovery(using executable: Subprocess.Executable) async throws -> DiscoveryOutcome {
+    private static func runDiscovery(
+        using executable: Subprocess.Executable,
+        phoneUDID: String?
+    ) async throws -> DiscoveryOutcome {
         let stdout: String
         let stderr: String
         let status: TerminationStatus
         do {
+            var args = ["-c", discoveryScript]
+            if let phoneUDID {
+                args.append(phoneUDID)
+            }
             let result = try await Subprocess.run(
                 executable,
-                arguments: ["-c", discoveryScript],
+                arguments: .init(args),
                 output: .string(limit: .max, encoding: UTF8.self),
                 error: .string(limit: .max, encoding: UTF8.self)
             )
