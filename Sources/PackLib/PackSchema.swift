@@ -21,6 +21,7 @@ public struct PackSchemaBase: Codable, Sendable {
     public var resources: [String]?
 
     public var extensions: [Extension]?
+    public var watchApp: WatchApp?
 
     /// Skip auto-creating the LSP support file if it's missing.
     public var skipLSP: Bool?
@@ -32,11 +33,22 @@ public struct PackSchemaBase: Codable, Sendable {
         public var resources: [String]?
         public var entitlementsPath: String?
     }
+
+    public struct WatchApp: Codable, Sendable {
+        public var product: String
+        public var bundleID: String?
+        public var infoPath: String?
+        public var resources: [String]?
+        public var entitlementsPath: String?
+        public var iconPath: String?
+        public var architectures: [String]?
+    }
 }
 
 @dynamicMemberLookup
 public struct PackSchema: Sendable {
     public typealias Extension = PackSchemaBase.Extension
+    public typealias WatchApp = PackSchemaBase.WatchApp
 
     public enum IDSpecifier: Sendable {
         case orgID(String)
@@ -73,6 +85,28 @@ public struct PackSchema: Sendable {
             let ext = URL(fileURLWithPath: iconPath).pathExtension
             guard ext == "png" else {
                 throw StringError("xtool.yml: iconPath should have a 'png' path extension. Got '\(ext)'.")
+            }
+        }
+
+        if let watchApp = base.watchApp {
+            if let iconPath = watchApp.iconPath {
+                let ext = URL(fileURLWithPath: iconPath).pathExtension
+                guard ext == "png" else {
+                    throw StringError("xtool.yml: watchApp.iconPath should have a 'png' path extension. Got '\(ext)'.")
+                }
+            }
+            if let architectures = watchApp.architectures {
+                guard !architectures.isEmpty else {
+                    throw StringError("xtool.yml: watchApp.architectures must not be empty.")
+                }
+                let allowedArchitectures: Set<String> = ["arm64", "arm64_32", "x86_64"]
+                for arch in architectures {
+                    guard allowedArchitectures.contains(arch) else {
+                        throw StringError(
+                            "xtool.yml: Unsupported watchApp architecture '\(arch)'. Expected one of: arm64, arm64_32, x86_64."
+                        )
+                    }
+                }
             }
         }
     }

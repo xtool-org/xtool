@@ -1,0 +1,159 @@
+import Foundation
+import Testing
+@testable import XKit
+@testable import XToolSupport
+
+@Test func discoverEmbeddedBundlesFindsExtensionsWatchAppsAndWatchExtensions() throws {
+    let fm = FileManager.default
+    let tempRoot = fm.temporaryDirectory.appendingPathComponent("WatchSigningTests-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: tempRoot) }
+
+    let appRoot = tempRoot.appendingPathComponent("MyApp.app")
+    let iosPlugin = appRoot.appendingPathComponent("PlugIns/ShareExtension.appex")
+    let iosExtension = appRoot.appendingPathComponent("Extensions/NotificationExtension.appex")
+    let watchApp = appRoot.appendingPathComponent("Watch/MyWatchApp.app")
+    let watchPlugin = watchApp.appendingPathComponent("PlugIns/WatchWidget.appex")
+    let watchExtension = watchApp.appendingPathComponent("Extensions/WatchComplication.appex")
+    let ignoredDir = appRoot.appendingPathComponent("Watch/NotAnApp.framework")
+    let ignoredFile = appRoot.appendingPathComponent("Watch/Stray.app")
+
+    for dir in [iosPlugin, iosExtension, watchPlugin, watchExtension, ignoredDir] {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    try Data("not a bundle".utf8).write(to: ignoredFile)
+
+    let discovered = DeveloperServicesAddAppOperation.discoverEmbeddedBundles(in: appRoot)
+    let paths = discovered.map { $0.standardizedFileURL.path }
+
+    #expect(paths == [
+        appRoot.standardizedFileURL.path,
+        iosPlugin.standardizedFileURL.path,
+        iosExtension.standardizedFileURL.path,
+        watchApp.standardizedFileURL.path,
+        watchPlugin.standardizedFileURL.path,
+        watchExtension.standardizedFileURL.path,
+    ])
+}
+
+@Test func rewriteCompanionReferencesUpdatesWatchCompanionBundleIDAndPreservesOtherKeys() throws {
+    let fm = FileManager.default
+    let tempRoot = fm.temporaryDirectory.appendingPathComponent("WatchSigningTests-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: tempRoot) }
+
+    let watchApp = tempRoot.appendingPathComponent("MyWatchApp.app")
+    try fm.createDirectory(at: watchApp, withIntermediateDirectories: true)
+
+    let originalPlist: [String: Any] = [
+        "CFBundleIdentifier": "com.example.App.watchkitapp.TEAM123",
+        "CFBundleExecutable": "MyWatchApp",
+        "WKApplication": true,
+        "WKCompanionAppBundleIdentifier": "com.example.App",
+        "MinimumOSVersion": "10.0",
+    ]
+    let infoPlistURL = watchApp.appendingPathComponent("Info.plist")
+    let data = try PropertyListSerialization.data(fromPropertyList: originalPlist, format: .xml, options: 0)
+    try data.write(to: infoPlistURL)
+
+    try AutoSigner.rewriteCompanionReferences(
+        in: watchApp,
+        mainBundleID: "com.example.App.TEAM123",
+        mapping: [
+            "com.example.App": "com.example.App.TEAM123",
+            "com.example.App.watchkitapp": "com.example.App.watchkitapp.TEAM123",
+        ]
+    )
+
+    let updatedData = try Data(contentsOf: infoPlistURL)
+    let updated = try #require(
+        PropertyListSerialization.propertyList(from: updatedData, format: nil) as? [String: Any]
+    )
+
+    #expect(updated["WKCompanionAppBundleIdentifier"] as? String == "com.example.App.TEAM123")
+    #expect(updated["CFBundleIdentifier"] as? String == "com.example.App.watchkitapp.TEAM123")
+    #expect(updated["CFBundleExecutable"] as? String == "MyWatchApp")
+    #expect(updated["WKApplication"] as? Bool == true)
+    #expect(updated["MinimumOSVersion"] as? String == "10.0")
+}
+
+@Test func rewriteCompanionReferencesFallsBackToMainBundleIDWhenUnmapped() throws {
+    let fm = FileManager.default
+    let tempRoot = fm.temporaryDirectory.appendingPathComponent("WatchSigningTests-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: tempRoot) }
+
+    let watchApp = tempRoot.appendingPathComponent("FallbackWatch.app")
+    try fm.createDirectory(at: watchApp, withIntermediateDirectories: true)
+
+    let originalPlist: [String: Any] = [
+        "CFBundleIdentifier": "com.example.App.watchkitapp.TEAM123",
+        "WKCompanionAppBundleIdentifier": "com.example.UnmappedCompanion",
+    ]
+    let infoPlistURL = watchApp.appendingPathComponent("Info.plist")
+    let data = try PropertyListSerialization.data(fromPropertyList: originalPlist, format: .xml, options: 0)
+    try data.write(to: infoPlistURL)
+
+    try AutoSigner.rewriteCompanionReferences(
+        in: watchApp,
+        mainBundleID: "com.example.App.TEAM123",
+        mapping: [:]
+    )
+
+    let updatedData = try Data(contentsOf: infoPlistURL)
+    let updated = try #require(
+        PropertyListSerialization.propertyList(from: updatedData, format: nil) as? [String: Any]
+    )
+
+    #expect(updated["WKCompanionAppBundleIdentifier"] as? String == "com.example.App.TEAM123")
+    #expect(updated["CFBundleIdentifier"] as? String == "com.example.App.watchkitapp.TEAM123")
+}
+
+@Test func rewriteCompanionReferencesUpdatesWatchExtensionWKAppBundleIdentifier() throws {
+    let fm = FileManager.default
+    let tempRoot = fm.temporaryDirectory.appendingPathComponent("WatchSigningTests-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: tempRoot) }
+
+    let watchWidget = tempRoot.appendingPathComponent("WatchWidget.appex")
+    try fm.createDirectory(at: watchWidget, withIntermediateDirectories: true)
+
+    let originalPlist: [String: Any] = [
+        "CFBundleIdentifier": "com.example.App.watchkitapp.widget.TEAM123",
+        "NSExtension": [
+            "NSExtensionPointIdentifier": "com.apple.widgetkit-extension",
+            "NSExtensionAttributes": [
+                "WKAppBundleIdentifier": "com.example.App.watchkitapp",
+                "ExtraFlag": true,
+            ] as [String: Any],
+        ] as [String: Any],
+    ]
+    let infoPlistURL = watchWidget.appendingPathComponent("Info.plist")
+    let data = try PropertyListSerialization.data(fromPropertyList: originalPlist, format: .xml, options: 0)
+    try data.write(to: infoPlistURL)
+
+    try AutoSigner.rewriteCompanionReferences(
+        in: watchWidget,
+        mainBundleID: "com.example.App.TEAM123",
+        mapping: [
+            "com.example.App": "com.example.App.TEAM123",
+            "com.example.App.watchkitapp": "com.example.App.watchkitapp.TEAM123",
+        ]
+    )
+
+    let updatedData = try Data(contentsOf: infoPlistURL)
+    let updated = try #require(
+        PropertyListSerialization.propertyList(from: updatedData, format: nil) as? [String: Any]
+    )
+    let nsExtension = try #require(updated["NSExtension"] as? [String: Any])
+    let attributes = try #require(nsExtension["NSExtensionAttributes"] as? [String: Any])
+
+    #expect(attributes["WKAppBundleIdentifier"] as? String == "com.example.App.watchkitapp.TEAM123")
+    #expect(attributes["ExtraFlag"] as? Bool == true)
+    #expect(nsExtension["NSExtensionPointIdentifier"] as? String == "com.apple.widgetkit-extension")
+}
+
+@Test func watchRecommendedArchDistinguishesArm64AndArm64_32Models() {
+    #expect(DSDevicesWatchCommand.recommendedArch(forProductType: "Watch7,1") == "arm64")
+    #expect(DSDevicesWatchCommand.recommendedArch(forProductType: "Watch7,5") == "arm64")
+    #expect(DSDevicesWatchCommand.recommendedArch(forProductType: "Watch8,1") == "arm64")
+    #expect(DSDevicesWatchCommand.recommendedArch(forProductType: "Watch6,18") == "arm64_32")
+    #expect(DSDevicesWatchCommand.recommendedArch(forProductType: "Watch5,1") == "arm64_32")
+    #expect(DSDevicesWatchCommand.recommendedArch(forProductType: nil) == "arm64_32")
+}
