@@ -41,25 +41,34 @@ public final class WatchChannel: @unchecked Sendable {
 
     private let connection: Device.Connection
     private let tlsLock = NSLock()
+    private let cancelToken: xtl_tls_cancel_token_t?
     private var tls: xtl_tls_t?
     private var isCancelled = false
 
     public init(connection: Device.Connection) {
         self.connection = connection
+        self.cancelToken = xtl_tls_cancel_token_create()
     }
 
     deinit {
         if let tls {
             xtl_tls_free(tls)
         }
+        if let cancelToken {
+            xtl_tls_cancel_token_free(cancelToken)
+        }
     }
 
-    /// Signals any active blocking TLS I/O on this channel to abort promptly.
+    /// Signals any active blocking handshake or I/O on this channel to abort promptly.
     public func cancel() {
         tlsLock.lock()
         isCancelled = true
         let handle = tls
+        let token = cancelToken
         tlsLock.unlock()
+        if let token {
+            xtl_tls_cancel_token_signal(token)
+        }
         if let handle {
             xtl_tls_cancel(handle)
         }
@@ -96,6 +105,7 @@ public final class WatchChannel: @unchecked Sendable {
                                 hostKeyBuf.count,
                                 deviceCertBuf.baseAddress!,
                                 deviceCertBuf.count,
+                                cancelToken,
                                 &errBuf,
                                 errBuf.count
                             )
@@ -111,6 +121,7 @@ public final class WatchChannel: @unchecked Sendable {
                         hostKeyBuf.count,
                         deviceCertBuf.baseAddress!,
                         deviceCertBuf.count,
+                        cancelToken,
                         &errBuf,
                         errBuf.count
                     )
@@ -119,6 +130,9 @@ public final class WatchChannel: @unchecked Sendable {
         }
 
         guard let handle else {
+            if currentTLSState().cancelled {
+                throw CancellationError()
+            }
             let message = errBuf.withUnsafeBufferPointer { ptr -> String in
                 guard let base = ptr.baseAddress else { return "unknown OpenSSL error" }
                 return String(cString: base)
@@ -204,10 +218,17 @@ public final class WatchChannel: @unchecked Sendable {
             if currentTLSState().cancelled {
                 throw CancellationError()
             }
+            let remaining = clock.now.duration(to: deadline)
+            guard remaining > .zero else {
+                throw Error.timedOut
+            }
+            let remainingSeconds = Double(remaining.components.seconds)
+                + Double(remaining.components.attoseconds) / 1e18
+            let sliceSeconds = min(Self.rawReceiveSliceSeconds, max(0.001, remainingSeconds))
             do {
                 let chunk = try connection.receive(
                     maxLength: count - result.count,
-                    timeout: Self.rawReceiveSliceSeconds
+                    timeout: sliceSeconds
                 )
                 guard !chunk.isEmpty else { throw Error.unexpectedEOF }
                 result.append(chunk)
@@ -216,6 +237,9 @@ public final class WatchChannel: @unchecked Sendable {
                     throw Error.timedOut
                 }
             }
+        }
+        if clock.now > deadline {
+            throw Error.timedOut
         }
         return result
     }
@@ -329,15 +353,27 @@ public final class WatchLockdownClient: @unchecked Sendable {
     public let watchUDID: String
     private let channelLock = NSLock()
     private var channel: WatchChannel
+    private var activeServiceChannel: WatchChannel?
+    private var isCancelled = false
     private var pairRecord: WatchPairRecord?
     private var sessionID: String?
     private var portForwards: [CompanionProxyClient.PortForward] = []
 
-    private func cancelActiveChannel() {
+    private var isClientCancelled: Bool {
         channelLock.lock()
-        let active = channel
+        defer { channelLock.unlock() }
+        return isCancelled
+    }
+
+    /// Cancels any active lockdown or service channel associated with this client.
+    public func cancel() {
+        channelLock.lock()
+        isCancelled = true
+        let lockdownChannel = channel
+        let serviceChannel = activeServiceChannel
         channelLock.unlock()
-        active.cancel()
+        lockdownChannel.cancel()
+        serviceChannel?.cancel()
     }
 
     public private(set) var displayName: String?
@@ -386,7 +422,7 @@ public final class WatchLockdownClient: @unchecked Sendable {
             try await withTaskCancellationHandler {
                 try await client.establishSession(pairTimeout: pairTimeout, status: status)
             } onCancel: {
-                client.cancelActiveChannel()
+                client.cancel()
             }
             return client
         } catch {
@@ -396,6 +432,9 @@ public final class WatchLockdownClient: @unchecked Sendable {
     }
 
     public func close() {
+        channelLock.lock()
+        activeServiceChannel = nil
+        channelLock.unlock()
         if let sessionID {
             _ = try? request("StopSession", fields: ["SessionID": sessionID])
             self.sessionID = nil
@@ -407,7 +446,13 @@ public final class WatchLockdownClient: @unchecked Sendable {
     }
 
     public func startService(_ serviceName: String) throws -> WatchChannel {
+        if isClientCancelled {
+            throw CancellationError()
+        }
         let response = try request("StartService", fields: ["Service": serviceName])
+        if isClientCancelled {
+            throw CancellationError()
+        }
         guard let portNumber = response["Port"] as? Int,
               let remotePort = UInt16(exactly: portNumber) else {
             throw Error.invalidServiceResponse(serviceName)
@@ -415,19 +460,41 @@ public final class WatchLockdownClient: @unchecked Sendable {
         let enableSSL = (response["EnableServiceSSL"] as? Bool) ?? false
 
         let forward = try companion.startForwardingServicePort(remotePort)
-        portForwards.append(forward)
-
-        let conn = try phoneDevice.connect(to: forward.localPort)
-        let serviceChannel = WatchChannel(connection: conn)
-        if enableSSL, let pairRecord {
-            try serviceChannel.enableTLS(
-                hostCertificatePEM: pairRecord.hostCertificate,
-                rootCertificatePEM: pairRecord.rootCertificate,
-                hostPrivateKeyPEM: pairRecord.hostPrivateKey,
-                deviceCertificatePEM: pairRecord.deviceCertificate
-            )
+        do {
+            if isClientCancelled {
+                throw CancellationError()
+            }
+            let conn = try phoneDevice.connect(to: forward.localPort)
+            let serviceChannel = WatchChannel(connection: conn)
+            channelLock.lock()
+            activeServiceChannel = serviceChannel
+            let cancelledNow = isCancelled
+            channelLock.unlock()
+            if cancelledNow {
+                serviceChannel.cancel()
+                throw CancellationError()
+            }
+            if enableSSL, let pairRecord {
+                try serviceChannel.enableTLS(
+                    hostCertificatePEM: pairRecord.hostCertificate,
+                    rootCertificatePEM: pairRecord.rootCertificate,
+                    hostPrivateKeyPEM: pairRecord.hostPrivateKey,
+                    deviceCertificatePEM: pairRecord.deviceCertificate
+                )
+            }
+            if isClientCancelled {
+                serviceChannel.cancel()
+                throw CancellationError()
+            }
+            portForwards.append(forward)
+            return serviceChannel
+        } catch {
+            channelLock.lock()
+            activeServiceChannel = nil
+            channelLock.unlock()
+            try? companion.stopForwardingServicePort(remotePort)
+            throw error
         }
-        return serviceChannel
     }
 
     private func establishSession(
@@ -447,6 +514,7 @@ public final class WatchLockdownClient: @unchecked Sendable {
 
         // Re-open a clean lockdown connection if the cached pair record failed TLS.
         try await WatchAppInstaller.runBlockingIO { try self.reconnectLockdown() }
+        try Task.checkCancellation()
         let freshRecord = try await pair(timeout: pairTimeout, status: status)
         let connected = try await WatchAppInstaller.runBlockingIO {
             try self.startSession(with: freshRecord, allowRetryOnTLSError: false)
@@ -460,6 +528,9 @@ public final class WatchLockdownClient: @unchecked Sendable {
     }
 
     private func reconnectLockdown() throws {
+        if isClientCancelled {
+            throw CancellationError()
+        }
         for forward in portForwards where forward.remotePort == Self.lockdownPort {
             try? companion.stopForwardingServicePort(forward.remotePort)
         }
@@ -473,10 +544,17 @@ public final class WatchLockdownClient: @unchecked Sendable {
             try? companion.stopForwardingServicePort(Self.lockdownPort)
             throw error
         }
-        portForwards.append(forward)
+        let newChannel = WatchChannel(connection: connection)
         channelLock.lock()
-        self.channel = WatchChannel(connection: connection)
+        let cancelledNow = isCancelled
+        self.channel = newChannel
         channelLock.unlock()
+        if cancelledNow {
+            newChannel.cancel()
+            try? companion.stopForwardingServicePort(Self.lockdownPort)
+            throw CancellationError()
+        }
+        portForwards.append(forward)
     }
 
     private func loadDeviceSummary() {
@@ -690,6 +768,9 @@ public final class WatchLockdownClient: @unchecked Sendable {
         let dir = url.deletingLastPathComponent()
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            }
             let encoder = PropertyListEncoder()
             encoder.outputFormat = .xml
             let data = try encoder.encode(record)
