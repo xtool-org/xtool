@@ -144,15 +144,27 @@ struct DevBuildCommand: AsyncParsableCommand {
         )
     ) var triple: String?
 
+    @OptionGroup var identity: IdentityOptions
+
+    func validate() throws {
+        try identity.validate()
+        if identity.isProvided && !sign {
+            throw ValidationError("`--p12` requires `--sign`")
+        }
+    }
+
     func run() async throws {
         let signingAuthToken: AuthToken?
+        let signingInfo: SigningInfo?
         if sign {
             guard let token = try AuthToken.savedIfPresent() else {
                 throw Console.Error("`build --sign` requires logging in with `xtool auth`")
             }
             signingAuthToken = token
+            signingInfo = try await identity.signingInfo()
         } else {
             signingAuthToken = nil
+            signingInfo = nil
         }
 
         let url = try await PackOperation(
@@ -164,7 +176,8 @@ struct DevBuildCommand: AsyncParsableCommand {
             let installDelegate = XToolInstallerDelegate()
             let installer = IntegratedInstaller(
                 auth: signingAuthToken.authData(),
-                delegate: installDelegate
+                delegate: installDelegate,
+                signingInfo: signingInfo
             )
             do {
                 defer { d.out.print() }
@@ -237,6 +250,16 @@ struct DevRunCommand: AsyncParsableCommand {
     #endif
 
     @OptionGroup var connectionOptions: ConnectionOptions
+    @OptionGroup var identity: IdentityOptions
+
+    func validate() throws {
+        try identity.validate()
+        #if os(macOS)
+        if simulator && identity.isProvided {
+            throw ValidationError("`--p12` isn't used when targeting the simulator")
+        }
+        #endif
+    }
 
     func run() async throws {
         let output = try await PackOperation(triple: triple, buildOptions: packOptions).run()
@@ -248,6 +271,7 @@ struct DevRunCommand: AsyncParsableCommand {
         }
         #endif
 
+        let signingInfo = try await identity.signingInfo()
         let token = try AuthToken.saved()
 
         let client = try await connectionOptions.client()
@@ -256,7 +280,8 @@ struct DevRunCommand: AsyncParsableCommand {
         let installDelegate = XToolInstallerDelegate()
         let installer = IntegratedInstaller(
             auth: token.authData(),
-            delegate: installDelegate
+            delegate: installDelegate,
+            signingInfo: signingInfo
         )
 
         defer { d.out.print() }
