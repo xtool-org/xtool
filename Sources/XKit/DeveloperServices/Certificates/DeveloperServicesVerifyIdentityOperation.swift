@@ -58,7 +58,8 @@ public struct DeveloperServicesVerifyIdentityOperation: DeveloperServicesOperati
             throw Error.certificateNotRegistered(name: name)
         }
 
-        if let expirationDate = certificate.attributes?.expirationDate, expirationDate <= Date() {
+        let expirationDate = signingInfo.certificate.raw.notValidAfter
+        if expirationDate <= Date() {
             throw Error.certificateExpired(name: name, expirationDate: expirationDate)
         }
 
