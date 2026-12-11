@@ -42,6 +42,15 @@ public struct StreamingZipConduitClient: Sendable {
         public var description: String {
             errorDescription ?? "StreamingZipConduitClient error"
         }
+
+        /// True when watchOS `installcoordinationd` (`IXErrorDomain Code=48`) reports another
+        /// process (typically `companionappd` syncing immediately after iPhone install) holds
+        /// an active install coordinator for the same bundle ID.
+        internal var isCoordinatorConflict: Bool {
+            guard case .installFailed(_, let description?) = self else { return false }
+            return description.contains("IXErrorDomain Code=48")
+                || description.contains("scoped to a different process")
+        }
     }
 
     internal struct Entry: Sendable {

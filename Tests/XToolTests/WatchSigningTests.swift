@@ -300,3 +300,16 @@ import Testing
     #expect(description.contains("--skip-watch"))
     #expect(description.contains("Timed out waiting for a response from Apple Watch"))
 }
+
+@Test func streamingZipConduitDetectsInstallCoordinatorConflict() {
+    let conflict = StreamingZipConduitClient.Error.installFailed(
+        code: "APIInternalError",
+        description: "Error Domain=IXErrorDomain Code=48 \"Coordinator found ... was process-scoped\""
+    )
+    let other = StreamingZipConduitClient.Error.installFailed(
+        code: "ApplicationVerificationFailed",
+        description: "Failed to verify code signature"
+    )
+    #expect(conflict.isCoordinatorConflict)
+    #expect(!other.isCoordinatorConflict)
+}

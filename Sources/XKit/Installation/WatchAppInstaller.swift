@@ -88,29 +88,14 @@ public enum WatchAppInstaller {
             let activeChannel = LockIsolated<WatchChannel?>(nil)
             try await withTaskCancellationHandler {
                 for watchApp in watchApps {
-                    try Task.checkCancellation()
-                    status("Installing \(watchApp.lastPathComponent) to Apple Watch...")
-                    try await runBlockingIO {
-                        let serviceChannel = try watchLockdown.startService(
-                            StreamingZipConduitClient.serviceIdentifier
-                        )
-                        activeChannel.setValue(serviceChannel)
-                        defer { activeChannel.setValue(nil) }
-                        if cancelled.value {
-                            serviceChannel.cancel()
-                            throw CancellationError()
-                        }
-                        let conduit = StreamingZipConduitClient(channel: serviceChannel)
-                        try conduit.install(
-                            appAt: watchApp,
-                            developer: true,
-                            isCancelled: { cancelled.value },
-                            progress: { stage, value in
-                                status("Watch: \(stage)")
-                                progress(value)
-                            }
-                        )
-                    }
+                    try await installSingleWatchApp(
+                        watchApp,
+                        using: watchLockdown,
+                        cancelled: cancelled,
+                        activeChannel: activeChannel,
+                        status: status,
+                        progress: progress
+                    )
                     progress(1)
                 }
             } onCancel: {
@@ -129,5 +114,54 @@ public enum WatchAppInstaller {
         }
         try Task.checkCancellation()
         return .installed(watchApps.count)
+    }
+
+    private static let coordinatorRetryDelaysSeconds = [3, 5]
+
+    private static func installSingleWatchApp(
+        _ watchApp: URL,
+        using watchLockdown: WatchLockdownClient,
+        cancelled: LockIsolated<Bool>,
+        activeChannel: LockIsolated<WatchChannel?>,
+        status: @escaping @Sendable (String) -> Void,
+        progress: @escaping @Sendable (Double?) -> Void
+    ) async throws {
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            status("Installing \(watchApp.lastPathComponent) to Apple Watch...")
+            do {
+                try await runBlockingIO {
+                    let serviceChannel = try watchLockdown.startService(
+                        StreamingZipConduitClient.serviceIdentifier
+                    )
+                    activeChannel.setValue(serviceChannel)
+                    defer { activeChannel.setValue(nil) }
+                    if cancelled.value {
+                        serviceChannel.cancel()
+                        throw CancellationError()
+                    }
+                    let conduit = StreamingZipConduitClient(channel: serviceChannel)
+                    try conduit.install(
+                        appAt: watchApp,
+                        developer: true,
+                        isCancelled: { cancelled.value },
+                        progress: { stage, value in
+                            status("Watch: \(stage)")
+                            progress(value)
+                        }
+                    )
+                }
+                return
+            } catch let conduitError as StreamingZipConduitClient.Error
+                where conduitError.isCoordinatorConflict
+                    && attempt < coordinatorRetryDelaysSeconds.count {
+                let delay = coordinatorRetryDelaysSeconds[attempt]
+                attempt += 1
+                status("Watch install busy (companion sync); retrying in \(delay)s...")
+                progress(nil)
+                try await Task.sleep(for: .seconds(delay))
+            }
+        }
     }
 }
