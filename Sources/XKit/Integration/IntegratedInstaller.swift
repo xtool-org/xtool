@@ -46,6 +46,8 @@ public actor IntegratedInstaller {
     }
 
     let auth: DeveloperAPIAuthData
+    /// A user-supplied identity to use instead of creating a new certificate.
+    let signingInfo: SigningInfo?
     public weak var delegate: IntegratedInstallerDelegate?
 
     @Dependency(\.zipCompressor) private var compressor
@@ -100,10 +102,12 @@ public actor IntegratedInstaller {
 
     public init(
         auth: DeveloperAPIAuthData,
-        delegate: IntegratedInstallerDelegate
+        delegate: IntegratedInstallerDelegate,
+        signingInfo: SigningInfo? = nil
     ) {
         self.auth = auth
         self.delegate = delegate
+        self.signingInfo = signingInfo
     }
 
     private func performWithRecovery<T>(
@@ -299,7 +303,10 @@ public actor IntegratedInstaller {
             targetDevice: targetDevice,
         )
 
-        let signer = AutoSigner(context: context) { certs in
+        let signer = AutoSigner(
+            context: context,
+            signingInfo: signingInfo
+        ) { certs in
             await self.delegate?.confirmRevocation(of: certs) ?? false
         }
 
