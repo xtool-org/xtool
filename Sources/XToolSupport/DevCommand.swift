@@ -151,6 +151,9 @@ struct DevBuildCommand: AsyncParsableCommand {
         if identity.isProvided && !sign {
             throw ValidationError("`--p12` requires `--sign`")
         }
+        if identity.isProvided && (triple ?? PackOperation.defaultTriple).hasSuffix("-apple-ios-simulator") {
+            throw ValidationError("`--p12` isn't used when targeting the simulator")
+        }
     }
 
     func run() async throws {
