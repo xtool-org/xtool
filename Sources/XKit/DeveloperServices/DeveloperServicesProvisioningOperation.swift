@@ -43,15 +43,19 @@ public struct DeveloperServicesProvisioningOperation: DeveloperServicesOperation
 
     public func perform() async throws -> Response {
         progress(0/3)
+        if let existing = self.signingInfo {
+            // Verify before registering the device so a bad identity can't consume a slot.
+            try await DeveloperServicesVerifyIdentityOperation(
+                context: context,
+                signingInfo: existing
+            ).perform()
+        }
+
         try await DeveloperServicesAddDeviceOperation(context: context).perform()
 
         progress(1/3)
         let signingInfo: SigningInfo
         if let existing = self.signingInfo {
-            try await DeveloperServicesVerifyIdentityOperation(
-                context: context,
-                signingInfo: existing
-            ).perform()
             signingInfo = existing
         } else {
             signingInfo = try await DeveloperServicesFetchCertificateOperation(
