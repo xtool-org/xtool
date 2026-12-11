@@ -7,6 +7,8 @@ public struct DeveloperServicesVerifyIdentityOperation: DeveloperServicesOperati
 
     public enum Error: LocalizedError, CustomStringConvertible {
         case certificateNotRegistered(name: String)
+        case certificateMismatch(name: String)
+        case certificateRevoked(name: String)
         case certificateExpired(name: String, expirationDate: Date)
         case notDevelopmentCertificate(name: String)
 
@@ -21,6 +23,17 @@ public struct DeveloperServicesVerifyIdentityOperation: DeveloperServicesOperati
                 The certificate '\(name)' isn't registered with the Apple Developer account you're logged in \
                 with. Export the identity for a certificate that belongs to this team, or omit --p12 to let \
                 xtool create a certificate.
+                """
+            case .certificateMismatch(let name):
+                return """
+                The certificate in the .p12 file doesn't match the '\(name)' certificate registered with \
+                Apple for this serial number. Export the identity from Keychain Access again, or omit \
+                --p12 to let xtool create a certificate.
+                """
+            case .certificateRevoked(let name):
+                return """
+                '\(name)' has been revoked or deactivated in your Apple Developer account, so it can't \
+                be used to install apps. Create a new certificate and export a fresh .p12.
                 """
             case .certificateExpired(let name, let expirationDate):
                 return """
@@ -56,6 +69,18 @@ public struct DeveloperServicesVerifyIdentityOperation: DeveloperServicesOperati
             $0.attributes?.serialNumber.map(signingInfo.certificate.hasSerialNumber) == true
         }) else {
             throw Error.certificateNotRegistered(name: name)
+        }
+
+        // A matching serial number doesn't prove the certificate is Apple-issued;
+        // compare the DER bytes with the certificate Apple has on record.
+        if let content = certificate.attributes?.certificateContent,
+           let registeredData = Data(base64Encoded: content, options: .ignoreUnknownCharacters),
+           try registeredData != signingInfo.certificate.data() {
+            throw Error.certificateMismatch(name: name)
+        }
+
+        if certificate.attributes?.activated == false {
+            throw Error.certificateRevoked(name: name)
         }
 
         let expirationDate = signingInfo.certificate.raw.notValidAfter
