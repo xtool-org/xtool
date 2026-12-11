@@ -273,9 +273,12 @@ struct DevRunCommand: AsyncParsableCommand {
                 configureDevice: false,
                 installWatchApps: !skipWatch
             )
+            await installDelegate.finishUpdates()
         } catch let error as CancellationError {
+            await installDelegate.finishUpdates()
             throw error
         } catch {
+            await installDelegate.finishUpdates()
             d.out.print("\nError: \(error)")
             throw ExitCode.failure
         }

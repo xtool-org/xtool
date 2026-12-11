@@ -67,6 +67,15 @@ public actor IntegratedInstaller {
         }
     }
 
+    private func flushQueuedUpdates() async {
+        while let pending = updateTask.withValue({ $0 }) {
+            await pending.value
+            if updateTask.withValue({ $0 }) == pending {
+                break
+            }
+        }
+    }
+
     private func updateStage(
         to stage: String,
         initialProgress: Double? = 0
@@ -304,6 +313,7 @@ public actor IntegratedInstaller {
                         }
                     }
                 )
+                await self.flushQueuedUpdates()
                 if watchOutcome == .noPairedWatch {
                     try await self.updateStage(
                         to: "No paired Apple Watch detected; skipping direct watch install.",
@@ -311,11 +321,14 @@ public actor IntegratedInstaller {
                     )
                 }
             } catch is CancellationError {
+                await self.flushQueuedUpdates()
                 throw CancellationError()
             } catch {
+                await self.flushQueuedUpdates()
                 throw WatchInstallError(underlyingError: error)
             }
         }
+        await self.flushQueuedUpdates()
         return bundleID
     }
 
