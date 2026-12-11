@@ -1,7 +1,10 @@
+import ConcurrencyExtras
+import Dependencies
 import Foundation
 import Testing
 @testable import XKit
 @testable import XToolSupport
+import XUtils
 
 @Test func discoverEmbeddedBundlesFindsExtensionsWatchAppsAndWatchExtensions() throws {
     let fm = FileManager.default
@@ -281,13 +284,57 @@ import Testing
 
     let watchApp = tempRoot.appendingPathComponent("SampleWatch.app")
     try fm.createDirectory(at: watchApp, withIntermediateDirectories: true)
-    try Data("payload".utf8).write(to: watchApp.appendingPathComponent("SampleWatch"))
+    try Data(repeating: 0xAB, count: 600 * 1024).write(
+        to: watchApp.appendingPathComponent("SampleWatch")
+    )
 
+    // Pre-cancelled case.
     #expect(throws: CancellationError.self) {
         _ = try StreamingZipConduitClient.buildStreamingEntries(
             forAppAt: watchApp,
             isCancelled: { true }
         )
+    }
+
+    // Mid-scan cancellation inside fileCRC32 after reading the first 256 KiB chunk.
+    let checkCount = LockIsolated(0)
+    #expect(throws: CancellationError.self) {
+        _ = try StreamingZipConduitClient.buildStreamingEntries(
+            forAppAt: watchApp,
+            isCancelled: {
+                checkCount.withValue { count in
+                    count += 1
+                    return count >= 5
+                }
+            }
+        )
+    }
+    #expect(checkCount.value == 5)
+}
+
+@Test func installerDelegateFinishUpdatesFlushesQueuedOutputBeforeCompletion() async {
+    let captured = LockIsolated("")
+    let output = CommandOutput { data, _, _ in
+        if let text = String(data: data, encoding: .utf8) {
+            captured.withValue { $0 += text }
+        }
+    }
+    let message = "No paired Apple Watch detected; skipping direct watch install."
+    await withDependencies {
+        $0.out = output
+    } operation: {
+        let delegate = XToolInstallerDelegate()
+        delegate.installerDidUpdate(toStage: message, progress: nil)
+        await delegate.finishUpdates()
+        output.print("\nSuccessfully installed!")
+    }
+    let rendered = captured.value
+    let noticeRange = rendered.range(of: message)
+    let completeRange = rendered.range(of: "Successfully installed!")
+    #expect(noticeRange != nil)
+    #expect(completeRange != nil)
+    if let noticeRange, let completeRange {
+        #expect(noticeRange.lowerBound < completeRange.lowerBound)
     }
 }
 

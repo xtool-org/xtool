@@ -77,6 +77,15 @@ actor XToolInstallerDelegate: IntegratedInstallerDelegate {
         }
     }
 
+    func finishUpdates() async {
+        while let pending = updateTask.withValue({ $0 }) {
+            await pending.value
+            if updateTask.withValue({ $0 }) == pending {
+                break
+            }
+        }
+    }
+
     func confirmRevocation(of certificates: [DeveloperServicesCertificate]) async -> Bool {
         output.print("\nThe following certificates must be revoked:")
         output.print(
