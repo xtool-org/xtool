@@ -151,7 +151,8 @@ struct DevBuildCommand: AsyncParsableCommand {
         if identity.isProvided && !sign {
             throw ValidationError("`--p12` requires `--sign`")
         }
-        if identity.isProvided && (triple ?? PackOperation.defaultTriple).hasSuffix("-apple-ios-simulator") {
+        let targetTriple = triple ?? PackOperation.defaultTriple
+        if identity.isProvided && targetTriple.split(separator: "-").contains("simulator") {
             throw ValidationError("`--p12` isn't used when targeting the simulator")
         }
     }
@@ -265,6 +266,7 @@ struct DevRunCommand: AsyncParsableCommand {
     }
 
     func run() async throws {
+        let signingInfo = try await identity.signingInfo()
         let output = try await PackOperation(triple: triple, buildOptions: packOptions).run()
 
         #if os(macOS)
@@ -274,7 +276,6 @@ struct DevRunCommand: AsyncParsableCommand {
         }
         #endif
 
-        let signingInfo = try await identity.signingInfo()
         let token = try AuthToken.saved()
 
         let client = try await connectionOptions.client()

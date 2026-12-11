@@ -36,6 +36,8 @@ struct IdentityOptions: ParsableArguments {
         let url = URL(fileURLWithPath: p12)
         let password: String
         if let envPassword = ProcessInfo.processInfo.environment["XTOOL_P12_PASSWORD"] {
+            // Build subprocesses inherit the environment; don't hand them the password.
+            unsetenv("XTOOL_P12_PASSWORD")
             password = envPassword
         } else {
             password = try await Console.getPassword("Password for \(url.lastPathComponent): ")
