@@ -49,9 +49,27 @@ static pkcs12_import_status_t extract(
     if (p12 == NULL) goto done;
 
     if (!PKCS12_parse(p12, password, &pkey, &cert, &ca)) {
-        unsigned long err = ERR_peek_last_error();
-        if (ERR_GET_LIB(err) == ERR_LIB_PKCS12 &&
-            ERR_GET_REASON(err) == PKCS12_R_MAC_VERIFY_FAILURE) {
+        // OpenSSL 3.0 refuses archives without a MAC before attempting
+        // decryption, so a missing MAC can't be inferred from a verify failure.
+        int mac_absent = 0;
+        int password_failure = 0;
+        unsigned long err;
+        while ((err = ERR_get_error()) != 0) {
+            if (ERR_GET_LIB(err) != ERR_LIB_PKCS12) continue;
+            switch (ERR_GET_REASON(err)) {
+            case PKCS12_R_MAC_ABSENT:
+                mac_absent = 1;
+                break;
+            case PKCS12_R_MAC_VERIFY_FAILURE:
+            case PKCS12_R_PARSE_ERROR:
+                // Without a MAC, decryption failures surface as parse errors.
+                password_failure = 1;
+                break;
+            }
+        }
+        if (mac_absent) {
+            status = PKCS12_IMPORT_MAC_ABSENT;
+        } else if (password_failure) {
             status = PKCS12_IMPORT_BAD_PASSWORD;
         }
         goto done;

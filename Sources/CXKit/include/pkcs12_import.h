@@ -20,6 +20,8 @@ typedef enum {
     PKCS12_IMPORT_BAD_PASSWORD = 2,
     /// The archive doesn't contain both a certificate and its private key.
     PKCS12_IMPORT_MISSING_CONTENT = 3,
+    /// The archive has no integrity MAC, which OpenSSL 3.0 can't parse.
+    PKCS12_IMPORT_MAC_ABSENT = 4,
 } pkcs12_import_status_t;
 
 /// Extracts the leaf certificate (DER) and its private key (unencrypted PKCS#8 PEM)
