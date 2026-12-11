@@ -24,6 +24,10 @@ public struct Packer: Sendable {
             )
         }
 
+        let platformDeclaration = buildSettings.triple.contains("watchos")
+            ? ".watchOS(\"\(plan.app.deploymentTarget)\")"
+            : ".iOS(\"\(plan.app.deploymentTarget)\")"
+
         let packageSwift = packageDir.appendingPathComponent("Package.swift")
         let contents = """
         // swift-tools-version: 6.0
@@ -31,14 +35,14 @@ public struct Packer: Sendable {
         let package = Package(
             name: "\(plan.app.product)-Builder",
             platforms: [
-                .iOS("\(plan.app.deploymentTarget)"),
+                \(platformDeclaration),
             ],
             dependencies: [
                 .package(name: "RootPackage", path: "../.."),
             ],
             targets: [
                 \(
-                    plan.allProducts.map {
+                    plan.iosProducts.map {
                         """
                         .executableTarget(
                             name: "\($0.targetName)",
@@ -56,7 +60,7 @@ public struct Packer: Sendable {
         """
         try Data(contents.utf8).write(to: packageSwift)
 
-        for product in plan.allProducts {
+        for product in plan.iosProducts {
             let sources: URL = packageDir.appendingPathComponent("Sources/\(product.targetName)", isDirectory: true)
             try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
             try Data().write(to: sources.appendingPathComponent("stub.c", isDirectory: false))
@@ -85,32 +89,136 @@ public struct Packer: Sendable {
         .checkSuccess()
     }
 
+    private struct WatchBuild: Sendable {
+        let triple: String
+        let binDir: URL
+        let executable: URL
+    }
+
+    private func buildWatchApp(_ watchApp: Plan.Product) async throws -> [WatchBuild] {
+        let watchTriples = Self.watchTriples(for: watchApp.architectures, hostTriple: buildSettings.triple)
+        guard !watchTriples.isEmpty else {
+            throw StringError("No watchOS target triples could be determined for '\(watchApp.product)'.")
+        }
+
+        let xtoolDir = URL(fileURLWithPath: "xtool")
+        let watchPackageDir = xtoolDir.appendingPathComponent(".xtool-watch-tmp")
+        try? FileManager.default.removeItem(at: watchPackageDir)
+        try FileManager.default.createDirectory(at: watchPackageDir, withIntermediateDirectories: true)
+
+        if URL(fileURLWithPath: "Packages").dirExists {
+            try FileManager.default.createSymbolicLink(
+                atPath: watchPackageDir.appendingPathComponent("Packages").path,
+                withDestinationPath: "../../Packages"
+            )
+        }
+
+        let packageSwift = watchPackageDir.appendingPathComponent("Package.swift")
+        let contents = """
+        // swift-tools-version: 6.0
+        import PackageDescription
+        let package = Package(
+            name: "\(watchApp.product)-WatchBuilder",
+            platforms: [
+                .watchOS("\(watchApp.deploymentTarget)"),
+            ],
+            dependencies: [
+                .package(name: "RootPackage", path: "../.."),
+            ],
+            targets: [
+                .executableTarget(
+                    name: "\(watchApp.targetName)",
+                    dependencies: [
+                        .product(name: "\(watchApp.product)", package: "RootPackage"),
+                    ],
+                    linkerSettings: \(watchApp.linkerSettings)
+                )
+            ]
+        )\n
+        """
+        try Data(contents.utf8).write(to: packageSwift)
+
+        let sources = watchPackageDir.appendingPathComponent("Sources/\(watchApp.targetName)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
+        try Data().write(to: sources.appendingPathComponent("stub.c", isDirectory: false))
+
+        var builds: [WatchBuild] = []
+        for watchTriple in watchTriples {
+            let scratchPath = ".build/watch-\(watchTriple)"
+            let buildConfig = try await buildSettings
+                .withTriple(watchTriple)
+                .withPackagePath(watchPackageDir.path)
+                .swiftPMInvocation(
+                    forTool: "build",
+                    arguments: [
+                        "--scratch-path", scratchPath,
+                        "--disable-automatic-resolution",
+                    ],
+                )
+            try await Subprocess.run(
+                buildConfig,
+                output: .currentStandardOutput,
+                error: .currentStandardError,
+            )
+            .checkSuccess()
+
+            let binDir = URL(
+                fileURLWithPath: "\(scratchPath)/\(binPath(for: watchTriple))",
+                isDirectory: true
+            )
+            let executable = binDir.appendingPathComponent(watchApp.targetName)
+            builds.append(WatchBuild(triple: watchTriple, binDir: binDir, executable: executable))
+        }
+
+        return builds
+    }
+
+    private func binPath(for triple: String) -> String {
+        switch buildSettings.buildSystem {
+        case .swiftPM:
+            "\(triple)/\(buildSettings.configuration.rawValue)"
+        case .swiftBuild:
+            "out/Products/\(buildSettings.configuration.swiftBuildValue)-\(Self.swiftBuildPlatformName(for: triple))"
+        }
+    }
+
     public func pack() async throws -> URL {
         try await build()
+
+        let watchBuilds: [WatchBuild] = if let watchApp = plan.watchApp {
+            try await buildWatchApp(watchApp)
+        } else {
+            []
+        }
 
         let output = try TemporaryDirectory(name: "\(plan.app.product).app")
 
         let outputURL = output.url
 
-        let binPath: String
-        switch buildSettings.buildSystem {
-        case .swiftPM:
-            binPath = "\(buildSettings.triple)/\(buildSettings.configuration.rawValue)"
-        case .swiftBuild:
-            let platformName = buildSettings.triple.contains("simulator") ? "iphonesimulator" : "iphoneos"
-            binPath = "out/Products/\(buildSettings.configuration.swiftBuildValue)-\(platformName)"
-        }
         let binDir = URL(
-            fileURLWithPath: ".build/\(binPath)",
+            fileURLWithPath: ".build/\(binPath(for: buildSettings.triple))",
             isDirectory: true
         )
 
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for product in plan.allProducts {
+            for product in plan.iosProducts {
                 try pack(
                     product: product,
-                    binDir: binDir,
+                    binDirs: [binDir],
+                    executables: nil,
+                    triple: buildSettings.triple,
                     outputURL: product.directory(inApp: outputURL),
+                    &group
+                )
+            }
+
+            if let watchApp = plan.watchApp, let primaryWatch = watchBuilds.first {
+                try pack(
+                    product: watchApp,
+                    binDirs: watchBuilds.map(\.binDir),
+                    executables: watchBuilds.map(\.executable),
+                    triple: primaryWatch.triple,
+                    outputURL: watchApp.directory(inApp: outputURL),
                     &group
                 )
             }
@@ -135,10 +243,16 @@ public struct Packer: Sendable {
 
     @Sendable private func pack(
         product: Plan.Product,
-        binDir: URL,
+        binDirs: [URL],
+        executables: [URL]?,
+        triple: String,
         outputURL: URL,
         _ group: inout ThrowingTaskGroup<Void, Error>
     ) throws {
+        guard let primaryBinDir = binDirs.first else {
+            throw StringError("No build output directory available for '\(product.product)'.")
+        }
+
         @Sendable func packFileToRoot(srcName: String) async throws {
             let srcURL = URL(fileURLWithPath: srcName)
             let destURL = outputURL.appendingPathComponent(srcURL.lastPathComponent)
@@ -148,7 +262,7 @@ public struct Packer: Sendable {
         }
 
         @Sendable func packFile(srcName: String, dstName: String? = nil, sign: Bool = false) async throws {
-            let srcURL = URL(fileURLWithPath: srcName, relativeTo: binDir)
+            let srcURL = URL(fileURLWithPath: srcName, relativeTo: primaryBinDir)
             let dstURL = URL(fileURLWithPath: dstName ?? srcURL.lastPathComponent, relativeTo: outputURL)
             try? FileManager.default.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try FileManager.default.copyItem(at: srcURL, to: dstURL)
@@ -165,22 +279,9 @@ public struct Packer: Sendable {
                 case .bundle(let package, let target):
                     try await packFile(srcName: "\(package)_\(target).bundle")
                 case .binaryTarget(let name):
-                    let src = URL(fileURLWithPath: "\(name).framework/\(name)", relativeTo: binDir)
-                    let magic = Data("!<arch>\n".utf8)
-                    let thinMagic = Data("!<thin>\n".utf8)
-                    guard let bytes = try? FileHandle(forReadingFrom: src).read(upToCount: magic.count) else {
-                        // if we can't find the binary, it might be a static framework that SwiftPM
-                        // did not copy into the .build directory. we don't need to pack it anyway.
-                        break
-                    }
-                    // if the magic matches one of these it's a static archive; don't embed it.
-                    // https://github.com/apple/llvm-project/blob/e716ff14c46490d2da6b240806c04e2beef01f40/llvm/include/llvm/Object/Archive.h#L33
-                    // swiftlint:disable:previous line_length
-                    if bytes != magic && bytes != thinMagic {
-                        try await packFile(srcName: "\(name).framework", dstName: "Frameworks/\(name).framework", sign: true)
-                    }
+                    try await Self.packBinaryTarget(name: name, binDirs: binDirs, outputURL: outputURL)
                 case .library(let name):
-                    try await packFile(srcName: "lib\(name).dylib", dstName: "Frameworks/lib\(name).dylib", sign: true)
+                    try await Self.packDynamicLibrary(name: name, binDirs: binDirs, outputURL: outputURL)
                 case .root(let source):
                     try await packFileToRoot(srcName: source)
                 }
@@ -192,22 +293,14 @@ public struct Packer: Sendable {
             }
         }
         group.addTask {
-            try await packFile(srcName: product.targetName, dstName: product.product)
+            if let executables, executables.count > 1 {
+                try await Self.combineExecutables(executables, to: outputURL.appendingPathComponent(product.product))
+            } else {
+                try await packFile(srcName: product.targetName, dstName: product.product)
+            }
         }
         group.addTask {
-            var info = product.infoPlist
-
-            if product.type == .application {
-                info["UIRequiredDeviceCapabilities"] = ["arm64"]
-                info["LSRequiresIPhoneOS"] = true
-                info["CFBundleSupportedPlatforms"] = Packer.cfBundleSupportedPlatforms(for: buildSettings.triple)
-            }
-
-            if let iconPath = product.iconPath {
-                let iconName = URL(fileURLWithPath: iconPath).deletingPathExtension().lastPathComponent
-                info["CFBundleIconFile"] = iconName
-            }
-
+            let info = Self.buildInfoPlist(for: product, triple: triple)
             let infoPath = outputURL.appendingPathComponent("Info.plist")
             let encodedPlist = try PropertyListSerialization.data(
                 fromPropertyList: info,
@@ -215,6 +308,185 @@ public struct Packer: Sendable {
                 options: 0
             )
             try encodedPlist.write(to: infoPath)
+        }
+    }
+
+    private static func isDynamicBinary(at url: URL) -> Bool {
+        let magic = Data("!<arch>\n".utf8)
+        let thinMagic = Data("!<thin>\n".utf8)
+        guard let bytes = try? FileHandle(forReadingFrom: url).read(upToCount: magic.count) else {
+            // If we can't find the binary, it might be a static framework that SwiftPM
+            // did not copy into the .build directory; no need to embed it.
+            return false
+        }
+        // If the magic matches an archive header, it's a static archive; don't embed it.
+        // https://github.com/apple/llvm-project/blob/e716ff14c46490d2da6b240806c04e2beef01f40/llvm/include/llvm/Object/Archive.h#L33
+        return bytes != magic && bytes != thinMagic
+    }
+
+    private static func hasDistinctSlices(_ urls: [URL]) -> Bool {
+        guard urls.count > 1, let firstData = try? Data(contentsOf: urls[0]) else {
+            return false
+        }
+        return urls.dropFirst().contains { (try? Data(contentsOf: $0)) != firstData }
+    }
+
+    private static func packBinaryTarget(name: String, binDirs: [URL], outputURL: URL) async throws {
+        guard let primaryBinDir = binDirs.first else { return }
+        let primaryBinary = URL(fileURLWithPath: "\(name).framework/\(name)", relativeTo: primaryBinDir)
+        guard isDynamicBinary(at: primaryBinary) else { return }
+
+        let srcFramework = URL(fileURLWithPath: "\(name).framework", relativeTo: primaryBinDir)
+        let dstFramework = URL(fileURLWithPath: "Frameworks/\(name).framework", relativeTo: outputURL)
+        try? FileManager.default.createDirectory(
+            at: dstFramework.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.copyItem(at: srcFramework, to: dstFramework)
+
+        if binDirs.count > 1 {
+            let slices = binDirs
+                .map { URL(fileURLWithPath: "\(name).framework/\(name)", relativeTo: $0) }
+                .filter(isDynamicBinary)
+            if hasDistinctSlices(slices) {
+                try await combineExecutables(slices, to: dstFramework.appendingPathComponent(name))
+            }
+        }
+        try Task.checkCancellation()
+    }
+
+    private static func packDynamicLibrary(name: String, binDirs: [URL], outputURL: URL) async throws {
+        guard let primaryBinDir = binDirs.first else { return }
+        let dylibName = "lib\(name).dylib"
+        let dstURL = URL(fileURLWithPath: "Frameworks/\(dylibName)", relativeTo: outputURL)
+        try? FileManager.default.createDirectory(
+            at: dstURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+
+        if binDirs.count > 1 {
+            let slices = binDirs
+                .map { URL(fileURLWithPath: dylibName, relativeTo: $0) }
+                .filter { FileManager.default.fileExists(atPath: $0.path) }
+            if hasDistinctSlices(slices) {
+                try await combineExecutables(slices, to: dstURL)
+                try Task.checkCancellation()
+                return
+            }
+        }
+
+        let srcURL = URL(fileURLWithPath: dylibName, relativeTo: primaryBinDir)
+        try FileManager.default.copyItem(at: srcURL, to: dstURL)
+        try Task.checkCancellation()
+    }
+
+    internal static func buildInfoPlist(for product: Plan.Product, triple: String) -> [String: any Sendable] {
+        var info = product.infoPlist
+
+        if product.type == .application {
+            if !triple.contains("watchos") {
+                info["UIRequiredDeviceCapabilities"] = ["arm64"]
+                info["LSRequiresIPhoneOS"] = true
+            }
+            info["CFBundleSupportedPlatforms"] = Packer.cfBundleSupportedPlatforms(for: triple)
+        } else if product.type == .watchApplication {
+            info["CFBundleSupportedPlatforms"] = Packer.cfBundleSupportedPlatforms(for: triple)
+        }
+
+        if let iconPath = product.iconPath {
+            let iconName = URL(fileURLWithPath: iconPath).deletingPathExtension().lastPathComponent
+            info["CFBundleIconFile"] = iconName
+            if info["CFBundleIcons"] == nil {
+                info["CFBundleIcons"] = [
+                    "CFBundlePrimaryIcon": [
+                        "CFBundleIconFiles": [iconName],
+                        "UIPrerenderedIcon": true,
+                    ] as [String: any Sendable],
+                ] as [String: any Sendable]
+            }
+        }
+
+        return info
+    }
+
+    private static func locateLipo() async throws -> URL {
+        if let llvmLipo = try? await ToolRegistry.locate("llvm-lipo") {
+            return llvmLipo
+        }
+        if let lipo = try? await ToolRegistry.locate("lipo") {
+            return lipo
+        }
+        #if !os(macOS)
+        if let sdk = try? DarwinSDK.current() {
+            for name in ["llvm-lipo", "lipo"] {
+                let candidate = sdk.bundle.appendingPathComponent("toolset/bin/\(name)")
+                if FileManager.default.isExecutableFile(atPath: candidate.path) {
+                    return candidate
+                }
+            }
+        }
+        #endif
+        throw StringError("Could not find 'llvm-lipo' or 'lipo' in PATH to create a universal watchOS binary.")
+    }
+
+    private static func combineExecutables(_ executables: [URL], to destination: URL) async throws {
+        let lipoURL = try await locateLipo()
+        try await Subprocess.run(
+            .path(FilePath(lipoURL.path)),
+            arguments: .init(["-create"] + executables.map(\.path) + ["-output", destination.path]),
+            output: .currentStandardOutput,
+            error: .currentStandardError,
+        )
+        .checkSuccess()
+    }
+
+    static func watchTriples(for architectures: [String]?, hostTriple: String) -> [String] {
+        let archs = architectures ?? ["arm64", "arm64_32"]
+        let triples: [String]
+        if hostTriple.contains("simulator") {
+            let filtered = archs.compactMap { arch -> String? in
+                switch arch {
+                case "arm64": "arm64-apple-watchos-simulator"
+                case "x86_64": "x86_64-apple-watchos-simulator"
+                default: nil
+                }
+            }
+            triples = filtered.isEmpty ? ["arm64-apple-watchos-simulator"] : filtered
+        } else {
+            let filtered = archs.compactMap { arch -> String? in
+                switch arch {
+                case "arm64": "arm64-apple-watchos"
+                case "arm64_32": "arm64_32-apple-watchos"
+                default: nil
+                }
+            }
+            triples = filtered.isEmpty ? ["arm64-apple-watchos", "arm64_32-apple-watchos"] : filtered
+        }
+        var seen: Set<String> = []
+        return triples.filter { seen.insert($0).inserted }
+    }
+
+    static func swiftBuildPlatformName(for triple: String) -> String {
+        let components = triple.split(separator: "-").map(String.init)
+        guard let appleIndex = components.firstIndex(of: "apple"),
+              components.indices.contains(appleIndex + 1) else {
+            return triple.contains("simulator") ? "iphonesimulator" : "iphoneos"
+        }
+
+        let os = components[appleIndex + 1].prefix { !$0.isNumber }
+        switch os {
+        case "ios" where components.contains("simulator"):
+            return "iphonesimulator"
+        case "ios":
+            return "iphoneos"
+        case "watchos" where components.contains("simulator"):
+            return "watchsimulator"
+        case "watchos":
+            return "watchos"
+        case "macos", "macosx":
+            return "macosx"
+        default:
+            return components.contains("simulator") ? "iphonesimulator" : "iphoneos"
         }
     }
 
@@ -231,6 +503,10 @@ public struct Packer: Sendable {
             return ["iPhoneSimulator"]
         case "ios":
             return ["iPhoneOS"]
+        case "watchos" where components.contains("simulator"):
+            return ["WatchSimulator"]
+        case "watchos":
+            return ["WatchOS"]
         case "macos", "macosx":
             return ["MacOSX"]
         default:
@@ -242,7 +518,7 @@ public struct Packer: Sendable {
 extension Plan.Product {
     fileprivate var linkerSettings: String {
         switch self.type {
-        case .application: """
+        case .application, .watchApplication: """
         [
             .unsafeFlags([
                 "-Xlinker", "-rpath", "-Xlinker", "@executable_path/Frameworks",

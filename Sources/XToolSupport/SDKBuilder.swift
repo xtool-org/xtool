@@ -77,7 +77,7 @@ struct SDKBuilder {
     let mode: Mode
 
     // bump this when the sdk builder logic changes
-    static let sdkEpoch = 4
+    static let sdkEpoch = 5
 
     // tag from https://github.com/xtool-org/darwin-tools-linux-llvm
     static let darwinToolsVersion = "1.1.0"
@@ -109,13 +109,18 @@ struct SDKBuilder {
 
         let dev = try await installDeveloper(in: output)
 
-        func sdk(platform: String, prefix: String) throws -> String {
+        func optionalSDK(platform: String, prefix: String) throws -> String? {
             let regex = try NSRegularExpression(pattern: #"^\#(prefix)\d+\.\d+\.sdk$"#)
             let dir = dev.appendingPathComponent("Platforms/\(platform).platform/Developer/SDKs")
+            guard dir.dirExists else { return nil }
             let names = try dir.contents().map(\.lastPathComponent)
-            guard let name = names.first(where: {
+            return names.first(where: {
                 regex.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil
-            }) else {
+            })
+        }
+
+        func sdk(platform: String, prefix: String) throws -> String {
+            guard let name = try optionalSDK(platform: platform, prefix: prefix) else {
                 throw Console.Error("Could not find SDK for \(platform)/\(prefix)")
             }
             return name
@@ -135,12 +140,21 @@ struct SDKBuilder {
         let iPhoneOSSDK = try sdk(platform: "iPhoneOS", prefix: "iPhoneOS")
         let iPhoneSimSDK = try sdk(platform: "iPhoneSimulator", prefix: "iPhoneSimulator")
         let macOSSDK = try sdk(platform: "MacOSX", prefix: "MacOSX")
+        let watchOSSDK = try optionalSDK(platform: "WatchOS", prefix: "WatchOS")
+        let watchSimSDK = try optionalSDK(platform: "WatchSimulator", prefix: "WatchSimulator")
 
-        d.out.print("""
-        - \(iPhoneOSSDK)
-        - \(iPhoneSimSDK)
-        - \(macOSSDK)
-        """)
+        var sdkLines = [
+            "- \(iPhoneOSSDK)",
+            "- \(iPhoneSimSDK)",
+            "- \(macOSSDK)",
+        ]
+        if let watchOSSDK {
+            sdkLines.append("- \(watchOSSDK)")
+        }
+        if let watchSimSDK {
+            sdkLines.append("- \(watchSimSDK)")
+        }
+        d.out.print(sdkLines.joined(separator: "\n"))
 
         d.out.print("[Writing metadata]")
         try """
@@ -213,15 +227,25 @@ struct SDKBuilder {
             encoding: .utf8
         )
 
+        var targetTriples: [String: SDKDefinition.Triple] = [
+            "arm64-apple-ios": triple(platform: "iPhoneOS", sdk: iPhoneOSSDK),
+            "arm64-apple-ios-simulator": triple(platform: "iPhoneSimulator", sdk: iPhoneSimSDK),
+            "x86_64-apple-ios-simulator": triple(platform: "iPhoneSimulator", sdk: iPhoneSimSDK),
+            "arm64-apple-macosx": triple(platform: "MacOSX", sdk: macOSSDK),
+            "x86_64-apple-macosx": triple(platform: "MacOSX", sdk: macOSSDK),
+        ]
+        if let watchOSSDK {
+            targetTriples["arm64-apple-watchos"] = triple(platform: "WatchOS", sdk: watchOSSDK)
+            targetTriples["arm64_32-apple-watchos"] = triple(platform: "WatchOS", sdk: watchOSSDK)
+        }
+        if let watchSimSDK {
+            targetTriples["arm64-apple-watchos-simulator"] = triple(platform: "WatchSimulator", sdk: watchSimSDK)
+            targetTriples["x86_64-apple-watchos-simulator"] = triple(platform: "WatchSimulator", sdk: watchSimSDK)
+        }
+
         let sdkDefinition = SDKDefinition(
             schemaVersion: "4.0",
-            targetTriples: [
-                "arm64-apple-ios": triple(platform: "iPhoneOS", sdk: iPhoneOSSDK),
-                "arm64-apple-ios-simulator": triple(platform: "iPhoneSimulator", sdk: iPhoneSimSDK),
-                "x86_64-apple-ios-simulator": triple(platform: "iPhoneSimulator", sdk: iPhoneSimSDK),
-                "arm64-apple-macosx": triple(platform: "MacOSX", sdk: macOSSDK),
-                "x86_64-apple-macosx": triple(platform: "MacOSX", sdk: macOSSDK),
-            ]
+            targetTriples: targetTriples
         )
 
         let encoder = JSONEncoder()
@@ -598,9 +622,10 @@ struct SDKBuilder {
 
         d.out.print("[Finalizing SDKs]")
 
-        for platform in ["iPhoneOS", "MacOSX", "iPhoneSimulator"] {
+        for platform in ["iPhoneOS", "MacOSX", "iPhoneSimulator", "WatchOS", "WatchSimulator"] {
             let lib = "../../../../../Library"
             let platformDir = dev.appending(path: "Platforms/\(platform).platform")
+            guard platformDir.dirExists else { continue }
 
             try patchPlatformManifest(path: platformDir.appending(path: "Info.plist"))
 
@@ -615,26 +640,25 @@ struct SDKBuilder {
              */
 
             let fwk = platformDir.appending(path: "Developer/SDKs/\(platform).sdk/System/Library/Frameworks").path
+            let devLibrary = platformDir.appending(path: "Developer/Library")
+            let frameworkSymlinks: [(name: String, subpath: String)] = [
+                ("Testing.framework", "Frameworks/Testing.framework"),
+                ("XCTest.framework", "Frameworks/XCTest.framework"),
+                ("XCUIAutomation.framework", "Frameworks/XCUIAutomation.framework"),
+                ("XCTestCore.framework", "PrivateFrameworks/XCTestCore.framework"),
+            ]
 
-            try FileManager.default.createSymbolicLink(
-                atPath: "\(fwk)/Testing.framework",
-                withDestinationPath: "\(lib)/Frameworks/Testing.framework"
-            )
-
-            try FileManager.default.createSymbolicLink(
-                atPath: "\(fwk)/XCTest.framework",
-                withDestinationPath: "\(lib)/Frameworks/XCTest.framework"
-            )
-
-            try FileManager.default.createSymbolicLink(
-                atPath: "\(fwk)/XCUIAutomation.framework",
-                withDestinationPath: "\(lib)/Frameworks/XCUIAutomation.framework"
-            )
-
-            try FileManager.default.createSymbolicLink(
-                atPath: "\(fwk)/XCTestCore.framework",
-                withDestinationPath: "\(lib)/PrivateFrameworks/XCTestCore.framework"
-            )
+            if FileManager.default.fileExists(atPath: fwk) {
+                for (name, subpath) in frameworkSymlinks {
+                    let targetPath = devLibrary.appending(path: subpath).path
+                    if FileManager.default.fileExists(atPath: targetPath) {
+                        try FileManager.default.createSymbolicLink(
+                            atPath: "\(fwk)/\(name)",
+                            withDestinationPath: "\(lib)/\(subpath)"
+                        )
+                    }
+                }
+            }
 
             /*
              Apply patches to load OpenAppleMacros as the swift-plugin-server
@@ -863,7 +887,7 @@ struct SDKEntry {
             E("swift_static"),
             E("clang"),
         ]),
-        E("Platforms", ["iPhoneOS", "MacOSX", "iPhoneSimulator"].map {
+        E("Platforms", ["iPhoneOS", "MacOSX", "iPhoneSimulator", "WatchOS", "WatchSimulator"].map {
             E("\($0).platform", [
                 E("Info.plist"),
                 E("Developer", [

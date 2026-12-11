@@ -1,0 +1,651 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <openssl/asn1.h>
+#include <openssl/bio.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#include <openssl/core_names.h>
+#include <openssl/decoder.h>
+#endif
+
+#include "watch_tls.h"
+
+struct xtl_tls_cancel_token {
+    atomic_int cancelled;
+};
+
+struct xtl_tls {
+    SSL_CTX *ctx;
+    SSL *ssl;
+    int fd;
+    int saved_fd_flags;
+    int restore_fd_flags;
+    atomic_int cancelled;
+    xtl_tls_cancel_token_t cancel_token;
+};
+
+xtl_tls_cancel_token_t xtl_tls_cancel_token_create(void) {
+    xtl_tls_cancel_token_t token = calloc(1, sizeof(struct xtl_tls_cancel_token));
+    if (token) {
+        atomic_init(&token->cancelled, 0);
+    }
+    return token;
+}
+
+void xtl_tls_cancel_token_signal(xtl_tls_cancel_token_t token) {
+    if (token) {
+        atomic_store(&token->cancelled, 1);
+    }
+}
+
+int xtl_tls_cancel_token_is_cancelled(xtl_tls_cancel_token_t token) {
+    return (token && atomic_load(&token->cancelled) != 0) ? 1 : 0;
+}
+
+void xtl_tls_cancel_token_free(xtl_tls_cancel_token_t token) {
+    free(token);
+}
+
+static int is_cancelled_any(const atomic_int *a, const atomic_int *b) {
+    return (a && atomic_load(a) != 0) || (b && atomic_load(b) != 0);
+}
+
+static void set_openssl_error(char *err_buf, size_t err_buf_len, const char *fallback) {
+    if (!err_buf || err_buf_len == 0) {
+        return;
+    }
+    unsigned long code = ERR_get_error();
+    if (code != 0) {
+        ERR_error_string_n(code, err_buf, err_buf_len);
+    } else if (fallback) {
+        snprintf(err_buf, err_buf_len, "%s", fallback);
+    } else {
+        err_buf[0] = '\0';
+    }
+}
+
+static X509 *load_x509_pem(const void *pem, size_t len) {
+    if (!pem || len == 0 || len > (size_t)INT_MAX) {
+        return NULL;
+    }
+    BIO *bio = BIO_new_mem_buf(pem, (int)len);
+    if (!bio) {
+        return NULL;
+    }
+    X509 *cert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    BIO_free(bio);
+    return cert;
+}
+
+static EVP_PKEY *load_private_key_pem(const void *pem, size_t len) {
+    if (!pem || len == 0 || len > (size_t)INT_MAX) {
+        return NULL;
+    }
+    BIO *bio = BIO_new_mem_buf(pem, (int)len);
+    if (!bio) {
+        return NULL;
+    }
+    EVP_PKEY *key = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    BIO_free(bio);
+    return key;
+}
+
+static EVP_PKEY *load_public_key_pem(const void *pem, size_t len) {
+    if (!pem || len == 0 || len > (size_t)INT_MAX) {
+        return NULL;
+    }
+    BIO *bio = BIO_new_mem_buf(pem, (int)len);
+    if (!bio) {
+        return NULL;
+    }
+    EVP_PKEY *pkey = PEM_read_bio_PUBKEY(bio, NULL, NULL, NULL);
+    if (pkey) {
+        BIO_free(bio);
+        return pkey;
+    }
+    ERR_clear_error();
+    BIO_free(bio);
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    OSSL_DECODER_CTX *dctx = OSSL_DECODER_CTX_new_for_pkey(
+        &pkey, "PEM", NULL, "RSA", OSSL_KEYMGMT_SELECT_PUBLIC_KEY, NULL, NULL
+    );
+    if (dctx) {
+        const unsigned char *pdata = (const unsigned char *)pem;
+        size_t pdata_len = len;
+        if (OSSL_DECODER_from_data(dctx, &pdata, &pdata_len) != 1) {
+            EVP_PKEY_free(pkey);
+            pkey = NULL;
+        }
+        OSSL_DECODER_CTX_free(dctx);
+    }
+#else
+    bio = BIO_new_mem_buf(pem, (int)len);
+    if (bio) {
+        RSA *rsa = PEM_read_bio_RSAPublicKey(bio, NULL, NULL, NULL);
+        BIO_free(bio);
+        if (rsa) {
+            pkey = EVP_PKEY_new();
+            if (!pkey || EVP_PKEY_assign_RSA(pkey, rsa) != 1) {
+                EVP_PKEY_free(pkey);
+                RSA_free(rsa);
+                pkey = NULL;
+            }
+        }
+    }
+#endif
+    return pkey;
+}
+
+static int wait_for_ssl_io(
+    int fd,
+    int ssl_err,
+    int timeout_ms,
+    const atomic_int *cancelled_a,
+    const atomic_int *cancelled_b
+) {
+    const int slice_ms = 250;
+    int remaining = timeout_ms;
+    while (remaining > 0) {
+        if (is_cancelled_any(cancelled_a, cancelled_b)) {
+            return -1;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = (ssl_err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
+        pfd.revents = 0;
+        int wait_ms = remaining < slice_ms ? remaining : slice_ms;
+        int rc;
+        do {
+            rc = poll(&pfd, 1, wait_ms);
+        } while (rc < 0 && errno == EINTR);
+        if (rc > 0) {
+            return 0;
+        }
+        if (rc < 0) {
+            return -1;
+        }
+        remaining -= wait_ms;
+    }
+    return -1;
+}
+
+static int verify_peer_certificate(SSL *ssl, const void *device_cert_pem, size_t device_cert_len) {
+    X509 *expected = load_x509_pem(device_cert_pem, device_cert_len);
+    if (!expected) {
+        return -1;
+    }
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    X509 *peer = SSL_get1_peer_certificate(ssl);
+#else
+    X509 *peer = SSL_get_peer_certificate(ssl);
+#endif
+    int matched = (peer != NULL && X509_cmp(peer, expected) == 0) ? 0 : -1;
+    X509_free(peer);
+    X509_free(expected);
+    return matched;
+}
+
+xtl_tls_t xtl_tls_create(
+    int fd,
+    const void *host_cert_pem,
+    size_t host_cert_len,
+    const void *root_cert_pem,
+    size_t root_cert_len,
+    const void *host_key_pem,
+    size_t host_key_len,
+    const void *device_cert_pem,
+    size_t device_cert_len,
+    xtl_tls_cancel_token_t cancel_token,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    ERR_clear_error();
+
+    const atomic_int *cancel_flag = cancel_token ? &cancel_token->cancelled : NULL;
+    if (is_cancelled_any(cancel_flag, NULL)) {
+        set_openssl_error(err_buf, err_buf_len, "TLS handshake cancelled");
+        return NULL;
+    }
+
+    int saved_fd_flags = fcntl(fd, F_GETFL, 0);
+    if (saved_fd_flags < 0) {
+        set_openssl_error(err_buf, err_buf_len, "Failed to inspect socket flags");
+        return NULL;
+    }
+    int restore_fd_flags = 0;
+    if ((saved_fd_flags & O_NONBLOCK) == 0) {
+        if (fcntl(fd, F_SETFL, saved_fd_flags | O_NONBLOCK) < 0) {
+            set_openssl_error(err_buf, err_buf_len, "Failed to enable nonblocking socket mode");
+            return NULL;
+        }
+        restore_fd_flags = 1;
+    }
+
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) {
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
+        set_openssl_error(err_buf, err_buf_len, "SSL_CTX_new failed");
+        return NULL;
+    }
+
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
+
+    X509 *host_cert = load_x509_pem(host_cert_pem, host_cert_len);
+    if (!host_cert || SSL_CTX_use_certificate(ctx, host_cert) != 1) {
+        set_openssl_error(err_buf, err_buf_len, "Failed to load host certificate");
+        X509_free(host_cert);
+        SSL_CTX_free(ctx);
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
+        return NULL;
+    }
+    X509_free(host_cert);
+
+    if (root_cert_pem && root_cert_len > 0) {
+        X509 *root_cert = load_x509_pem(root_cert_pem, root_cert_len);
+        if (root_cert) {
+            if (SSL_CTX_add_extra_chain_cert(ctx, root_cert) != 1) {
+                X509_free(root_cert);
+            }
+        }
+    }
+
+    EVP_PKEY *host_key = load_private_key_pem(host_key_pem, host_key_len);
+    if (!host_key || SSL_CTX_use_PrivateKey(ctx, host_key) != 1) {
+        set_openssl_error(err_buf, err_buf_len, "Failed to load host private key");
+        EVP_PKEY_free(host_key);
+        SSL_CTX_free(ctx);
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
+        return NULL;
+    }
+    EVP_PKEY_free(host_key);
+
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) {
+        set_openssl_error(err_buf, err_buf_len, "SSL_new failed");
+        SSL_CTX_free(ctx);
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
+        return NULL;
+    }
+
+    if (SSL_set_fd(ssl, fd) != 1) {
+        set_openssl_error(err_buf, err_buf_len, "SSL_set_fd failed");
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
+        return NULL;
+    }
+
+    while (1) {
+        if (is_cancelled_any(cancel_flag, NULL)) {
+            set_openssl_error(err_buf, err_buf_len, "TLS handshake cancelled");
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            if (restore_fd_flags) {
+                (void)fcntl(fd, F_SETFL, saved_fd_flags);
+            }
+            return NULL;
+        }
+        int ret = SSL_connect(ssl);
+        if (ret == 1) {
+            break;
+        }
+        int err = SSL_get_error(ssl, ret);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+            if (wait_for_ssl_io(fd, err, 30000, cancel_flag, NULL) == 0) {
+                continue;
+            }
+            set_openssl_error(
+                err_buf,
+                err_buf_len,
+                is_cancelled_any(cancel_flag, NULL)
+                    ? "TLS handshake cancelled"
+                    : "SSL_connect timed out"
+            );
+        } else {
+            set_openssl_error(err_buf, err_buf_len, "SSL_connect failed");
+        }
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
+        return NULL;
+    }
+
+    // Verify the peer presented the exact DeviceCertificate from the pairing record
+    // before sending any lockdown or installation traffic.
+    if (verify_peer_certificate(ssl, device_cert_pem, device_cert_len) != 0) {
+        set_openssl_error(
+            err_buf,
+            err_buf_len,
+            "Apple Watch peer certificate did not match pairing record DeviceCertificate"
+        );
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
+        return NULL;
+    }
+
+    xtl_tls_t handle = calloc(1, sizeof(struct xtl_tls));
+    if (!handle) {
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        if (restore_fd_flags) {
+            (void)fcntl(fd, F_SETFL, saved_fd_flags);
+        }
+        set_openssl_error(err_buf, err_buf_len, "Out of memory");
+        return NULL;
+    }
+    handle->ctx = ctx;
+    handle->ssl = ssl;
+    handle->fd = fd;
+    handle->saved_fd_flags = saved_fd_flags;
+    handle->restore_fd_flags = restore_fd_flags;
+    atomic_init(&handle->cancelled, 0);
+    handle->cancel_token = cancel_token;
+    return handle;
+}
+
+void xtl_tls_cancel(xtl_tls_t tls) {
+    if (tls) {
+        atomic_store(&tls->cancelled, 1);
+    }
+}
+
+int xtl_tls_write_all(xtl_tls_t tls, const void *data, size_t len) {
+    const unsigned char *ptr = (const unsigned char *)data;
+    size_t remaining = len;
+    int fd = SSL_get_fd(tls->ssl);
+    const atomic_int *token_flag = tls->cancel_token ? &tls->cancel_token->cancelled : NULL;
+    while (remaining > 0) {
+        if (is_cancelled_any(&tls->cancelled, token_flag)) {
+            return -1;
+        }
+        int chunk = remaining > (size_t)INT_MAX ? INT_MAX : (int)remaining;
+        int n = SSL_write(tls->ssl, ptr, chunk);
+        if (n > 0) {
+            ptr += n;
+            remaining -= (size_t)n;
+        } else {
+            int err = SSL_get_error(tls->ssl, n);
+            if ((err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
+                && wait_for_ssl_io(fd, err, 60000, &tls->cancelled, token_flag) == 0) {
+                continue;
+            }
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int xtl_tls_read_exact(xtl_tls_t tls, void *buf, size_t len) {
+    unsigned char *ptr = (unsigned char *)buf;
+    size_t remaining = len;
+    int fd = SSL_get_fd(tls->ssl);
+    const atomic_int *token_flag = tls->cancel_token ? &tls->cancel_token->cancelled : NULL;
+    while (remaining > 0) {
+        if (is_cancelled_any(&tls->cancelled, token_flag)) {
+            return -1;
+        }
+        int chunk = remaining > (size_t)INT_MAX ? INT_MAX : (int)remaining;
+        int n = SSL_read(tls->ssl, ptr, chunk);
+        if (n > 0) {
+            ptr += n;
+            remaining -= (size_t)n;
+        } else {
+            int err = SSL_get_error(tls->ssl, n);
+            if ((err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE)
+                && wait_for_ssl_io(fd, err, 120000, &tls->cancelled, token_flag) == 0) {
+                continue;
+            }
+            return -1;
+        }
+    }
+    return 0;
+}
+
+void xtl_tls_free(xtl_tls_t tls) {
+    if (!tls) {
+        return;
+    }
+    if (tls->ssl) {
+        SSL_shutdown(tls->ssl);
+        SSL_free(tls->ssl);
+    }
+    if (tls->ctx) {
+        SSL_CTX_free(tls->ctx);
+    }
+    if (tls->restore_fd_flags) {
+        (void)fcntl(tls->fd, F_SETFL, tls->saved_fd_flags);
+    }
+    free(tls);
+}
+
+static EVP_PKEY *generate_rsa_2048_key(void) {
+    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+    if (!pctx) {
+        return NULL;
+    }
+    EVP_PKEY *pkey = NULL;
+    if (EVP_PKEY_keygen_init(pctx) <= 0
+        || EVP_PKEY_CTX_set_rsa_keygen_bits(pctx, 2048) <= 0
+        || EVP_PKEY_keygen(pctx, &pkey) <= 0) {
+        EVP_PKEY_free(pkey);
+        pkey = NULL;
+    }
+    EVP_PKEY_CTX_free(pctx);
+    return pkey;
+}
+
+static int add_x509_ext(X509 *cert, X509 *issuer, int nid, const char *value) {
+    X509V3_CTX ctx;
+    X509V3_set_ctx_nodb(&ctx);
+    X509V3_set_ctx(&ctx, issuer, cert, NULL, NULL, 0);
+    X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, &ctx, nid, value);
+    if (!ext) {
+        return -1;
+    }
+    int ok = X509_add_ext(cert, ext, -1);
+    X509_EXTENSION_free(ext);
+    return ok == 1 ? 0 : -1;
+}
+
+static X509 *build_pair_cert(
+    EVP_PKEY *subject_key,
+    X509 *issuer_cert,
+    EVP_PKEY *signing_key,
+    int is_ca,
+    int include_ski
+) {
+    X509 *cert = X509_new();
+    if (!cert) {
+        return NULL;
+    }
+    if (X509_set_version(cert, 2) != 1
+        || ASN1_INTEGER_set(X509_get_serialNumber(cert), 1) != 1
+        || !X509_gmtime_adj(X509_getm_notBefore(cert), -60)
+        || !X509_gmtime_adj(X509_getm_notAfter(cert), 60L * 60L * 24L * 365L * 10L)
+        || X509_set_pubkey(cert, subject_key) != 1) {
+        X509_free(cert);
+        return NULL;
+    }
+
+    X509 *ext_issuer = issuer_cert ? issuer_cert : cert;
+    if (is_ca) {
+        if (add_x509_ext(cert, ext_issuer, NID_basic_constraints, "critical,CA:TRUE") != 0) {
+            X509_free(cert);
+            return NULL;
+        }
+    } else {
+        if (add_x509_ext(cert, ext_issuer, NID_basic_constraints, "critical,CA:FALSE") != 0
+            || add_x509_ext(cert, ext_issuer, NID_key_usage, "critical,digitalSignature,keyEncipherment") != 0) {
+            X509_free(cert);
+            return NULL;
+        }
+        if (include_ski && add_x509_ext(cert, ext_issuer, NID_subject_key_identifier, "hash") != 0) {
+            X509_free(cert);
+            return NULL;
+        }
+    }
+
+    if (X509_sign(cert, signing_key, EVP_sha256()) == 0) {
+        X509_free(cert);
+        return NULL;
+    }
+    return cert;
+}
+
+static int bio_to_buffer(BIO *bio, char **out_buf, size_t *out_len) {
+    char *mem_ptr = NULL;
+    long mem_len = BIO_get_mem_data(bio, &mem_ptr);
+    if (mem_len <= 0 || !mem_ptr) {
+        return -1;
+    }
+    char *copy = malloc((size_t)mem_len + 1);
+    if (!copy) {
+        return -1;
+    }
+    memcpy(copy, mem_ptr, (size_t)mem_len);
+    copy[mem_len] = '\0';
+    *out_buf = copy;
+    *out_len = (size_t)mem_len;
+    return 0;
+}
+
+static int serialize_x509_pem(X509 *cert, char **out_buf, size_t *out_len) {
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (!bio) {
+        return -1;
+    }
+    int rc = PEM_write_bio_X509(bio, cert) == 1 ? bio_to_buffer(bio, out_buf, out_len) : -1;
+    BIO_free(bio);
+    return rc;
+}
+
+static int serialize_private_key_pem(EVP_PKEY *key, char **out_buf, size_t *out_len) {
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (!bio) {
+        return -1;
+    }
+    int rc = PEM_write_bio_PrivateKey(bio, key, NULL, NULL, 0, NULL, NULL) == 1
+        ? bio_to_buffer(bio, out_buf, out_len)
+        : -1;
+    BIO_free(bio);
+    return rc;
+}
+
+int xtl_generate_pair_certs(
+    const void *device_pubkey_pem,
+    size_t device_pubkey_len,
+    xtl_pair_certs_t *out,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    ERR_clear_error();
+    memset(out, 0, sizeof(*out));
+
+    EVP_PKEY *device_pub = load_public_key_pem(device_pubkey_pem, device_pubkey_len);
+    if (!device_pub) {
+        set_openssl_error(err_buf, err_buf_len, "Failed to parse device public key");
+        return -1;
+    }
+
+    EVP_PKEY *root_key = generate_rsa_2048_key();
+    EVP_PKEY *host_key = generate_rsa_2048_key();
+    X509 *root_cert = NULL;
+    X509 *host_cert = NULL;
+    X509 *device_cert = NULL;
+    int rc = -1;
+
+    if (!root_key || !host_key) {
+        set_openssl_error(err_buf, err_buf_len, "Failed to generate RSA-2048 pairing keys");
+        goto cleanup;
+    }
+
+    root_cert = build_pair_cert(root_key, NULL, root_key, 1, 0);
+    if (!root_cert) {
+        set_openssl_error(err_buf, err_buf_len, "Failed to build root certificate");
+        goto cleanup;
+    }
+
+    host_cert = build_pair_cert(host_key, root_cert, root_key, 0, 0);
+    if (!host_cert) {
+        set_openssl_error(err_buf, err_buf_len, "Failed to build host certificate");
+        goto cleanup;
+    }
+
+    device_cert = build_pair_cert(device_pub, root_cert, root_key, 0, 1);
+    if (!device_cert) {
+        set_openssl_error(err_buf, err_buf_len, "Failed to build device certificate");
+        goto cleanup;
+    }
+
+    if (serialize_x509_pem(root_cert, &out->root_cert_pem, &out->root_cert_len) != 0
+        || serialize_private_key_pem(root_key, &out->root_key_pem, &out->root_key_len) != 0
+        || serialize_x509_pem(host_cert, &out->host_cert_pem, &out->host_cert_len) != 0
+        || serialize_private_key_pem(host_key, &out->host_key_pem, &out->host_key_len) != 0
+        || serialize_x509_pem(device_cert, &out->device_cert_pem, &out->device_cert_len) != 0) {
+        set_openssl_error(err_buf, err_buf_len, "Failed to serialize pairing certificates");
+        xtl_pair_certs_free(out);
+        goto cleanup;
+    }
+
+    rc = 0;
+
+cleanup:
+    X509_free(device_cert);
+    X509_free(host_cert);
+    X509_free(root_cert);
+    EVP_PKEY_free(host_key);
+    EVP_PKEY_free(root_key);
+    EVP_PKEY_free(device_pub);
+    return rc;
+}
+
+void xtl_pair_certs_free(xtl_pair_certs_t *certs) {
+    if (!certs) {
+        return;
+    }
+    if (certs->root_key_pem && certs->root_key_len > 0) {
+        OPENSSL_cleanse(certs->root_key_pem, certs->root_key_len);
+    }
+    if (certs->host_key_pem && certs->host_key_len > 0) {
+        OPENSSL_cleanse(certs->host_key_pem, certs->host_key_len);
+    }
+    free(certs->root_cert_pem);
+    free(certs->root_key_pem);
+    free(certs->host_cert_pem);
+    free(certs->host_key_pem);
+    free(certs->device_cert_pem);
+    memset(certs, 0, sizeof(*certs));
+}
