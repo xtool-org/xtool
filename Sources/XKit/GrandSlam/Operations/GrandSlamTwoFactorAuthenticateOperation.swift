@@ -103,32 +103,52 @@ struct GrandSlamTwoFactorAuthenticateOperation {
 
     private func validateCode(phoneNumberID: Int? = nil) async throws {
         d.out.print("""
-        If you do not receive a verification code, see https://github.com/xtool-org/xtool/discussions/368
+        If you do not receive a verification code, start a sign-in for the same Apple ID at
+        https://account.apple.com and enter the code it sends here. See
+        https://github.com/xtool-org/xtool/discussions/368 for other workarounds.
         """)
         guard let code = await self.delegate.fetchCode() else { throw Error.userCancelled }
-        let request: any GrandSlamRequest = if let phoneNumberID {
-            GrandSlamValidateSMSRequest(
-                loginData: loginData,
-                phoneNumberID: phoneNumberID,
-                verificationCode: code
-            )
-        } else {
-            GrandSlamValidateRequest(loginData: loginData, verificationCode: code)
+        if let phoneNumberID {
+            do {
+                _ = try await client.send(GrandSlamValidateSMSRequest(
+                    loginData: loginData,
+                    phoneNumberID: phoneNumberID,
+                    verificationCode: code
+                ))
+                return
+            } catch let error where Self.isCodeRejection(error) {
+                // A code from a separate sign-in (e.g. account.apple.com) is a
+                // trusted-device code, so the SMS endpoint rejects it. Retry it
+                // against the trusted-device endpoint below.
+            }
         }
         do {
-            _ = try await client.send(request)
+            _ = try await client.send(GrandSlamValidateRequest(loginData: loginData, verificationCode: code))
         } catch let error as GrandSlamOperationError where error.code == -21669 {
             throw Error.incorrectVerificationCode
-        } catch Error.smsRejected {
+        } catch let error where Self.isCodeRejection(error) {
             throw Error.incorrectVerificationCode
+        }
+    }
+
+    private static func isCodeRejection(_ error: any Swift.Error) -> Bool {
+        switch error {
+        case GrandSlamTwoFactorAuthenticateOperation.Error.smsRejected:
+            return true
+        case let error as HTTPResponseError:
+            return [400, 401, 403, 412].contains(error.status.code)
+        case let error as GrandSlamOperationError:
+            return error.code == -21669
+        default:
+            return false
         }
     }
 
     private func printManualCodeInstructions() {
         d.out.print("""
-        warning: Could not send verification code. See https://github.com/xtool-org/xtool/discussions/368
-                 for workarounds, such as starting a sign-in at https://account.apple.com and entering
-                 the code it sends.
+        warning: Could not send a verification code to your trusted device.
+                 Start a sign-in for the same Apple ID at https://account.apple.com and enter the code
+                 it sends here. See https://github.com/xtool-org/xtool/discussions/368 for other workarounds.
         """)
     }
 

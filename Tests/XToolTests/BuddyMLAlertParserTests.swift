@@ -44,4 +44,33 @@ struct TwoFactorAlertParsingTests {
         #expect(alert?.title == "First")
         #expect(alert?.message == "first-message")
     }
+
+    @Test func authenticationDecodersRejectAlert() {
+        let data = Data("""
+        <xmlui action="showModal">
+          <alert title="Verification Failed" message="The verification code is incorrect."/>
+        </xmlui>
+        """.utf8)
+        let decoders: [(String, (Data) throws -> Void)] = [
+            ("trusted device", { try GrandSlamTrustedDeviceRequest.Decoder.decode(data: $0) }),
+            ("secondary auth", { try GrandSlamSecondaryAuthRequest.Decoder.decode(data: $0) }),
+            ("SMS auth", { try GrandSlamSMSAuthRequest.Decoder.decode(data: $0) }),
+            ("SMS validation", { try GrandSlamValidateSMSRequest.Decoder.decode(data: $0) }),
+        ]
+        for (name, decode) in decoders {
+            do {
+                try decode(data)
+                Issue.record("\(name) decoder accepted an alert response")
+            } catch let error as GrandSlamTwoFactorAuthenticateOperation.Error {
+                guard case .smsRejected(let title, let message) = error else {
+                    Issue.record("\(name) decoder threw unexpected error: \(error)")
+                    continue
+                }
+                #expect(title == "Verification Failed")
+                #expect(message == "The verification code is incorrect.")
+            } catch {
+                Issue.record("\(name) decoder threw unexpected error: \(error)")
+            }
+        }
+    }
 }
