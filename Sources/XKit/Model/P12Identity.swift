@@ -12,6 +12,7 @@ public struct P12Identity: Sendable {
         case wrongPassword
         case missingCertificateOrKey
         case missingIntegrityMAC
+        case unreadableArchive
 
         public var errorDescription: String? {
             switch self {
@@ -32,6 +33,12 @@ public struct P12Identity: Sendable {
                 This .p12 file has no integrity MAC, so this version of OpenSSL can't import it. \
                 Re-export the identity from Keychain Access, or with `openssl pkcs12 -export` \
                 without `-nomac`.
+                """
+            case .unreadableArchive:
+                return """
+                This .p12 file couldn't be read. The password may be incorrect, or the archive \
+                may be damaged or use unsupported encryption. Check the password, then re-export \
+                the identity from Keychain Access.
                 """
             }
         }
@@ -63,6 +70,9 @@ public struct P12Identity: Sendable {
         }
         if status == PKCS12_IMPORT_MAC_ABSENT {
             throw Error.missingIntegrityMAC
+        }
+        if status == PKCS12_IMPORT_PARSE_FAILURE {
+            throw Error.unreadableArchive
         }
         guard status == PKCS12_IMPORT_OK else {
             throw Error.invalidArchive
