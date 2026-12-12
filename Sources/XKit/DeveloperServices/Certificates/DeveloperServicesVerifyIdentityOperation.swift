@@ -8,6 +8,7 @@ public struct DeveloperServicesVerifyIdentityOperation: DeveloperServicesOperati
     public enum Error: LocalizedError, CustomStringConvertible {
         case certificateNotRegistered(name: String)
         case certificateMismatch(name: String)
+        case certificateUnverifiable(name: String)
         case certificateRevoked(name: String)
         case certificateExpired(name: String, expirationDate: Date)
         case notDevelopmentCertificate(name: String)
@@ -29,6 +30,11 @@ public struct DeveloperServicesVerifyIdentityOperation: DeveloperServicesOperati
                 The certificate in the .p12 file doesn't match the '\(name)' certificate registered with \
                 Apple for this serial number. Export the identity from Keychain Access again, or omit \
                 --p12 to let xtool create a certificate.
+                """
+            case .certificateUnverifiable(let name):
+                return """
+                Apple didn't return the certificate body for '\(name)', so xtool can't confirm the \
+                identity matches. Try again, or omit --p12 to let xtool create a certificate.
                 """
             case .certificateRevoked(let name):
                 return """
@@ -73,9 +79,22 @@ public struct DeveloperServicesVerifyIdentityOperation: DeveloperServicesOperati
 
         // A matching serial number doesn't prove the certificate is Apple-issued;
         // compare the DER bytes with the certificate Apple has on record.
-        if let content = certificate.attributes?.certificateContent,
-           let registeredData = Data(base64Encoded: content, options: .ignoreUnknownCharacters),
-           try registeredData != signingInfo.certificate.data() {
+        let content: String?
+        if let listedContent = certificate.attributes?.certificateContent {
+            content = listedContent
+        } else {
+            // The collection response may omit the certificate body.
+            let response = try await context.developerAPIClient
+                .certificatesGetInstance(path: .init(id: certificate.id))
+                .ok.body.json
+            content = response.data.attributes?.certificateContent
+        }
+        guard let content,
+              let registeredData = Data(base64Encoded: content, options: .ignoreUnknownCharacters)
+        else {
+            throw Error.certificateUnverifiable(name: name)
+        }
+        guard try registeredData == signingInfo.certificate.data() else {
             throw Error.certificateMismatch(name: name)
         }
 
