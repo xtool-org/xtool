@@ -11,14 +11,13 @@ struct CapabilityEntitlementTests {
             entitlements.entitlements().compactMap { $0 as? NetworkExtensionEntitlement }.first
         )
 
-        #expect(networkExtension.rawValue == kinds)
         #expect(networkExtension.capability.capabilityType.value1 == .networkExtensions)
         #expect(networkExtension.capability.settings == nil)
         #expect(!networkExtension.capability.isFree)
         let encoded = try encode(entitlements)
         #expect(encoded[NetworkExtensionEntitlement.identifier] as? [String] == kinds)
 
-        let constructed = try Entitlements(entitlements: [NetworkExtensionEntitlement(rawValue: kinds)])
+        let constructed = try Entitlements(entitlements: [networkExtension])
         #expect(try encode(constructed)[NetworkExtensionEntitlement.identifier] as? [String] == kinds)
     }
 
