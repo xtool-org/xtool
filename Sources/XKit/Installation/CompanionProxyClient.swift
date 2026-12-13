@@ -75,6 +75,7 @@ public final class CompanionProxyClient: Sendable {
 
     private let device: Device
     private let lockdownClient: LockdownClient
+    private let lockdownLock = NSLock()
 
     public init(device: Device, lockdownClient: LockdownClient) {
         self.device = device
@@ -82,11 +83,13 @@ public final class CompanionProxyClient: Sendable {
     }
 
     private func openService() throws -> PropertyListClient {
-        try PropertyListClient(
-            device: device,
-            lockdownClient: lockdownClient,
-            serviceIdentifier: Self.serviceIdentifier
-        )
+        try lockdownLock.withLock {
+            try PropertyListClient(
+                device: device,
+                lockdownClient: lockdownClient,
+                serviceIdentifier: Self.serviceIdentifier
+            )
+        }
     }
 
     public func listPairedWatchUDIDs() throws -> [String] {

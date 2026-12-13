@@ -6,6 +6,14 @@ import Testing
 @testable import XToolSupport
 import XUtils
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+
 @Test func discoverEmbeddedBundlesFindsExtensionsWatchAppsAndWatchExtensions() throws {
     let fm = FileManager.default
     let tempRoot = fm.temporaryDirectory.appendingPathComponent("WatchSigningTests-\(UUID().uuidString)")
@@ -353,10 +361,135 @@ import XUtils
         code: "APIInternalError",
         description: "Error Domain=IXErrorDomain Code=48 \"Coordinator found ... was process-scoped\""
     )
+    let conflictAtEnd = StreamingZipConduitClient.Error.installFailed(
+        code: "APIInternalError",
+        description: "Error Domain=IXErrorDomain Code=48"
+    )
+    let nestedConflict = StreamingZipConduitClient.Error.installFailed(
+        code: "APIInternalError",
+        description: "Outer IXErrorDomain Code=480; inner IXErrorDomain Code=48 (busy)"
+    )
+    let processScopeFallback = StreamingZipConduitClient.Error.installFailed(
+        code: "APIInternalError",
+        description: "Coordinator was scoped to a different process"
+    )
+    let code480 = StreamingZipConduitClient.Error.installFailed(
+        code: "APIInternalError",
+        description: "Error Domain=IXErrorDomain Code=480 \"Unrelated error\""
+    )
+    let code481 = StreamingZipConduitClient.Error.installFailed(
+        code: "APIInternalError",
+        description: "Error Domain=IXErrorDomain Code=481"
+    )
     let other = StreamingZipConduitClient.Error.installFailed(
         code: "ApplicationVerificationFailed",
         description: "Failed to verify code signature"
     )
     #expect(conflict.isCoordinatorConflict)
+    #expect(conflictAtEnd.isCoordinatorConflict)
+    #expect(nestedConflict.isCoordinatorConflict)
+    #expect(processScopeFallback.isCoordinatorConflict)
+    #expect(!code480.isCoordinatorConflict)
+    #expect(!code481.isCoordinatorConflict)
     #expect(!other.isCoordinatorConflict)
+}
+
+@Test func watchLockdownWritePrivateFileAtomicallyEnforces0600Permissions() throws {
+    let fm = FileManager.default
+    let tempRoot = fm.temporaryDirectory.appendingPathComponent("WatchPairRecordTests-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: tempRoot) }
+
+    let recordURL = tempRoot
+        .appendingPathComponent("watch-pairing", isDirectory: true)
+        .appendingPathComponent("WATCH-UDID.plist")
+    let dirURL = recordURL.deletingLastPathComponent()
+
+    let firstPayload = Data("first-secret-key-material".utf8)
+    try WatchLockdownClient.writePrivateFileAtomically(firstPayload, to: recordURL)
+    #expect(try Data(contentsOf: recordURL) == firstPayload)
+    let firstPerms = try fm.attributesOfItem(atPath: recordURL.path)[.posixPermissions] as? Int
+    #expect(firstPerms == 0o600)
+    #expect(try fm.contentsOfDirectory(atPath: dirURL.path) == ["WATCH-UDID.plist"])
+
+    // Replacement must also publish atomically with 0600 permissions even if the old file was looser.
+    try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: recordURL.path)
+    let secondPayload = Data("second-secret-key-material".utf8)
+    try WatchLockdownClient.writePrivateFileAtomically(secondPayload, to: recordURL)
+    #expect(try Data(contentsOf: recordURL) == secondPayload)
+    let secondPerms = try fm.attributesOfItem(atPath: recordURL.path)[.posixPermissions] as? Int
+    #expect(secondPerms == 0o600)
+    #expect(try fm.contentsOfDirectory(atPath: dirURL.path) == ["WATCH-UDID.plist"])
+}
+
+@Test func watchLockdownBoundedCleanupHonorsDeadline() {
+    let completed = WatchLockdownClient.runBoundedCleanup(timeout: 1.0) {}
+    #expect(completed)
+
+    let releaseBlocker = DispatchSemaphore(value: 0)
+    defer { releaseBlocker.signal() }
+
+    let clock = ContinuousClock()
+    let start = clock.now
+    let timedOutResult = WatchLockdownClient.runBoundedCleanup(timeout: 0.1) {
+        releaseBlocker.wait()
+    }
+    let elapsed = start.duration(to: clock.now)
+    #expect(!timedOutResult)
+    #expect(elapsed < .seconds(1))
+}
+
+@Test func watchTLSHandshakeOnClosedPeerReturnsErrorWithoutSIGPIPE() throws {
+    let testDevicePublicKeyPEM = Data("""
+    -----BEGIN PUBLIC KEY-----
+    MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAt33xUtHdAF79Az5DJZ5Q
+    7hgt32CknpwBXCRb+UKYGSP29ADPjga5DGfpJt5oLqJ7ZVKawV+mFNd+ZzfEPyNV
+    8UbadaaHk1RzxJo2lRDoR4eRuryF0/eEDaYqzLA2j1lZOOe7avX4PhbD6FGYvMCe
+    po8WhwcRIyr7vjrDe9E/1UDNti4TA+OGG3YSF6oS9I3mlGOh5rb9UYHHPbCON/Gy
+    Vz5aFT0oYY+g37p9H4yfXBEnJOgpddQ/HnNQ+pn7fJMXqhYQZ6pTgAe2IMODc6Xq
+    7M1+NlX0FwiKhnRwcIija3pT7FNaX2TfTx8jMTFvxr0cP/TsNklRLSAF5C2AxAEm
+    8wIDAQAB
+    -----END PUBLIC KEY-----
+    """.utf8)
+    let certs = try WatchLockdownClient.generatePairCertificates(
+        devicePublicKeyPEM: testDevicePublicKeyPEM
+    )
+
+    var fds: [Int32] = [-1, -1]
+    #if canImport(Glibc)
+    let streamSocketType = Int32(SOCK_STREAM.rawValue)
+    #else
+    let streamSocketType = SOCK_STREAM
+    #endif
+    #expect(socketpair(AF_UNIX, streamSocketType, 0, &fds) == 0)
+    defer {
+        if fds[0] >= 0 { _ = close(fds[0]) }
+        if fds[1] >= 0 { _ = close(fds[1]) }
+    }
+
+    // Close the peer immediately so SSL_connect writes into a broken socket (EPIPE).
+    _ = close(fds[1])
+    fds[1] = -1
+
+    let flagsBefore = fcntl(fds[0], F_GETFL, 0)
+    #expect(flagsBefore >= 0)
+
+    do {
+        _ = try WatchChannel.createTLSHandle(
+            fd: fds[0],
+            hostCertificatePEM: certs.hostCert,
+            rootCertificatePEM: certs.rootCert,
+            hostPrivateKeyPEM: certs.hostKey,
+            deviceCertificatePEM: certs.deviceCert
+        )
+        Issue.record("Expected TLS handshake on closed socket to fail")
+    } catch let error as WatchChannel.Error {
+        if case .tlsHandshakeFailed = error {
+            // Expected handshake error rather than SIGPIPE process termination.
+        } else {
+            Issue.record("Unexpected WatchChannel.Error: \(error)")
+        }
+    }
+
+    let flagsAfter = fcntl(fds[0], F_GETFL, 0)
+    #expect(flagsAfter == flagsBefore)
 }

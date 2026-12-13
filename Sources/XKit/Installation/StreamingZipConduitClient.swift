@@ -48,8 +48,25 @@ public struct StreamingZipConduitClient: Sendable {
         /// an active install coordinator for the same bundle ID.
         internal var isCoordinatorConflict: Bool {
             guard case .installFailed(_, let description?) = self else { return false }
-            return description.contains("IXErrorDomain Code=48")
-                || description.contains("scoped to a different process")
+            if description.contains("scoped to a different process") {
+                return true
+            }
+            let scalars = description.unicodeScalars
+            var searchStart = description.startIndex
+            while let range = description.range(
+                of: "IXErrorDomain Code=",
+                range: searchStart..<description.endIndex
+            ) {
+                let digitsStart = range.upperBound
+                let digitsEnd = scalars[digitsStart...].firstIndex(where: {
+                    $0 < "0" || $0 > "9"
+                }) ?? scalars.endIndex
+                if scalars[digitsStart..<digitsEnd].elementsEqual("48".unicodeScalars) {
+                    return true
+                }
+                searchStart = range.upperBound
+            }
+            return false
         }
     }
 

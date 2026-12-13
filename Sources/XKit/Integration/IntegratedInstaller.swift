@@ -208,6 +208,31 @@ public actor IntegratedInstaller {
         configureDevice: Bool,
         installWatchApps: Bool = true,
     ) async throws -> String {
+        let bundleID: String
+        do {
+            bundleID = try await performInstall(
+                app: app,
+                udid: udid,
+                lookupMode: lookupMode,
+                configureDevice: configureDevice,
+                installWatchApps: installWatchApps
+            )
+        } catch {
+            await self.flushQueuedUpdates()
+            throw error
+        }
+        await self.flushQueuedUpdates()
+        try Task.checkCancellation()
+        return bundleID
+    }
+
+    private func performInstall(
+        app: URL,
+        udid: String,
+        lookupMode: LookupMode,
+        configureDevice: Bool,
+        installWatchApps: Bool,
+    ) async throws -> String {
         try await self.updateStage(to: "Unpacking app", initialProgress: nil)
 
         let _tempDir = try TemporaryDirectory(name: "staging")
@@ -328,7 +353,6 @@ public actor IntegratedInstaller {
                 throw WatchInstallError(underlyingError: error)
             }
         }
-        await self.flushQueuedUpdates()
         return bundleID
     }
 
