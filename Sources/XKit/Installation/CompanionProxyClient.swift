@@ -76,11 +76,14 @@ public final class CompanionProxyClient: Sendable {
     private let device: Device
     private let lockdownClient: LockdownClient
     private let lockdownLock = NSLock()
-    internal let forwardCleanup = PortForwardCleanupCoordinator()
+    internal let forwardCleanup: PortForwardCleanupCoordinator
+    internal let cleanupScope: String
 
     public init(device: Device, lockdownClient: LockdownClient) {
         self.device = device
         self.lockdownClient = lockdownClient
+        self.forwardCleanup = .shared
+        self.cleanupScope = (try? device.udid()) ?? ObjectIdentifier(device).debugDescription
     }
 
     private func openService() throws -> PropertyListClient {

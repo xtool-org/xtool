@@ -23,13 +23,12 @@ public enum WatchAppInstaller {
         }
     }
 
-    internal static func runBlockingIOIgnoringError(
-        _ body: @escaping @Sendable () -> Void
-    ) async {
+    internal static func runBlockingIOIgnoringError<T: Sendable>(
+        _ body: @escaping @Sendable () -> T
+    ) async -> T {
         await withCheckedContinuation { continuation in
             ioQueue.async {
-                body()
-                continuation.resume()
+                continuation.resume(returning: body())
             }
         }
     }
@@ -105,7 +104,15 @@ public enum WatchAppInstaller {
             installError = error
         }
 
-        await runBlockingIOIgnoringError { _ = watchLockdown.close() }
+        let closeResult = await runBlockingIOIgnoringError { watchLockdown.close() }
+        switch closeResult {
+        case .succeeded:
+            break
+        case .failed(let error):
+            status("Warning: Watch cleanup failed: \(error.localizedDescription)")
+        case .pending:
+            status("Warning: Watch cleanup timed out; continuing while cleanup finishes.")
+        }
         if let installError {
             throw installError
         }

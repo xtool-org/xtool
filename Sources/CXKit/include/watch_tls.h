@@ -60,6 +60,19 @@ int xtl_tls_read_exact(xtl_tls_t tls, void *buf, size_t len);
 /// Shuts down and frees the TLS session without closing the underlying file descriptor.
 void xtl_tls_free(xtl_tls_t tls);
 
+/// Writes all `len` bytes to a raw (unencrypted) socket file descriptor while observing
+/// `cancel_token` promptly and suppressing `SIGPIPE`. Temporarily enables `O_NONBLOCK`
+/// (and `SO_NOSIGPIPE` where `MSG_NOSIGNAL` is unavailable) and restores prior socket
+/// options before returning.
+/// Returns 0 on success, -1 on I/O error, -2 on cancellation, or -3 on idle timeout.
+int xtl_fd_write_all(
+    int fd,
+    const void *data,
+    size_t len,
+    int timeout_ms,
+    _Nullable xtl_tls_cancel_token_t cancel_token
+);
+
 typedef struct {
     char * _Nullable root_cert_pem;
     size_t root_cert_len;
