@@ -76,6 +76,7 @@ public final class CompanionProxyClient: Sendable {
     private let device: Device
     private let lockdownClient: LockdownClient
     private let lockdownLock = NSLock()
+    internal let forwardCleanup = PortForwardCleanupCoordinator()
 
     public init(device: Device, lockdownClient: LockdownClient) {
         self.device = device

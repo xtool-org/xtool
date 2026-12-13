@@ -422,20 +422,200 @@ import Musl
 }
 
 @Test func watchLockdownBoundedCleanupHonorsDeadline() {
-    let completed = WatchLockdownClient.runBoundedCleanup(timeout: 1.0) {}
-    #expect(completed)
+    struct TestCleanupError: Error {}
+
+    let succeeded = WatchLockdownClient.runBoundedCleanup(timeout: 1.0) {}
+    if case .succeeded = succeeded {
+        // Expected.
+    } else {
+        Issue.record("Expected .succeeded for fast cleanup, got \(succeeded)")
+    }
+
+    let failed = WatchLockdownClient.runBoundedCleanup(timeout: 1.0) {
+        throw TestCleanupError()
+    }
+    if case .failed = failed {
+        // Expected.
+    } else {
+        Issue.record("Expected .failed for throwing cleanup, got \(failed)")
+    }
 
     let releaseBlocker = DispatchSemaphore(value: 0)
     defer { releaseBlocker.signal() }
 
     let clock = ContinuousClock()
     let start = clock.now
-    let timedOutResult = WatchLockdownClient.runBoundedCleanup(timeout: 0.1) {
-        releaseBlocker.wait()
+    let pendingResult = WatchLockdownClient.runBoundedCleanup(timeout: 0.1) {
+        _ = releaseBlocker.wait(timeout: .now() + 2.0)
     }
     let elapsed = start.duration(to: clock.now)
-    #expect(!timedOutResult)
+    if case .pending = pendingResult {
+        // Expected.
+    } else {
+        Issue.record("Expected .pending for stalled cleanup, got \(pendingResult)")
+    }
     #expect(elapsed < .seconds(1))
+}
+
+@Test func portForwardCleanupCoordinatorBlocksInFlightPortReuseAndReportsStatus() throws {
+    struct TestStopError: Error {}
+
+    let coordinator = PortForwardCleanupCoordinator()
+    let queue = DispatchQueue(label: "sh.xtool.test-cleanup", attributes: .concurrent)
+
+    // Successful stop.
+    let gen1 = try #require(coordinator.beginForward(forPort: 50001))
+    let okResult = coordinator.stopForwards(
+        [.init(remotePort: 50001, generation: gen1)],
+        until: .now() + 1.0,
+        queue: queue
+    ) { _ in }
+    if case .succeeded = okResult {} else {
+        Issue.record("Expected .succeeded, got \(okResult)")
+    }
+
+    // Failing stop surfaces error instead of hiding it.
+    let gen2 = try #require(coordinator.beginForward(forPort: 50001))
+    let failResult = coordinator.stopForwards(
+        [.init(remotePort: 50001, generation: gen2)],
+        until: .now() + 1.0,
+        queue: queue
+    ) { _ in throw TestStopError() }
+    if case .failed = failResult {} else {
+        Issue.record("Expected .failed, got \(failResult)")
+    }
+
+    // In-flight stop prevents reusing the same remote port until the worker finishes.
+    let gen3 = try #require(coordinator.beginForward(forPort: 50001))
+    let enteredStop = DispatchSemaphore(value: 0)
+    let releaseStop = DispatchSemaphore(value: 0)
+    let finishedStop = DispatchSemaphore(value: 0)
+    defer { releaseStop.signal() }
+
+    let clock = ContinuousClock()
+    let start = clock.now
+    let pendingResult = coordinator.stopForwards(
+        [.init(remotePort: 50001, generation: gen3)],
+        until: .now() + 0.1,
+        queue: queue
+    ) { _ in
+        enteredStop.signal()
+        _ = releaseStop.wait(timeout: .now() + 2.0)
+        finishedStop.signal()
+    }
+    let elapsed = start.duration(to: clock.now)
+    if case .pending = pendingResult {} else {
+        Issue.record("Expected .pending, got \(pendingResult)")
+    }
+    #expect(elapsed < .seconds(1))
+    #expect(enteredStop.wait(timeout: .now() + 1.0) == .success)
+
+    // Same port cannot be reused while stop is in flight, while another port can.
+    #expect(coordinator.beginForward(forPort: 50001) == nil)
+    let otherGen = coordinator.beginForward(forPort: 50002)
+    #expect(otherGen != nil)
+    if let otherGen {
+        coordinator.abortForward(forPort: 50002, generation: otherGen)
+    }
+
+    releaseStop.signal()
+    #expect(finishedStop.wait(timeout: .now() + 1.0) == .success)
+
+    // Poll briefly for post-closure lock release before re-reserving port 50001.
+    var reacquired: UInt64?
+    for _ in 0..<50 {
+        if let gen = coordinator.beginForward(forPort: 50001) {
+            reacquired = gen
+            break
+        }
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    #expect(reacquired != nil)
+}
+
+@Test func portForwardCleanupCoordinatorCompletesDeferredForwardsAndSkipsReusedPorts() throws {
+    let queue = DispatchQueue(label: "sh.xtool.test-deferred-cleanup", attributes: .concurrent)
+
+    // Unattempted trailing forward is still stopped once an earlier slow stop finishes.
+    do {
+        let coordinator = PortForwardCleanupCoordinator()
+        let genService = try #require(coordinator.beginForward(forPort: 50010))
+        let genLockdown = try #require(coordinator.beginForward(forPort: 62078))
+        let enteredFirst = DispatchSemaphore(value: 0)
+        let releaseFirst = DispatchSemaphore(value: 0)
+        let stoppedSecond = DispatchSemaphore(value: 0)
+        let stoppedPorts = LockIsolated<[UInt16]>([])
+        defer { releaseFirst.signal() }
+
+        let result = coordinator.stopForwards(
+            [
+                .init(remotePort: 50010, generation: genService),
+                .init(remotePort: 62078, generation: genLockdown),
+            ],
+            until: .now() + 0.1,
+            queue: queue
+        ) { port in
+            if port == 50010 {
+                enteredFirst.signal()
+                _ = releaseFirst.wait(timeout: .now() + 2.0)
+            }
+            stoppedPorts.withValue { $0.append(port) }
+            if port == 62078 {
+                stoppedSecond.signal()
+            }
+        }
+        if case .pending = result {} else {
+            Issue.record("Expected .pending, got \(result)")
+        }
+        #expect(enteredFirst.wait(timeout: .now() + 1.0) == .success)
+        releaseFirst.signal()
+        #expect(stoppedSecond.wait(timeout: .now() + 1.0) == .success)
+        #expect(stoppedPorts.value == [50010, 62078])
+    }
+
+    // Reusing the trailing port before the deferred worker reaches it skips the stale stop.
+    do {
+        let coordinator = PortForwardCleanupCoordinator()
+        let genService = try #require(coordinator.beginForward(forPort: 50011))
+        let genLockdownOld = try #require(coordinator.beginForward(forPort: 62078))
+        let enteredFirst = DispatchSemaphore(value: 0)
+        let releaseFirst = DispatchSemaphore(value: 0)
+        let finishedFirst = DispatchSemaphore(value: 0)
+        let stoppedPorts = LockIsolated<[UInt16]>([])
+        defer { releaseFirst.signal() }
+
+        let result = coordinator.stopForwards(
+            [
+                .init(remotePort: 50011, generation: genService),
+                .init(remotePort: 62078, generation: genLockdownOld),
+            ],
+            until: .now() + 0.1,
+            queue: queue
+        ) { port in
+            if port == 50011 {
+                enteredFirst.signal()
+                _ = releaseFirst.wait(timeout: .now() + 2.0)
+            }
+            stoppedPorts.withValue { $0.append(port) }
+            if port == 50011 {
+                finishedFirst.signal()
+            }
+        }
+        if case .pending = result {} else {
+            Issue.record("Expected .pending, got \(result)")
+        }
+        #expect(enteredFirst.wait(timeout: .now() + 1.0) == .success)
+
+        // Reuse port 62078 before the deferred cleanup reaches it.
+        let genLockdownNew = coordinator.beginForward(forPort: 62078)
+        #expect(genLockdownNew != nil)
+        #expect(genLockdownNew != genLockdownOld)
+
+        releaseFirst.signal()
+        #expect(finishedFirst.wait(timeout: .now() + 1.0) == .success)
+        Thread.sleep(forTimeInterval: 0.05)
+        #expect(stoppedPorts.value == [50011])
+    }
 }
 
 @Test func watchTLSHandshakeOnClosedPeerReturnsErrorWithoutSIGPIPE() throws {
