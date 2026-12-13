@@ -1,4 +1,5 @@
 import CXKit
+import ConcurrencyExtras
 import Dependencies
 import Foundation
 import SwiftyMobileDevice
@@ -12,334 +13,118 @@ import Glibc
 import Musl
 #endif
 
-/// A raw or TLS-upgraded connection over a forwarded Apple Watch port.
-public final class WatchChannel: @unchecked Sendable {
-    public enum Error: LocalizedError, CustomStringConvertible, Sendable {
-        case invalidFrameLength(UInt32)
-        case unexpectedEOF
-        case timedOut
-        case invalidPlistResponse
-        case tlsHandshakeFailed(String)
-        case tlsIOFailed
-
-        public var errorDescription: String? {
-            switch self {
-            case .invalidFrameLength(let length):
-                return "Invalid plist frame length from Apple Watch: \(length)"
-            case .unexpectedEOF:
-                return "Connection to Apple Watch closed unexpectedly."
-            case .timedOut:
-                return "Timed out waiting for a response from Apple Watch. "
-                    + "Make sure your Apple Watch is unlocked and near your iPhone."
-            case .invalidPlistResponse:
-                return "Received a non-dictionary plist response from Apple Watch."
-            case .tlsHandshakeFailed(let message):
-                return "TLS handshake with Apple Watch failed: \(message)"
-            case .tlsIOFailed:
-                return "TLS read/write with Apple Watch failed."
-            }
-        }
-
-        public var description: String {
-            errorDescription ?? "WatchChannel error"
-        }
-    }
-
-    private static let maxPlistFrameBytes: UInt32 = 32 * 1024 * 1024
-
-    private let connection: Device.Connection
-    private let tlsLock = NSLock()
-    private let cancelToken: xtl_tls_cancel_token_t?
-    private var tls: xtl_tls_t?
-    private var isCancelled = false
-
-    public init(connection: Device.Connection) {
-        self.connection = connection
-        self.cancelToken = xtl_tls_cancel_token_create()
-    }
-
-    deinit {
-        if let tls {
-            xtl_tls_free(tls)
-        }
-        if let cancelToken {
-            xtl_tls_cancel_token_free(cancelToken)
-        }
-    }
-
-    /// Signals any active blocking handshake or I/O on this channel to abort promptly.
-    public func cancel() {
-        tlsLock.lock()
-        isCancelled = true
-        let handle = tls
-        let token = cancelToken
-        tlsLock.unlock()
-        if let token {
-            xtl_tls_cancel_token_signal(token)
-        }
-        if let handle {
-            xtl_tls_cancel(handle)
-        }
-    }
-
-    public func enableTLS(
-        hostCertificatePEM: Data,
-        rootCertificatePEM: Data?,
-        hostPrivateKeyPEM: Data,
-        deviceCertificatePEM: Data
-    ) throws {
-        let state = currentTLSState()
-        if state.cancelled {
-            throw CancellationError()
-        }
-        guard state.handle == nil else { return }
-
-        let fileHandle = try connection.fileHandle()
-        let fd = fileHandle.fileDescriptor
-        let handle = try Self.createTLSHandle(
-            fd: fd,
-            hostCertificatePEM: hostCertificatePEM,
-            rootCertificatePEM: rootCertificatePEM,
-            hostPrivateKeyPEM: hostPrivateKeyPEM,
-            deviceCertificatePEM: deviceCertificatePEM,
-            cancelToken: cancelToken,
-            isCancelled: { self.currentTLSState().cancelled }
-        )
-
-        tlsLock.lock()
-        self.tls = handle
-        let cancelledNow = isCancelled
-        tlsLock.unlock()
-        if cancelledNow {
-            xtl_tls_cancel(handle)
-            throw CancellationError()
-        }
-    }
-
-    internal static func createTLSHandle(
-        fd: Int32,
-        hostCertificatePEM: Data,
-        rootCertificatePEM: Data?,
-        hostPrivateKeyPEM: Data,
-        deviceCertificatePEM: Data,
-        cancelToken: xtl_tls_cancel_token_t? = nil,
-        isCancelled: () -> Bool = { false }
-    ) throws -> xtl_tls_t {
-        var errBuf = [CChar](repeating: 0, count: 256)
-
-        let handle: xtl_tls_t? = hostCertificatePEM.withUnsafeBytes { hostCertBuf in
-            hostPrivateKeyPEM.withUnsafeBytes { hostKeyBuf in
-                deviceCertificatePEM.withUnsafeBytes { deviceCertBuf in
-                    if let rootCertificatePEM, !rootCertificatePEM.isEmpty {
-                        return rootCertificatePEM.withUnsafeBytes { rootCertBuf in
-                            xtl_tls_create(
-                                fd,
-                                hostCertBuf.baseAddress!,
-                                hostCertBuf.count,
-                                rootCertBuf.baseAddress,
-                                rootCertBuf.count,
-                                hostKeyBuf.baseAddress!,
-                                hostKeyBuf.count,
-                                deviceCertBuf.baseAddress!,
-                                deviceCertBuf.count,
-                                cancelToken,
-                                &errBuf,
-                                errBuf.count
-                            )
-                        }
-                    }
-                    return xtl_tls_create(
-                        fd,
-                        hostCertBuf.baseAddress!,
-                        hostCertBuf.count,
-                        nil,
-                        0,
-                        hostKeyBuf.baseAddress!,
-                        hostKeyBuf.count,
-                        deviceCertBuf.baseAddress!,
-                        deviceCertBuf.count,
-                        cancelToken,
-                        &errBuf,
-                        errBuf.count
-                    )
-                }
-            }
-        }
-
-        guard let handle else {
-            if isCancelled() {
-                throw CancellationError()
-            }
-            let message = errBuf.withUnsafeBufferPointer { ptr -> String in
-                guard let base = ptr.baseAddress else { return "unknown OpenSSL error" }
-                return String(cString: base)
-            }
-            throw Error.tlsHandshakeFailed(message)
-        }
-        return handle
-    }
-
-    private static let rawReceiveTimeout: Duration = .seconds(30)
-    private static let rawReceiveSliceSeconds: TimeInterval = 0.25
-
-    private func currentTLSState() -> (handle: xtl_tls_t?, cancelled: Bool) {
-        tlsLock.lock()
-        defer { tlsLock.unlock() }
-        return (tls, isCancelled)
-    }
-
-    public func sendRaw(_ data: Data) throws {
-        guard !data.isEmpty else { return }
-        let state = currentTLSState()
-        if state.cancelled {
-            throw CancellationError()
-        }
-        if let tls = state.handle {
-            let status = data.withUnsafeBytes { buf in
-                xtl_tls_write_all(tls, buf.baseAddress!, buf.count)
-            }
-            if status != 0 {
-                if currentTLSState().cancelled {
-                    throw CancellationError()
-                }
-                throw Error.tlsIOFailed
-            }
-            return
-        }
-
-        var offset = 0
-        while offset < data.count {
-            if currentTLSState().cancelled {
-                throw CancellationError()
-            }
-            let slice = data.subdata(in: offset..<data.count)
-            let sent = try connection.send(slice)
-            guard sent > 0 else { throw Error.unexpectedEOF }
-            offset += sent
-        }
-    }
-
-    public func receiveExact(_ count: Int) throws -> Data {
-        guard count > 0 else { return Data() }
-        let state = currentTLSState()
-        if state.cancelled {
-            throw CancellationError()
-        }
-        if let tls = state.handle {
-            var buffer = Data(count: count)
-            let status = buffer.withUnsafeMutableBytes { buf in
-                xtl_tls_read_exact(tls, buf.baseAddress!, count)
-            }
-            if status != 0 {
-                if currentTLSState().cancelled {
-                    throw CancellationError()
-                }
-                throw Error.tlsIOFailed
-            }
-            return buffer
-        }
-
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: Self.rawReceiveTimeout)
-        var result = Data()
-        result.reserveCapacity(count)
-        while result.count < count {
-            if currentTLSState().cancelled {
-                throw CancellationError()
-            }
-            let remaining = clock.now.duration(to: deadline)
-            guard remaining > .zero else {
-                throw Error.timedOut
-            }
-            let remainingSeconds = Double(remaining.components.seconds)
-                + Double(remaining.components.attoseconds) / 1e18
-            let sliceSeconds = min(Self.rawReceiveSliceSeconds, max(0.001, remainingSeconds))
-            do {
-                let chunk = try connection.receive(
-                    maxLength: count - result.count,
-                    timeout: sliceSeconds
-                )
-                guard !chunk.isEmpty else { throw Error.unexpectedEOF }
-                result.append(chunk)
-            } catch Device.Error.timeout {
-                if clock.now >= deadline {
-                    throw Error.timedOut
-                }
-            }
-        }
-        if clock.now > deadline {
-            throw Error.timedOut
-        }
-        return result
-    }
-
-    public func sendPlist(_ dictionary: [String: Any]) throws {
-        let payload = try PropertyListSerialization.data(
-            fromPropertyList: dictionary,
-            format: .xml,
-            options: 0
-        )
-        var lengthBE = UInt32(payload.count).bigEndian
-        var frame = Data(bytes: &lengthBE, count: MemoryLayout<UInt32>.size)
-        frame.append(payload)
-        try sendRaw(frame)
-    }
-
-    public func receivePlist() throws -> [String: Any] {
-        let header = try receiveExact(4)
-        let length = header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian }
-        guard length > 0, length <= Self.maxPlistFrameBytes else {
-            throw Error.invalidFrameLength(length)
-        }
-        let payload = try receiveExact(Int(length))
-        guard let dict = try PropertyListSerialization.propertyList(
-            from: payload,
-            options: [],
-            format: nil
-        ) as? [String: Any] else {
-            throw Error.invalidPlistResponse
-        }
-        return dict
-    }
+/// Outcome of a bounded cleanup attempt.
+public enum ForwardCleanupResult: Sendable {
+    case succeeded
+    case failed(any Swift.Error)
+    case pending
 }
 
-/// Pair record persisted for direct Apple Watch lockdown connections.
-public struct WatchPairRecord: Codable, Sendable {
-    public let deviceCertificate: Data
-    public let hostCertificate: Data
-    public let hostPrivateKey: Data
-    public let rootCertificate: Data
-    public let rootPrivateKey: Data
-    public let hostID: String
-    public let systemBUID: String
-    public let wifiMACAddress: String?
-    public let escrowBag: Data?
+/// Tracks port-forward generations and deferred stop ownership so a bounded cleanup
+/// never discards unattempted forwards, never sends a stale stop for a reused port,
+/// and prevents a caller from reusing a remote port while an earlier stop is in flight.
+internal final class PortForwardCleanupCoordinator: @unchecked Sendable {
+    struct TrackedForward: @unchecked Sendable {
+        let remotePort: UInt16
+        let generation: UInt64
+        /// Keeps the underlying `PortForward` handle alive until its stop is attempted or skipped.
+        let keepAlive: AnyObject?
 
-    enum CodingKeys: String, CodingKey {
-        case deviceCertificate = "DeviceCertificate"
-        case hostCertificate = "HostCertificate"
-        case hostPrivateKey = "HostPrivateKey"
-        case rootCertificate = "RootCertificate"
-        case rootPrivateKey = "RootPrivateKey"
-        case hostID = "HostID"
-        case systemBUID = "SystemBUID"
-        case wifiMACAddress = "WiFiMACAddress"
-        case escrowBag = "EscrowBag"
+        init(remotePort: UInt16, generation: UInt64, keepAlive: AnyObject? = nil) {
+            self.remotePort = remotePort
+            self.generation = generation
+            self.keepAlive = keepAlive
+        }
     }
 
-    func toLockdownPairDictionary() -> [String: Any] {
-        var dict: [String: Any] = [
-            "DeviceCertificate": deviceCertificate,
-            "HostCertificate": hostCertificate,
-            "HostID": hostID,
-            "RootCertificate": rootCertificate,
-            "RootPrivateKey": rootPrivateKey,
-            "SystemBUID": systemBUID,
-        ]
-        if let wifiMACAddress {
-            dict["WiFiMACAddress"] = wifiMACAddress
+    private let lock = NSLock()
+    private var nextGeneration: UInt64 = 0
+    private var activeGenerationByPort: [UInt16: UInt64] = [:]
+    private var inFlightStopPorts: Set<UInt16> = []
+
+    /// Reserves a fresh generation for `remotePort`, or returns `nil` if an earlier stop for
+    /// `remotePort` is still actively running and could tear down a newly opened forward.
+    func beginForward(forPort remotePort: UInt16) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !inFlightStopPorts.contains(remotePort) else {
+            return nil
         }
-        return dict
+        nextGeneration &+= 1
+        if nextGeneration == 0 {
+            nextGeneration = 1
+        }
+        let generation = nextGeneration
+        activeGenerationByPort[remotePort] = generation
+        return generation
+    }
+
+    /// Clears a generation reservation if opening the forward failed before one existed.
+    func abortForward(forPort remotePort: UInt16, generation: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if activeGenerationByPort[remotePort] == generation {
+            activeGenerationByPort.removeValue(forKey: remotePort)
+        }
+    }
+
+    /// Stops `forwards` in order on a background cleanup worker, waiting at most until `deadline`.
+    /// If the deadline expires while a stop is still running, the worker retains ownership of any
+    /// remaining forwards and skips any port whose active generation has since changed.
+    @discardableResult
+    func stopForwards(
+        _ forwards: [TrackedForward],
+        until deadline: DispatchTime,
+        queue: DispatchQueue,
+        stopPort: @escaping @Sendable (UInt16) throws -> Void
+    ) -> ForwardCleanupResult {
+        guard !forwards.isEmpty else {
+            return .succeeded
+        }
+        let semaphore = DispatchSemaphore(value: 0)
+        let firstError = LockIsolated<(any Swift.Error)?>(nil)
+
+        queue.async {
+            var remaining = forwards
+            while !remaining.isEmpty {
+                let item = remaining.removeFirst()
+                let shouldStop: Bool = self.lock.withLock {
+                    guard self.activeGenerationByPort[item.remotePort] == item.generation,
+                          !self.inFlightStopPorts.contains(item.remotePort) else {
+                        return false
+                    }
+                    self.inFlightStopPorts.insert(item.remotePort)
+                    return true
+                }
+                guard shouldStop else {
+                    continue
+                }
+                do {
+                    try stopPort(item.remotePort)
+                } catch {
+                    firstError.withValue { existing in
+                        if existing == nil {
+                            existing = error
+                        }
+                    }
+                }
+                self.lock.withLock {
+                    self.inFlightStopPorts.remove(item.remotePort)
+                    if self.activeGenerationByPort[item.remotePort] == item.generation {
+                        self.activeGenerationByPort.removeValue(forKey: item.remotePort)
+                    }
+                }
+            }
+            semaphore.signal()
+        }
+
+        guard semaphore.wait(timeout: deadline) == .success else {
+            return .pending
+        }
+        if let error = firstError.value {
+            return .failed(error)
+        }
+        return .succeeded
     }
 }
 
@@ -354,6 +139,8 @@ public final class WatchLockdownClient: @unchecked Sendable {
         case pairingTimedOut
         case userDeniedPairing
         case invalidServiceResponse(String)
+        case clientClosed
+        case portForwardCleanupPending(UInt16)
 
         public var errorDescription: String? {
             switch self {
@@ -369,6 +156,10 @@ public final class WatchLockdownClient: @unchecked Sendable {
                 return "Pairing was denied on the Apple Watch."
             case .invalidServiceResponse(let service):
                 return "Apple Watch did not return a port for service '\(service)'."
+            case .clientClosed:
+                return "Apple Watch lockdown session is already closed."
+            case .portForwardCleanupPending(let port):
+                return "Previous companion_proxy cleanup for Apple Watch port \(port) is still pending."
             }
         }
 
@@ -379,10 +170,11 @@ public final class WatchLockdownClient: @unchecked Sendable {
 
     private struct ActiveService {
         let channel: WatchChannel
-        let forward: CompanionProxyClient.PortForward
+        let forward: PortForwardCleanupCoordinator.TrackedForward
     }
 
     private static let forwardCleanupTimeout: TimeInterval = 2.0
+    private static let stopSessionCleanupTimeout: TimeInterval = 1.0
     private static let cleanupQueue = DispatchQueue(
         label: "sh.xtool.watch-cleanup",
         qos: .utility,
@@ -396,14 +188,21 @@ public final class WatchLockdownClient: @unchecked Sendable {
     private var channel: WatchChannel
     private var activeServices: [ActiveService] = []
     private var isCancelled = false
+    private var isClosed = false
     private var pairRecord: WatchPairRecord?
     private var sessionID: String?
-    private var lockdownForward: CompanionProxyClient.PortForward?
+    private var lockdownForward: PortForwardCleanupCoordinator.TrackedForward?
 
-    private var isClientCancelled: Bool {
+    private var inactiveError: (any Swift.Error)? {
         channelLock.lock()
         defer { channelLock.unlock() }
-        return isCancelled
+        if isCancelled {
+            return CancellationError()
+        }
+        if isClosed {
+            return Error.clientClosed
+        }
+        return nil
     }
 
     /// Cancels any active lockdown or service channel associated with this client.
@@ -422,8 +221,8 @@ public final class WatchLockdownClient: @unchecked Sendable {
     @discardableResult
     internal static func runBoundedCleanup(
         timeout: TimeInterval,
-        _ operation: @escaping @Sendable () -> Void
-    ) -> Bool {
+        _ operation: @escaping @Sendable () throws -> Void
+    ) -> ForwardCleanupResult {
         let deadline = DispatchTime.now() + max(0, timeout)
         return runBoundedCleanup(until: deadline, operation)
     }
@@ -431,25 +230,40 @@ public final class WatchLockdownClient: @unchecked Sendable {
     @discardableResult
     internal static func runBoundedCleanup(
         until deadline: DispatchTime,
-        _ operation: @escaping @Sendable () -> Void
-    ) -> Bool {
+        _ operation: @escaping @Sendable () throws -> Void
+    ) -> ForwardCleanupResult {
         let semaphore = DispatchSemaphore(value: 0)
+        let capturedError = LockIsolated<(any Swift.Error)?>(nil)
         cleanupQueue.async {
-            operation()
+            do {
+                try operation()
+            } catch {
+                capturedError.setValue(error)
+            }
             semaphore.signal()
         }
-        return semaphore.wait(timeout: deadline) == .success
+        guard semaphore.wait(timeout: deadline) == .success else {
+            return .pending
+        }
+        if let error = capturedError.value {
+            return .failed(error)
+        }
+        return .succeeded
     }
 
     @discardableResult
-    private func stopForwardingBounded(
-        _ remotePort: UInt16,
+    private func stopForwardsBounded(
+        _ forwards: [PortForwardCleanupCoordinator.TrackedForward],
         until deadline: DispatchTime? = nil
-    ) -> Bool {
+    ) -> ForwardCleanupResult {
         let companion = self.companion
         let targetDeadline = deadline ?? (DispatchTime.now() + Self.forwardCleanupTimeout)
-        return Self.runBoundedCleanup(until: targetDeadline) {
-            try? companion.stopForwardingServicePort(remotePort)
+        return companion.forwardCleanup.stopForwards(
+            forwards,
+            until: targetDeadline,
+            queue: Self.cleanupQueue
+        ) { port in
+            try companion.stopForwardingServicePort(port)
         }
     }
 
@@ -461,7 +275,7 @@ public final class WatchLockdownClient: @unchecked Sendable {
         companion: CompanionProxyClient,
         watchUDID: String,
         channel: WatchChannel,
-        lockdownForward: CompanionProxyClient.PortForward
+        lockdownForward: PortForwardCleanupCoordinator.TrackedForward
     ) {
         self.phoneDevice = phoneDevice
         self.companion = companion
@@ -478,13 +292,31 @@ public final class WatchLockdownClient: @unchecked Sendable {
         status: @escaping @Sendable (String) -> Void = { _ in }
     ) async throws -> WatchLockdownClient {
         let client = try await WatchAppInstaller.runBlockingIO {
-            let forward = try companion.startForwardingServicePort(Self.lockdownPort)
+            guard let generation = companion.forwardCleanup.beginForward(forPort: Self.lockdownPort) else {
+                throw Error.portForwardCleanupPending(Self.lockdownPort)
+            }
+            let forward: CompanionProxyClient.PortForward
+            do {
+                forward = try companion.startForwardingServicePort(Self.lockdownPort)
+            } catch {
+                companion.forwardCleanup.abortForward(forPort: Self.lockdownPort, generation: generation)
+                throw error
+            }
+            let tracked = PortForwardCleanupCoordinator.TrackedForward(
+                remotePort: forward.remotePort,
+                generation: generation,
+                keepAlive: forward
+            )
             let connection: Device.Connection
             do {
                 connection = try phoneDevice.connect(to: forward.localPort)
             } catch {
-                Self.runBoundedCleanup(timeout: Self.forwardCleanupTimeout) {
-                    try? companion.stopForwardingServicePort(Self.lockdownPort)
+                companion.forwardCleanup.stopForwards(
+                    [tracked],
+                    until: DispatchTime.now() + Self.forwardCleanupTimeout,
+                    queue: Self.cleanupQueue
+                ) { port in
+                    try companion.stopForwardingServicePort(port)
                 }
                 throw error
             }
@@ -493,7 +325,7 @@ public final class WatchLockdownClient: @unchecked Sendable {
                 companion: companion,
                 watchUDID: watchUDID,
                 channel: WatchChannel(connection: connection),
-                lockdownForward: forward
+                lockdownForward: tracked
             )
         }
 
@@ -505,44 +337,68 @@ public final class WatchLockdownClient: @unchecked Sendable {
             }
             return client
         } catch {
-            await WatchAppInstaller.runBlockingIOIgnoringError { client.close() }
+            await WatchAppInstaller.runBlockingIOIgnoringError { _ = client.close() }
             throw error
         }
     }
 
-    public func close() {
-        let remainingForwards: [CompanionProxyClient.PortForward]
+    /// Closes the lockdown session and stops all active forwards within a bounded cleanup deadline.
+    /// Any forwards whose stops have not completed before the deadline remain owned by the
+    /// background cleanup worker and are skipped if their remote port has since been reused.
+    @discardableResult
+    public func close() -> ForwardCleanupResult {
+        let lockdownChannel: WatchChannel
+        let wasCancelled: Bool
+        let remainingForwards: [PortForwardCleanupCoordinator.TrackedForward]
+        let sessionToStop: String?
+        let lockdownForwardToStop: PortForwardCleanupCoordinator.TrackedForward?
+
         do {
             channelLock.lock()
+            isClosed = true
+            wasCancelled = isCancelled
+            lockdownChannel = channel
             let services = activeServices
             activeServices.removeAll()
+            sessionToStop = sessionID
+            sessionID = nil
+            lockdownForwardToStop = lockdownForward
+            lockdownForward = nil
             channelLock.unlock()
             remainingForwards = services.map(\.forward)
         }
-        if let sessionID {
-            _ = try? request("StopSession", fields: ["SessionID": sessionID])
-            self.sessionID = nil
-        }
-        let lockdownForward = self.lockdownForward
-        self.lockdownForward = nil
 
-        let forwardsToStop = remainingForwards.reversed() + (lockdownForward.map { [$0] } ?? [])
         let cleanupDeadline = DispatchTime.now() + Self.forwardCleanupTimeout
-        for forward in forwardsToStop {
-            guard DispatchTime.now() < cleanupDeadline else { break }
-            if !stopForwardingBounded(forward.remotePort, until: cleanupDeadline) {
-                break
+        if !wasCancelled, let sessionToStop {
+            let stopSessionDeadline = min(
+                cleanupDeadline,
+                DispatchTime.now() + Self.stopSessionCleanupTimeout
+            )
+            let stopSessionResult = Self.runBoundedCleanup(until: stopSessionDeadline) {
+                try lockdownChannel.sendPlist([
+                    "Label": "xtool",
+                    "Request": "StopSession",
+                    "SessionID": sessionToStop,
+                ])
+                _ = try lockdownChannel.receivePlist()
+            }
+            if case .pending = stopSessionResult {
+                lockdownChannel.cancel()
             }
         }
+
+        let forwardsToStop = remainingForwards.reversed()
+            + (lockdownForwardToStop.map { [$0] } ?? [])
+        return stopForwardsBounded(forwardsToStop, until: cleanupDeadline)
     }
 
     public func startService(_ serviceName: String) throws -> WatchChannel {
-        if isClientCancelled {
-            throw CancellationError()
+        if let error = inactiveError {
+            throw error
         }
         let response = try request("StartService", fields: ["Service": serviceName])
-        if isClientCancelled {
-            throw CancellationError()
+        if let error = inactiveError {
+            throw error
         }
         guard let portNumber = response["Port"] as? Int,
               let remotePort = UInt16(exactly: portNumber) else {
@@ -550,23 +406,39 @@ public final class WatchLockdownClient: @unchecked Sendable {
         }
         let enableSSL = (response["EnableServiceSSL"] as? Bool) ?? false
 
-        let forward = try companion.startForwardingServicePort(remotePort)
+        guard let generation = companion.forwardCleanup.beginForward(forPort: remotePort) else {
+            throw Error.portForwardCleanupPending(remotePort)
+        }
+        let forward: CompanionProxyClient.PortForward
+        do {
+            forward = try companion.startForwardingServicePort(remotePort)
+        } catch {
+            companion.forwardCleanup.abortForward(forPort: remotePort, generation: generation)
+            throw error
+        }
+        let tracked = PortForwardCleanupCoordinator.TrackedForward(
+            remotePort: remotePort,
+            generation: generation,
+            keepAlive: forward
+        )
+
         var registeredChannel: WatchChannel?
         do {
-            if isClientCancelled {
-                throw CancellationError()
+            if let error = inactiveError {
+                throw error
             }
             let conn = try phoneDevice.connect(to: forward.localPort)
             let serviceChannel = WatchChannel(connection: conn)
             channelLock.lock()
             let cancelledNow = isCancelled
-            if !cancelledNow {
-                activeServices.append(ActiveService(channel: serviceChannel, forward: forward))
+            let closedNow = isClosed
+            if !cancelledNow && !closedNow {
+                activeServices.append(ActiveService(channel: serviceChannel, forward: tracked))
             }
             channelLock.unlock()
-            if cancelledNow {
+            if cancelledNow || closedNow {
                 serviceChannel.cancel()
-                throw CancellationError()
+                throw cancelledNow ? CancellationError() : Error.clientClosed
             }
             registeredChannel = serviceChannel
             if enableSSL, let pairRecord {
@@ -577,9 +449,9 @@ public final class WatchLockdownClient: @unchecked Sendable {
                     deviceCertificatePEM: pairRecord.deviceCertificate
                 )
             }
-            if isClientCancelled {
+            if let error = inactiveError {
                 serviceChannel.cancel()
-                throw CancellationError()
+                throw error
             }
             return serviceChannel
         } catch {
@@ -587,12 +459,14 @@ public final class WatchLockdownClient: @unchecked Sendable {
                 _ = detachService(registeredChannel)
             }
             registeredChannel = nil
-            stopForwardingBounded(remotePort)
+            stopForwardsBounded([tracked])
             throw error
         }
     }
 
-    private func detachService(_ serviceChannel: WatchChannel) -> CompanionProxyClient.PortForward? {
+    private func detachService(
+        _ serviceChannel: WatchChannel
+    ) -> PortForwardCleanupCoordinator.TrackedForward? {
         channelLock.lock()
         defer { channelLock.unlock() }
         guard let index = activeServices.firstIndex(where: { $0.channel === serviceChannel }) else {
@@ -601,34 +475,46 @@ public final class WatchLockdownClient: @unchecked Sendable {
         return activeServices.remove(at: index).forward
     }
 
-    /// Detaches `serviceChannel` from this client and stops its companion-proxy port forward.
-    public func releaseService(_ serviceChannel: WatchChannel) {
-        if let forward = detachService(serviceChannel) {
-            stopForwardingBounded(forward.remotePort)
+    /// Detaches `serviceChannel` from this client and starts bounded cleanup of its port forward.
+    @discardableResult
+    public func releaseService(_ serviceChannel: WatchChannel) -> ForwardCleanupResult {
+        guard let forward = detachService(serviceChannel) else {
+            return .succeeded
         }
+        return stopForwardsBounded([forward])
     }
 
-    /// Opens a Watch service for the scope of `body`, releasing both the service channel and
-    /// its port forward before returning or propagating any error from `body`.
+    /// Opens a Watch service for the scope of `body` and performs bounded cleanup of its channel
+    /// and port forward before returning or propagating any error from `body`.
+    /// Cleanup status (`.succeeded`, `.failed`, or `.pending`) is delivered to `onCleanup`
+    /// without replacing any error thrown by `body`.
     public func withService<T>(
         _ serviceName: String,
-        _ body: (WatchChannel) throws -> T
+        onCleanup: (ForwardCleanupResult) -> Void = { _ in },
+        body: (WatchChannel) throws -> T
     ) throws -> T {
-        var forwardToStop: CompanionProxyClient.PortForward?
-        defer {
-            if let forwardToStop {
-                stopForwardingBounded(forwardToStop.remotePort)
-            }
-        }
-        return try {
+        var forwardToStop: PortForwardCleanupCoordinator.TrackedForward?
+        let bodyResult: Result<T, any Swift.Error>
+        do {
             let serviceChannel = try startService(serviceName)
             defer {
                 forwardToStop = detachService(serviceChannel)
             }
-            return try body(serviceChannel)
-        }()
+            bodyResult = .success(try body(serviceChannel))
+        } catch {
+            bodyResult = .failure(error)
+        }
+        if let forwardToStop {
+            let cleanupResult = stopForwardsBounded([forwardToStop])
+            onCleanup(cleanupResult)
+        }
+        return try bodyResult.get()
     }
+}
 
+// MARK: - Lockdown session and pairing
+
+extension WatchLockdownClient {
     private func establishSession(
         pairTimeout: TimeInterval,
         status: @escaping @Sendable (String) -> Void
@@ -660,33 +546,55 @@ public final class WatchLockdownClient: @unchecked Sendable {
     }
 
     private func reconnectLockdown() throws {
-        if isClientCancelled {
-            throw CancellationError()
+        if let error = inactiveError {
+            throw error
         }
-        if let existing = lockdownForward {
+        let previousForward: PortForwardCleanupCoordinator.TrackedForward? = channelLock.withLock {
+            let existing = lockdownForward
             lockdownForward = nil
-            stopForwardingBounded(existing.remotePort)
+            return existing
+        }
+        if let previousForward {
+            _ = stopForwardsBounded([previousForward])
         }
 
-        let forward = try companion.startForwardingServicePort(Self.lockdownPort)
+        guard let generation = companion.forwardCleanup.beginForward(forPort: Self.lockdownPort) else {
+            throw Error.portForwardCleanupPending(Self.lockdownPort)
+        }
+        let forward: CompanionProxyClient.PortForward
+        do {
+            forward = try companion.startForwardingServicePort(Self.lockdownPort)
+        } catch {
+            companion.forwardCleanup.abortForward(forPort: Self.lockdownPort, generation: generation)
+            throw error
+        }
+        let tracked = PortForwardCleanupCoordinator.TrackedForward(
+            remotePort: forward.remotePort,
+            generation: generation,
+            keepAlive: forward
+        )
+
         let connection: Device.Connection
         do {
             connection = try phoneDevice.connect(to: forward.localPort)
         } catch {
-            stopForwardingBounded(Self.lockdownPort)
+            stopForwardsBounded([tracked])
             throw error
         }
         let newChannel = WatchChannel(connection: connection)
         channelLock.lock()
         let cancelledNow = isCancelled
-        self.channel = newChannel
-        channelLock.unlock()
-        if cancelledNow {
-            newChannel.cancel()
-            stopForwardingBounded(Self.lockdownPort)
-            throw CancellationError()
+        let closedNow = isClosed
+        if !cancelledNow && !closedNow {
+            self.channel = newChannel
+            self.lockdownForward = tracked
         }
-        lockdownForward = forward
+        channelLock.unlock()
+        if cancelledNow || closedNow {
+            newChannel.cancel()
+            stopForwardsBounded([tracked])
+            throw cancelledNow ? CancellationError() : Error.clientClosed
+        }
     }
 
     private func loadDeviceSummary() {
@@ -706,23 +614,26 @@ public final class WatchLockdownClient: @unchecked Sendable {
             return false
         }
 
-        guard let sessionID = response["SessionID"] as? String, !sessionID.isEmpty else {
+        guard let newSessionID = response["SessionID"] as? String, !newSessionID.isEmpty else {
             return false
         }
-        self.sessionID = sessionID
+        channelLock.withLock {
+            self.sessionID = newSessionID
+        }
         if (response["EnableSessionSSL"] as? Bool) == true {
             do {
-                try channel.enableTLS(
+                let lockdownChannel = channelLock.withLock { self.channel }
+                try lockdownChannel.enableTLS(
                     hostCertificatePEM: record.hostCertificate,
                     rootCertificatePEM: record.rootCertificate,
                     hostPrivateKeyPEM: record.hostPrivateKey,
                     deviceCertificatePEM: record.deviceCertificate
                 )
             } catch is CancellationError {
-                self.sessionID = nil
+                channelLock.withLock { self.sessionID = nil }
                 throw CancellationError()
             } catch {
-                self.sessionID = nil
+                channelLock.withLock { self.sessionID = nil }
                 if allowRetryOnTLSError {
                     return false
                 }
@@ -822,14 +733,19 @@ public final class WatchLockdownClient: @unchecked Sendable {
         var payload = fields
         payload["Label"] = "xtool"
         payload["Request"] = name
-        try channel.sendPlist(payload)
-        let response = try channel.receivePlist()
+        let lockdownChannel = channelLock.withLock { self.channel }
+        try lockdownChannel.sendPlist(payload)
+        let response = try lockdownChannel.receivePlist()
         if let error = response["Error"] as? String {
             throw Error.lockdownError(error)
         }
         return response
     }
+}
 
+// MARK: - Pairing certificates and storage
+
+extension WatchLockdownClient {
     internal struct GeneratedCerts {
         let rootCert: Data
         let rootKey: Data

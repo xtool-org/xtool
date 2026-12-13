@@ -322,38 +322,50 @@ public actor IntegratedInstaller {
             }
         )
         if installWatchApps {
-            do {
-                let watchOutcome = try await WatchAppInstaller.installEmbeddedWatchApps(
-                    in: appDir,
-                    phoneDevice: device,
-                    phoneLockdown: lockdownClient,
-                    status: { stage in
-                        self.queueUpdateTask {
-                            $0.updateStageIgnoringCancellation(to: stage)
-                        }
-                    },
-                    progress: { progress in
-                        self.queueUpdateTask {
-                            $0.updateProgressIgnoringCancellation(to: progress)
-                        }
-                    }
-                )
-                await self.flushQueuedUpdates()
-                if watchOutcome == .noPairedWatch {
-                    try await self.updateStage(
-                        to: "No paired Apple Watch detected; skipping direct watch install.",
-                        initialProgress: nil
-                    )
-                }
-            } catch is CancellationError {
-                await self.flushQueuedUpdates()
-                throw CancellationError()
-            } catch {
-                await self.flushQueuedUpdates()
-                throw WatchInstallError(underlyingError: error)
-            }
+            try await installEmbeddedWatchApps(
+                in: appDir,
+                phoneDevice: device,
+                phoneLockdown: lockdownClient
+            )
         }
         return bundleID
+    }
+
+    private func installEmbeddedWatchApps(
+        in appDir: URL,
+        phoneDevice: Device,
+        phoneLockdown: LockdownClient
+    ) async throws {
+        do {
+            let watchOutcome = try await WatchAppInstaller.installEmbeddedWatchApps(
+                in: appDir,
+                phoneDevice: phoneDevice,
+                phoneLockdown: phoneLockdown,
+                status: { stage in
+                    self.queueUpdateTask {
+                        $0.updateStageIgnoringCancellation(to: stage)
+                    }
+                },
+                progress: { progress in
+                    self.queueUpdateTask {
+                        $0.updateProgressIgnoringCancellation(to: progress)
+                    }
+                }
+            )
+            await self.flushQueuedUpdates()
+            if watchOutcome == .noPairedWatch {
+                try await self.updateStage(
+                    to: "No paired Apple Watch detected; skipping direct watch install.",
+                    initialProgress: nil
+                )
+            }
+        } catch is CancellationError {
+            await self.flushQueuedUpdates()
+            throw CancellationError()
+        } catch {
+            await self.flushQueuedUpdates()
+            throw WatchInstallError(underlyingError: error)
+        }
     }
 
     public struct WatchInstallError: LocalizedError, CustomStringConvertible, Sendable {

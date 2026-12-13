@@ -105,7 +105,7 @@ public enum WatchAppInstaller {
             installError = error
         }
 
-        await runBlockingIOIgnoringError { watchLockdown.close() }
+        await runBlockingIOIgnoringError { _ = watchLockdown.close() }
         if let installError {
             throw installError
         }
@@ -129,23 +129,34 @@ public enum WatchAppInstaller {
             do {
                 try await runBlockingIO {
                     try watchLockdown.withService(
-                        StreamingZipConduitClient.serviceIdentifier
-                    ) { serviceChannel in
-                        if cancelled.value {
-                            serviceChannel.cancel()
-                            throw CancellationError()
-                        }
-                        let conduit = StreamingZipConduitClient(channel: serviceChannel)
-                        try conduit.install(
-                            appAt: watchApp,
-                            developer: true,
-                            isCancelled: { cancelled.value },
-                            progress: { stage, value in
-                                status("Watch: \(stage)")
-                                progress(value)
+                        StreamingZipConduitClient.serviceIdentifier,
+                        onCleanup: { cleanupResult in
+                            switch cleanupResult {
+                            case .succeeded:
+                                break
+                            case .failed(let error):
+                                status("Warning: Watch service cleanup failed: \(error.localizedDescription)")
+                            case .pending:
+                                status("Warning: Watch service cleanup timed out; continuing while stop completes.")
                             }
-                        )
-                    }
+                        },
+                        body: { serviceChannel in
+                            if cancelled.value {
+                                serviceChannel.cancel()
+                                throw CancellationError()
+                            }
+                            let conduit = StreamingZipConduitClient(channel: serviceChannel)
+                            try conduit.install(
+                                appAt: watchApp,
+                                developer: true,
+                                isCancelled: { cancelled.value },
+                                progress: { stage, value in
+                                    status("Watch: \(stage)")
+                                    progress(value)
+                                }
+                            )
+                        }
+                    )
                 }
                 return
             } catch let conduitError as StreamingZipConduitClient.Error
