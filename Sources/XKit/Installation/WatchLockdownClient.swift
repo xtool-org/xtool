@@ -4,6 +4,14 @@ import Foundation
 import SwiftyMobileDevice
 import XUtils
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+
 /// A raw or TLS-upgraded connection over a forwarded Apple Watch port.
 public final class WatchChannel: @unchecked Sendable {
     public enum Error: LocalizedError, CustomStringConvertible, Sendable {
@@ -88,6 +96,35 @@ public final class WatchChannel: @unchecked Sendable {
 
         let fileHandle = try connection.fileHandle()
         let fd = fileHandle.fileDescriptor
+        let handle = try Self.createTLSHandle(
+            fd: fd,
+            hostCertificatePEM: hostCertificatePEM,
+            rootCertificatePEM: rootCertificatePEM,
+            hostPrivateKeyPEM: hostPrivateKeyPEM,
+            deviceCertificatePEM: deviceCertificatePEM,
+            cancelToken: cancelToken,
+            isCancelled: { self.currentTLSState().cancelled }
+        )
+
+        tlsLock.lock()
+        self.tls = handle
+        let cancelledNow = isCancelled
+        tlsLock.unlock()
+        if cancelledNow {
+            xtl_tls_cancel(handle)
+            throw CancellationError()
+        }
+    }
+
+    internal static func createTLSHandle(
+        fd: Int32,
+        hostCertificatePEM: Data,
+        rootCertificatePEM: Data?,
+        hostPrivateKeyPEM: Data,
+        deviceCertificatePEM: Data,
+        cancelToken: xtl_tls_cancel_token_t? = nil,
+        isCancelled: () -> Bool = { false }
+    ) throws -> xtl_tls_t {
         var errBuf = [CChar](repeating: 0, count: 256)
 
         let handle: xtl_tls_t? = hostCertificatePEM.withUnsafeBytes { hostCertBuf in
@@ -130,7 +167,7 @@ public final class WatchChannel: @unchecked Sendable {
         }
 
         guard let handle else {
-            if currentTLSState().cancelled {
+            if isCancelled() {
                 throw CancellationError()
             }
             let message = errBuf.withUnsafeBufferPointer { ptr -> String in
@@ -139,15 +176,7 @@ public final class WatchChannel: @unchecked Sendable {
             }
             throw Error.tlsHandshakeFailed(message)
         }
-
-        tlsLock.lock()
-        self.tls = handle
-        let cancelledNow = isCancelled
-        tlsLock.unlock()
-        if cancelledNow {
-            xtl_tls_cancel(handle)
-            throw CancellationError()
-        }
+        return handle
     }
 
     private static let rawReceiveTimeout: Duration = .seconds(30)
@@ -348,16 +377,28 @@ public final class WatchLockdownClient: @unchecked Sendable {
         }
     }
 
+    private struct ActiveService {
+        let channel: WatchChannel
+        let forward: CompanionProxyClient.PortForward
+    }
+
+    private static let forwardCleanupTimeout: TimeInterval = 2.0
+    private static let cleanupQueue = DispatchQueue(
+        label: "sh.xtool.watch-cleanup",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
     private let phoneDevice: Device
     private let companion: CompanionProxyClient
     public let watchUDID: String
     private let channelLock = NSLock()
     private var channel: WatchChannel
-    private var activeServiceChannel: WatchChannel?
+    private var activeServices: [ActiveService] = []
     private var isCancelled = false
     private var pairRecord: WatchPairRecord?
     private var sessionID: String?
-    private var portForwards: [CompanionProxyClient.PortForward] = []
+    private var lockdownForward: CompanionProxyClient.PortForward?
 
     private var isClientCancelled: Bool {
         channelLock.lock()
@@ -370,10 +411,46 @@ public final class WatchLockdownClient: @unchecked Sendable {
         channelLock.lock()
         isCancelled = true
         let lockdownChannel = channel
-        let serviceChannel = activeServiceChannel
+        let serviceChannels = activeServices.map(\.channel)
         channelLock.unlock()
         lockdownChannel.cancel()
-        serviceChannel?.cancel()
+        for serviceChannel in serviceChannels {
+            serviceChannel.cancel()
+        }
+    }
+
+    @discardableResult
+    internal static func runBoundedCleanup(
+        timeout: TimeInterval,
+        _ operation: @escaping @Sendable () -> Void
+    ) -> Bool {
+        let deadline = DispatchTime.now() + max(0, timeout)
+        return runBoundedCleanup(until: deadline, operation)
+    }
+
+    @discardableResult
+    internal static func runBoundedCleanup(
+        until deadline: DispatchTime,
+        _ operation: @escaping @Sendable () -> Void
+    ) -> Bool {
+        let semaphore = DispatchSemaphore(value: 0)
+        cleanupQueue.async {
+            operation()
+            semaphore.signal()
+        }
+        return semaphore.wait(timeout: deadline) == .success
+    }
+
+    @discardableResult
+    private func stopForwardingBounded(
+        _ remotePort: UInt16,
+        until deadline: DispatchTime? = nil
+    ) -> Bool {
+        let companion = self.companion
+        let targetDeadline = deadline ?? (DispatchTime.now() + Self.forwardCleanupTimeout)
+        return Self.runBoundedCleanup(until: targetDeadline) {
+            try? companion.stopForwardingServicePort(remotePort)
+        }
     }
 
     public private(set) var displayName: String?
@@ -390,7 +467,7 @@ public final class WatchLockdownClient: @unchecked Sendable {
         self.companion = companion
         self.watchUDID = watchUDID
         self.channel = channel
-        self.portForwards = [lockdownForward]
+        self.lockdownForward = lockdownForward
     }
 
     public static func connect(
@@ -406,7 +483,9 @@ public final class WatchLockdownClient: @unchecked Sendable {
             do {
                 connection = try phoneDevice.connect(to: forward.localPort)
             } catch {
-                try? companion.stopForwardingServicePort(Self.lockdownPort)
+                Self.runBoundedCleanup(timeout: Self.forwardCleanupTimeout) {
+                    try? companion.stopForwardingServicePort(Self.lockdownPort)
+                }
                 throw error
             }
             return WatchLockdownClient(
@@ -432,17 +511,29 @@ public final class WatchLockdownClient: @unchecked Sendable {
     }
 
     public func close() {
-        channelLock.lock()
-        activeServiceChannel = nil
-        channelLock.unlock()
+        let remainingForwards: [CompanionProxyClient.PortForward]
+        do {
+            channelLock.lock()
+            let services = activeServices
+            activeServices.removeAll()
+            channelLock.unlock()
+            remainingForwards = services.map(\.forward)
+        }
         if let sessionID {
             _ = try? request("StopSession", fields: ["SessionID": sessionID])
             self.sessionID = nil
         }
-        for forward in portForwards.reversed() {
-            try? companion.stopForwardingServicePort(forward.remotePort)
+        let lockdownForward = self.lockdownForward
+        self.lockdownForward = nil
+
+        let forwardsToStop = remainingForwards.reversed() + (lockdownForward.map { [$0] } ?? [])
+        let cleanupDeadline = DispatchTime.now() + Self.forwardCleanupTimeout
+        for forward in forwardsToStop {
+            guard DispatchTime.now() < cleanupDeadline else { break }
+            if !stopForwardingBounded(forward.remotePort, until: cleanupDeadline) {
+                break
+            }
         }
-        portForwards.removeAll()
     }
 
     public func startService(_ serviceName: String) throws -> WatchChannel {
@@ -460,6 +551,7 @@ public final class WatchLockdownClient: @unchecked Sendable {
         let enableSSL = (response["EnableServiceSSL"] as? Bool) ?? false
 
         let forward = try companion.startForwardingServicePort(remotePort)
+        var registeredChannel: WatchChannel?
         do {
             if isClientCancelled {
                 throw CancellationError()
@@ -467,13 +559,16 @@ public final class WatchLockdownClient: @unchecked Sendable {
             let conn = try phoneDevice.connect(to: forward.localPort)
             let serviceChannel = WatchChannel(connection: conn)
             channelLock.lock()
-            activeServiceChannel = serviceChannel
             let cancelledNow = isCancelled
+            if !cancelledNow {
+                activeServices.append(ActiveService(channel: serviceChannel, forward: forward))
+            }
             channelLock.unlock()
             if cancelledNow {
                 serviceChannel.cancel()
                 throw CancellationError()
             }
+            registeredChannel = serviceChannel
             if enableSSL, let pairRecord {
                 try serviceChannel.enableTLS(
                     hostCertificatePEM: pairRecord.hostCertificate,
@@ -486,15 +581,52 @@ public final class WatchLockdownClient: @unchecked Sendable {
                 serviceChannel.cancel()
                 throw CancellationError()
             }
-            portForwards.append(forward)
             return serviceChannel
         } catch {
-            channelLock.lock()
-            activeServiceChannel = nil
-            channelLock.unlock()
-            try? companion.stopForwardingServicePort(remotePort)
+            if let registeredChannel {
+                _ = detachService(registeredChannel)
+            }
+            registeredChannel = nil
+            stopForwardingBounded(remotePort)
             throw error
         }
+    }
+
+    private func detachService(_ serviceChannel: WatchChannel) -> CompanionProxyClient.PortForward? {
+        channelLock.lock()
+        defer { channelLock.unlock() }
+        guard let index = activeServices.firstIndex(where: { $0.channel === serviceChannel }) else {
+            return nil
+        }
+        return activeServices.remove(at: index).forward
+    }
+
+    /// Detaches `serviceChannel` from this client and stops its companion-proxy port forward.
+    public func releaseService(_ serviceChannel: WatchChannel) {
+        if let forward = detachService(serviceChannel) {
+            stopForwardingBounded(forward.remotePort)
+        }
+    }
+
+    /// Opens a Watch service for the scope of `body`, releasing both the service channel and
+    /// its port forward before returning or propagating any error from `body`.
+    public func withService<T>(
+        _ serviceName: String,
+        _ body: (WatchChannel) throws -> T
+    ) throws -> T {
+        var forwardToStop: CompanionProxyClient.PortForward?
+        defer {
+            if let forwardToStop {
+                stopForwardingBounded(forwardToStop.remotePort)
+            }
+        }
+        return try {
+            let serviceChannel = try startService(serviceName)
+            defer {
+                forwardToStop = detachService(serviceChannel)
+            }
+            return try body(serviceChannel)
+        }()
     }
 
     private func establishSession(
@@ -531,17 +663,17 @@ public final class WatchLockdownClient: @unchecked Sendable {
         if isClientCancelled {
             throw CancellationError()
         }
-        for forward in portForwards where forward.remotePort == Self.lockdownPort {
-            try? companion.stopForwardingServicePort(forward.remotePort)
+        if let existing = lockdownForward {
+            lockdownForward = nil
+            stopForwardingBounded(existing.remotePort)
         }
-        portForwards.removeAll { $0.remotePort == Self.lockdownPort }
 
         let forward = try companion.startForwardingServicePort(Self.lockdownPort)
         let connection: Device.Connection
         do {
             connection = try phoneDevice.connect(to: forward.localPort)
         } catch {
-            try? companion.stopForwardingServicePort(Self.lockdownPort)
+            stopForwardingBounded(Self.lockdownPort)
             throw error
         }
         let newChannel = WatchChannel(connection: connection)
@@ -551,10 +683,10 @@ public final class WatchLockdownClient: @unchecked Sendable {
         channelLock.unlock()
         if cancelledNow {
             newChannel.cancel()
-            try? companion.stopForwardingServicePort(Self.lockdownPort)
+            stopForwardingBounded(Self.lockdownPort)
             throw CancellationError()
         }
-        portForwards.append(forward)
+        lockdownForward = forward
     }
 
     private func loadDeviceSummary() {
@@ -698,7 +830,7 @@ public final class WatchLockdownClient: @unchecked Sendable {
         return response
     }
 
-    private struct GeneratedCerts {
+    internal struct GeneratedCerts {
         let rootCert: Data
         let rootKey: Data
         let hostCert: Data
@@ -706,7 +838,7 @@ public final class WatchLockdownClient: @unchecked Sendable {
         let deviceCert: Data
     }
 
-    private static func generatePairCertificates(devicePublicKeyPEM: Data) throws -> GeneratedCerts {
+    internal static func generatePairCertificates(devicePublicKeyPEM: Data) throws -> GeneratedCerts {
         var raw = xtl_pair_certs_t()
         var errBuf = [CChar](repeating: 0, count: 256)
         let status = devicePublicKeyPEM.withUnsafeBytes { buf in
@@ -759,23 +891,86 @@ public final class WatchLockdownClient: @unchecked Sendable {
         return nil
     }
 
+    internal static func writePrivateFileAtomically(_ data: Data, to url: URL) throws {
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+
+        var tempURL: URL?
+        var fileDescriptor: FileDescriptor?
+        for _ in 0..<16 {
+            let candidate = dir.appendingPathComponent(
+                ".\(url.lastPathComponent).tmp-\(UUID().uuidString)"
+            )
+            do {
+                fileDescriptor = try FileDescriptor.open(
+                    FilePath(candidate.path),
+                    .writeOnly,
+                    options: [.create, .exclusiveCreate, .noFollow],
+                    permissions: [.ownerReadWrite]
+                )
+                tempURL = candidate
+                break
+            } catch let error as Errno where error == .fileExists {
+                continue
+            }
+        }
+        guard let tempURL, let fd = fileDescriptor else {
+            throw Errno.fileExists
+        }
+
+        var closed = false
+        var renamed = false
+        defer {
+            if !closed {
+                try? fd.close()
+            }
+            if !renamed {
+                _ = unlink(tempURL.path)
+            }
+        }
+
+        var chmodResult: Int32
+        repeat {
+            chmodResult = fchmod(fd.rawValue, mode_t(0o600))
+        } while chmodResult < 0 && errno == EINTR
+        guard chmodResult == 0 else {
+            throw Errno(rawValue: errno)
+        }
+
+        _ = try fd.writeAll(data)
+
+        var syncResult: Int32
+        repeat {
+            syncResult = fsync(fd.rawValue)
+        } while syncResult < 0 && errno == EINTR
+        guard syncResult == 0 else {
+            throw Errno(rawValue: errno)
+        }
+
+        closed = true
+        try fd.close()
+
+        guard rename(tempURL.path, url.path) == 0 else {
+            throw Errno(rawValue: errno)
+        }
+        renamed = true
+    }
+
     private static func savePairRecord(
         _ record: WatchPairRecord,
         forWatchUDID udid: String,
         status: @Sendable (String) -> Void
     ) {
         let url = pairRecordURL(forWatchUDID: udid)
-        let dir = url.deletingLastPathComponent()
         do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: url.path) {
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            }
             let encoder = PropertyListEncoder()
             encoder.outputFormat = .xml
             let data = try encoder.encode(record)
-            try data.write(to: url, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            try Self.writePrivateFileAtomically(data, to: url)
         } catch {
             status("Warning: could not cache Watch pairing record at \(url.path): \(error.localizedDescription)")
         }

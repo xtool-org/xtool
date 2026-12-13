@@ -2,10 +2,13 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
 
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
@@ -33,9 +36,193 @@ struct xtl_tls {
     int fd;
     int saved_fd_flags;
     int restore_fd_flags;
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+    int saved_nosigpipe;
+    int restore_nosigpipe;
+#endif
     atomic_int cancelled;
     xtl_tls_cancel_token_t cancel_token;
 };
+
+typedef struct {
+    int fd;
+    int eof;
+} xtl_sock_bio_state_t;
+
+static int xtl_sock_bio_create(BIO *bio) {
+    xtl_sock_bio_state_t *st = calloc(1, sizeof(*st));
+    if (!st) {
+        return 0;
+    }
+    st->fd = -1;
+    BIO_set_data(bio, st);
+    BIO_set_init(bio, 0);
+    BIO_set_shutdown(bio, BIO_NOCLOSE);
+    BIO_set_flags(bio, 0);
+    return 1;
+}
+
+static int xtl_sock_bio_destroy(BIO *bio) {
+    if (!bio) {
+        return 0;
+    }
+    xtl_sock_bio_state_t *st = BIO_get_data(bio);
+    free(st);
+    BIO_set_data(bio, NULL);
+    BIO_set_init(bio, 0);
+    return 1;
+}
+
+static int xtl_sock_bio_read(BIO *bio, char *out, int outl) {
+    if (!out || outl <= 0) {
+        return 0;
+    }
+    xtl_sock_bio_state_t *st = BIO_get_data(bio);
+    if (!st || st->fd < 0) {
+        return -1;
+    }
+    errno = 0;
+    ssize_t ret = recv(st->fd, out, (size_t)outl, 0);
+    int saved_errno = errno;
+    BIO_clear_retry_flags(bio);
+    if (ret < 0) {
+        errno = saved_errno;
+        if (BIO_sock_should_retry((int)ret)) {
+            BIO_set_retry_read(bio);
+        }
+        errno = saved_errno;
+        return -1;
+    }
+    if (ret == 0) {
+        st->eof = 1;
+    }
+    return (int)ret;
+}
+
+static int xtl_sock_bio_write(BIO *bio, const char *in, int inl) {
+    if (!in || inl <= 0) {
+        return 0;
+    }
+    xtl_sock_bio_state_t *st = BIO_get_data(bio);
+    if (!st || st->fd < 0) {
+        return -1;
+    }
+    errno = 0;
+#ifdef MSG_NOSIGNAL
+    int flags = MSG_NOSIGNAL;
+#else
+    int flags = 0;
+#endif
+    ssize_t ret = send(st->fd, in, (size_t)inl, flags);
+    int saved_errno = errno;
+    BIO_clear_retry_flags(bio);
+    if (ret < 0) {
+        errno = saved_errno;
+        if (BIO_sock_should_retry((int)ret)) {
+            BIO_set_retry_write(bio);
+        }
+        errno = saved_errno;
+        return -1;
+    }
+    return (int)ret;
+}
+
+static long xtl_sock_bio_ctrl(BIO *bio, int cmd, long num, void *ptr) {
+    xtl_sock_bio_state_t *st = BIO_get_data(bio);
+    switch (cmd) {
+    case BIO_C_SET_FD:
+        if (!st || !ptr) {
+            return 0;
+        }
+        st->fd = *(int *)ptr;
+        st->eof = 0;
+        BIO_set_shutdown(bio, (int)num);
+        BIO_set_init(bio, 1);
+        return 1;
+    case BIO_C_GET_FD:
+        if (!BIO_get_init(bio) || !st) {
+            return -1;
+        }
+        if (ptr) {
+            *(int *)ptr = st->fd;
+        }
+        return st->fd;
+    case BIO_CTRL_GET_CLOSE:
+        return BIO_get_shutdown(bio);
+    case BIO_CTRL_SET_CLOSE:
+        BIO_set_shutdown(bio, (int)num);
+        return 1;
+    case BIO_CTRL_EOF:
+        return st ? st->eof : 0;
+    case BIO_CTRL_DUP:
+    case BIO_CTRL_FLUSH:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static pthread_once_t xtl_sock_bio_once = PTHREAD_ONCE_INIT;
+static BIO_METHOD *xtl_sock_bio_method = NULL;
+
+static void init_sock_bio_method(void) {
+    int type = BIO_get_new_index();
+    if (type < 0) {
+        return;
+    }
+    BIO_METHOD *method = BIO_meth_new(
+        type | BIO_TYPE_SOURCE_SINK | BIO_TYPE_DESCRIPTOR,
+        "xtl_nosigpipe_socket"
+    );
+    if (!method) {
+        return;
+    }
+    if (BIO_meth_set_write(method, xtl_sock_bio_write) != 1
+        || BIO_meth_set_read(method, xtl_sock_bio_read) != 1
+        || BIO_meth_set_ctrl(method, xtl_sock_bio_ctrl) != 1
+        || BIO_meth_set_create(method, xtl_sock_bio_create) != 1
+        || BIO_meth_set_destroy(method, xtl_sock_bio_destroy) != 1) {
+        BIO_meth_free(method);
+        return;
+    }
+    xtl_sock_bio_method = method;
+}
+
+static BIO *create_nosigpipe_socket_bio(int fd) {
+    (void)pthread_once(&xtl_sock_bio_once, init_sock_bio_method);
+    if (!xtl_sock_bio_method) {
+        return NULL;
+    }
+    BIO *bio = BIO_new(xtl_sock_bio_method);
+    if (!bio) {
+        return NULL;
+    }
+    if (BIO_set_fd(bio, fd, BIO_NOCLOSE) != 1) {
+        BIO_free(bio);
+        return NULL;
+    }
+    return bio;
+}
+
+static void restore_socket_options(
+    int fd,
+    int restore_fd_flags,
+    int saved_fd_flags
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+    ,
+    int restore_nosigpipe,
+    int saved_nosigpipe
+#endif
+) {
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+    if (restore_nosigpipe) {
+        (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &saved_nosigpipe, sizeof(saved_nosigpipe));
+    }
+#endif
+    if (restore_fd_flags) {
+        (void)fcntl(fd, F_SETFL, saved_fd_flags);
+    }
+}
 
 xtl_tls_cancel_token_t xtl_tls_cancel_token_create(void) {
     xtl_tls_cancel_token_t token = calloc(1, sizeof(struct xtl_tls_cancel_token));
@@ -235,11 +422,33 @@ xtl_tls_t xtl_tls_create(
         restore_fd_flags = 1;
     }
 
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+    int saved_nosigpipe = 0;
+    int restore_nosigpipe = 0;
+    socklen_t nosigpipe_len = sizeof(saved_nosigpipe);
+    if (getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &saved_nosigpipe, &nosigpipe_len) < 0) {
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags, 0, 0);
+        set_openssl_error(err_buf, err_buf_len, "Failed to inspect SO_NOSIGPIPE on socket");
+        return NULL;
+    }
+    if (saved_nosigpipe == 0) {
+        int one = 1;
+        if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) < 0) {
+            restore_socket_options(fd, restore_fd_flags, saved_fd_flags, 0, 0);
+            set_openssl_error(err_buf, err_buf_len, "Failed to enable SO_NOSIGPIPE on socket");
+            return NULL;
+        }
+        restore_nosigpipe = 1;
+    }
+#endif
+
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) {
-        if (restore_fd_flags) {
-            (void)fcntl(fd, F_SETFL, saved_fd_flags);
-        }
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags, restore_nosigpipe, saved_nosigpipe);
+#else
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags);
+#endif
         set_openssl_error(err_buf, err_buf_len, "SSL_CTX_new failed");
         return NULL;
     }
@@ -253,9 +462,11 @@ xtl_tls_t xtl_tls_create(
         set_openssl_error(err_buf, err_buf_len, "Failed to load host certificate");
         X509_free(host_cert);
         SSL_CTX_free(ctx);
-        if (restore_fd_flags) {
-            (void)fcntl(fd, F_SETFL, saved_fd_flags);
-        }
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags, restore_nosigpipe, saved_nosigpipe);
+#else
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags);
+#endif
         return NULL;
     }
     X509_free(host_cert);
@@ -274,9 +485,11 @@ xtl_tls_t xtl_tls_create(
         set_openssl_error(err_buf, err_buf_len, "Failed to load host private key");
         EVP_PKEY_free(host_key);
         SSL_CTX_free(ctx);
-        if (restore_fd_flags) {
-            (void)fcntl(fd, F_SETFL, saved_fd_flags);
-        }
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags, restore_nosigpipe, saved_nosigpipe);
+#else
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags);
+#endif
         return NULL;
     }
     EVP_PKEY_free(host_key);
@@ -285,36 +498,45 @@ xtl_tls_t xtl_tls_create(
     if (!ssl) {
         set_openssl_error(err_buf, err_buf_len, "SSL_new failed");
         SSL_CTX_free(ctx);
-        if (restore_fd_flags) {
-            (void)fcntl(fd, F_SETFL, saved_fd_flags);
-        }
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags, restore_nosigpipe, saved_nosigpipe);
+#else
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags);
+#endif
         return NULL;
     }
 
-    if (SSL_set_fd(ssl, fd) != 1) {
-        set_openssl_error(err_buf, err_buf_len, "SSL_set_fd failed");
+    BIO *bio = create_nosigpipe_socket_bio(fd);
+    if (!bio) {
+        set_openssl_error(err_buf, err_buf_len, "Failed to create TLS socket BIO");
         SSL_free(ssl);
         SSL_CTX_free(ctx);
-        if (restore_fd_flags) {
-            (void)fcntl(fd, F_SETFL, saved_fd_flags);
-        }
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags, restore_nosigpipe, saved_nosigpipe);
+#else
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags);
+#endif
         return NULL;
     }
+    SSL_set_bio(ssl, bio, bio);
 
     while (1) {
         if (is_cancelled_any(cancel_flag, NULL)) {
             set_openssl_error(err_buf, err_buf_len, "TLS handshake cancelled");
             SSL_free(ssl);
             SSL_CTX_free(ctx);
-            if (restore_fd_flags) {
-                (void)fcntl(fd, F_SETFL, saved_fd_flags);
-            }
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+            restore_socket_options(fd, restore_fd_flags, saved_fd_flags, restore_nosigpipe, saved_nosigpipe);
+#else
+            restore_socket_options(fd, restore_fd_flags, saved_fd_flags);
+#endif
             return NULL;
         }
         int ret = SSL_connect(ssl);
         if (ret == 1) {
             break;
         }
+        int saved_errno = errno;
         int err = SSL_get_error(ssl, ret);
         if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
             if (wait_for_ssl_io(fd, err, 30000, cancel_flag, NULL) == 0) {
@@ -327,14 +549,18 @@ xtl_tls_t xtl_tls_create(
                     ? "TLS handshake cancelled"
                     : "SSL_connect timed out"
             );
+        } else if (err == SSL_ERROR_SYSCALL && (saved_errno == EPIPE || saved_errno == ECONNRESET)) {
+            set_openssl_error(err_buf, err_buf_len, "SSL_connect failed: peer closed connection");
         } else {
             set_openssl_error(err_buf, err_buf_len, "SSL_connect failed");
         }
         SSL_free(ssl);
         SSL_CTX_free(ctx);
-        if (restore_fd_flags) {
-            (void)fcntl(fd, F_SETFL, saved_fd_flags);
-        }
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags, restore_nosigpipe, saved_nosigpipe);
+#else
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags);
+#endif
         return NULL;
     }
 
@@ -349,9 +575,11 @@ xtl_tls_t xtl_tls_create(
         SSL_shutdown(ssl);
         SSL_free(ssl);
         SSL_CTX_free(ctx);
-        if (restore_fd_flags) {
-            (void)fcntl(fd, F_SETFL, saved_fd_flags);
-        }
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags, restore_nosigpipe, saved_nosigpipe);
+#else
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags);
+#endif
         return NULL;
     }
 
@@ -360,9 +588,11 @@ xtl_tls_t xtl_tls_create(
         SSL_shutdown(ssl);
         SSL_free(ssl);
         SSL_CTX_free(ctx);
-        if (restore_fd_flags) {
-            (void)fcntl(fd, F_SETFL, saved_fd_flags);
-        }
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags, restore_nosigpipe, saved_nosigpipe);
+#else
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags);
+#endif
         set_openssl_error(err_buf, err_buf_len, "Out of memory");
         return NULL;
     }
@@ -371,6 +601,10 @@ xtl_tls_t xtl_tls_create(
     handle->fd = fd;
     handle->saved_fd_flags = saved_fd_flags;
     handle->restore_fd_flags = restore_fd_flags;
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+    handle->saved_nosigpipe = saved_nosigpipe;
+    handle->restore_nosigpipe = restore_nosigpipe;
+#endif
     atomic_init(&handle->cancelled, 0);
     handle->cancel_token = cancel_token;
     return handle;
@@ -445,9 +679,17 @@ void xtl_tls_free(xtl_tls_t tls) {
     if (tls->ctx) {
         SSL_CTX_free(tls->ctx);
     }
-    if (tls->restore_fd_flags) {
-        (void)fcntl(tls->fd, F_SETFL, tls->saved_fd_flags);
-    }
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+    restore_socket_options(
+        tls->fd,
+        tls->restore_fd_flags,
+        tls->saved_fd_flags,
+        tls->restore_nosigpipe,
+        tls->saved_nosigpipe
+    );
+#else
+    restore_socket_options(tls->fd, tls->restore_fd_flags, tls->saved_fd_flags);
+#endif
     free(tls);
 }
 
