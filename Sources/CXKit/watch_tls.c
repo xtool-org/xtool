@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <time.h>
 
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
@@ -666,6 +667,120 @@ int xtl_tls_read_exact(xtl_tls_t tls, void *buf, size_t len) {
         }
     }
     return 0;
+}
+
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+int xtl_fd_write_all(
+    int fd,
+    const void *data,
+    size_t len,
+    int timeout_ms,
+    xtl_tls_cancel_token_t cancel_token
+) {
+    if (len == 0) {
+        return 0;
+    }
+    const atomic_int *cancel_flag = cancel_token ? &cancel_token->cancelled : NULL;
+    if (is_cancelled_any(cancel_flag, NULL)) {
+        return -2;
+    }
+
+    int saved_fd_flags = fcntl(fd, F_GETFL, 0);
+    if (saved_fd_flags < 0) {
+        return -1;
+    }
+    int restore_fd_flags = 0;
+    if ((saved_fd_flags & O_NONBLOCK) == 0) {
+        if (fcntl(fd, F_SETFL, saved_fd_flags | O_NONBLOCK) < 0) {
+            return -1;
+        }
+        restore_fd_flags = 1;
+    }
+
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+    int saved_nosigpipe = 0;
+    int restore_nosigpipe = 0;
+    socklen_t nosigpipe_len = sizeof(saved_nosigpipe);
+    if (getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &saved_nosigpipe, &nosigpipe_len) < 0) {
+        restore_socket_options(fd, restore_fd_flags, saved_fd_flags, 0, 0);
+        return -1;
+    }
+    if (saved_nosigpipe == 0) {
+        int one = 1;
+        if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) < 0) {
+            restore_socket_options(fd, restore_fd_flags, saved_fd_flags, 0, 0);
+            return -1;
+        }
+        restore_nosigpipe = 1;
+    }
+#endif
+
+    const unsigned char *ptr = (const unsigned char *)data;
+    size_t remaining = len;
+    int result = 0;
+    const int64_t budget_ms = timeout_ms > 0 ? (int64_t)timeout_ms : 1;
+    int64_t deadline_ms = monotonic_ms() + budget_ms;
+    const int slice_ms = 250;
+#ifdef MSG_NOSIGNAL
+    int send_flags = MSG_NOSIGNAL;
+#else
+    int send_flags = 0;
+#endif
+
+    while (remaining > 0) {
+        if (is_cancelled_any(cancel_flag, NULL)) {
+            result = -2;
+            break;
+        }
+        ssize_t n = send(fd, ptr, remaining, send_flags);
+        if (n > 0) {
+            ptr += (size_t)n;
+            remaining -= (size_t)n;
+            deadline_ms = monotonic_ms() + budget_ms;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int64_t now_ms = monotonic_ms();
+            if (now_ms >= deadline_ms) {
+                result = -3;
+                break;
+            }
+            int64_t left_ms = deadline_ms - now_ms;
+            int wait_ms = left_ms < slice_ms ? (int)left_ms : slice_ms;
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int rc;
+            do {
+                rc = poll(&pfd, 1, wait_ms);
+            } while (rc < 0 && errno == EINTR);
+            if (rc < 0) {
+                result = -1;
+                break;
+            }
+            continue;
+        }
+        result = -1;
+        break;
+    }
+
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+    restore_socket_options(fd, restore_fd_flags, saved_fd_flags, restore_nosigpipe, saved_nosigpipe);
+#else
+    restore_socket_options(fd, restore_fd_flags, saved_fd_flags);
+#endif
+    return result;
 }
 
 void xtl_tls_free(xtl_tls_t tls) {

@@ -20,34 +20,60 @@ public enum ForwardCleanupResult: Sendable {
     case pending
 }
 
-/// Tracks port-forward generations and deferred stop ownership so a bounded cleanup
-/// never discards unattempted forwards, never sends a stale stop for a reused port,
-/// and prevents a caller from reusing a remote port while an earlier stop is in flight.
+/// Tracks port-forward generations and deferred stop ownership across clients targeting the
+/// same device so a bounded cleanup never discards unattempted forwards, never sends a stale
+/// stop for a reused port, and prevents reusing a remote port while an earlier stop is in flight.
 internal final class PortForwardCleanupCoordinator: @unchecked Sendable {
+    static let shared = PortForwardCleanupCoordinator()
+
+    struct PortKey: Hashable, Sendable {
+        let scope: String
+        let remotePort: UInt16
+    }
+
     struct TrackedForward: @unchecked Sendable {
+        let scope: String
         let remotePort: UInt16
         let generation: UInt64
         /// Keeps the underlying `PortForward` handle alive until its stop is attempted or skipped.
         let keepAlive: AnyObject?
 
-        init(remotePort: UInt16, generation: UInt64, keepAlive: AnyObject? = nil) {
+        init(
+            scope: String = "default",
+            remotePort: UInt16,
+            generation: UInt64,
+            keepAlive: AnyObject? = nil
+        ) {
+            self.scope = scope
             self.remotePort = remotePort
             self.generation = generation
             self.keepAlive = keepAlive
         }
     }
 
-    private let lock = NSLock()
-    private var nextGeneration: UInt64 = 0
-    private var activeGenerationByPort: [UInt16: UInt64] = [:]
-    private var inFlightStopPorts: Set<UInt16> = []
+    private struct PortState {
+        var activeGeneration: UInt64?
+        var inFlightStopGeneration: UInt64?
+        var pendingStartCount = 0
 
-    /// Reserves a fresh generation for `remotePort`, or returns `nil` if an earlier stop for
-    /// `remotePort` is still actively running and could tear down a newly opened forward.
-    func beginForward(forPort remotePort: UInt16) -> UInt64? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !inFlightStopPorts.contains(remotePort) else {
+        var isEmpty: Bool {
+            activeGeneration == nil && inFlightStopGeneration == nil && pendingStartCount == 0
+        }
+    }
+
+    private let condition = NSCondition()
+    private var nextGeneration: UInt64 = 0
+    private var statesByPort: [PortKey: PortState] = [:]
+
+    /// Reserves a provisional generation for `(scope, remotePort)` without superseding any
+    /// previously active forward until `commitForward` is called. Returns `nil` if an earlier
+    /// stop or replacement start for this port is already in flight.
+    func beginForward(scope: String = "default", forPort remotePort: UInt16) -> UInt64? {
+        let key = PortKey(scope: scope, remotePort: remotePort)
+        condition.lock()
+        defer { condition.unlock() }
+        var state = statesByPort[key] ?? PortState()
+        guard state.inFlightStopGeneration == nil, state.pendingStartCount == 0 else {
             return nil
         }
         nextGeneration &+= 1
@@ -55,16 +81,74 @@ internal final class PortForwardCleanupCoordinator: @unchecked Sendable {
             nextGeneration = 1
         }
         let generation = nextGeneration
-        activeGenerationByPort[remotePort] = generation
+        state.pendingStartCount += 1
+        statesByPort[key] = state
         return generation
     }
 
-    /// Clears a generation reservation if opening the forward failed before one existed.
-    func abortForward(forPort remotePort: UInt16, generation: UInt64) {
-        lock.lock()
-        defer { lock.unlock() }
-        if activeGenerationByPort[remotePort] == generation {
-            activeGenerationByPort.removeValue(forKey: remotePort)
+    /// Commits a provisional reservation after the new port forward has started, superseding
+    /// any previously active generation so queued deferred stops for older forwards are skipped.
+    func commitForward(scope: String = "default", forPort remotePort: UInt16, generation: UInt64) {
+        let key = PortKey(scope: scope, remotePort: remotePort)
+        condition.lock()
+        var state = statesByPort[key] ?? PortState()
+        state.pendingStartCount = max(0, state.pendingStartCount - 1)
+        state.activeGeneration = generation
+        statesByPort[key] = state
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    /// Aborts a provisional reservation when starting the replacement forward fails, leaving
+    /// any previously active generation intact so queued cleanup still attempts its stop.
+    func abortForward(scope: String = "default", forPort remotePort: UInt16, generation: UInt64) {
+        _ = generation
+        let key = PortKey(scope: scope, remotePort: remotePort)
+        condition.lock()
+        if var state = statesByPort[key] {
+            state.pendingStartCount = max(0, state.pendingStartCount - 1)
+            if state.isEmpty {
+                statesByPort.removeValue(forKey: key)
+            } else {
+                statesByPort[key] = state
+            }
+        }
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    private func claimStop(for item: TrackedForward, key: PortKey) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        while (statesByPort[key]?.pendingStartCount ?? 0) > 0 {
+            condition.wait()
+        }
+        guard var state = statesByPort[key],
+              state.activeGeneration == item.generation,
+              state.inFlightStopGeneration == nil else {
+            return false
+        }
+        state.inFlightStopGeneration = item.generation
+        statesByPort[key] = state
+        return true
+    }
+
+    private func finishStop(for item: TrackedForward, key: PortKey) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard var state = statesByPort[key] else {
+            return
+        }
+        if state.inFlightStopGeneration == item.generation {
+            state.inFlightStopGeneration = nil
+        }
+        if state.activeGeneration == item.generation {
+            state.activeGeneration = nil
+        }
+        if state.isEmpty {
+            statesByPort.removeValue(forKey: key)
+        } else {
+            statesByPort[key] = state
         }
     }
 
@@ -76,9 +160,11 @@ internal final class PortForwardCleanupCoordinator: @unchecked Sendable {
         _ forwards: [TrackedForward],
         until deadline: DispatchTime,
         queue: DispatchQueue,
+        onBatchComplete: (@Sendable () -> Void)? = nil,
         stopPort: @escaping @Sendable (UInt16) throws -> Void
     ) -> ForwardCleanupResult {
         guard !forwards.isEmpty else {
+            onBatchComplete?()
             return .succeeded
         }
         let semaphore = DispatchSemaphore(value: 0)
@@ -88,15 +174,8 @@ internal final class PortForwardCleanupCoordinator: @unchecked Sendable {
             var remaining = forwards
             while !remaining.isEmpty {
                 let item = remaining.removeFirst()
-                let shouldStop: Bool = self.lock.withLock {
-                    guard self.activeGenerationByPort[item.remotePort] == item.generation,
-                          !self.inFlightStopPorts.contains(item.remotePort) else {
-                        return false
-                    }
-                    self.inFlightStopPorts.insert(item.remotePort)
-                    return true
-                }
-                guard shouldStop else {
+                let key = PortKey(scope: item.scope, remotePort: item.remotePort)
+                guard self.claimStop(for: item, key: key) else {
                     continue
                 }
                 do {
@@ -108,13 +187,9 @@ internal final class PortForwardCleanupCoordinator: @unchecked Sendable {
                         }
                     }
                 }
-                self.lock.withLock {
-                    self.inFlightStopPorts.remove(item.remotePort)
-                    if self.activeGenerationByPort[item.remotePort] == item.generation {
-                        self.activeGenerationByPort.removeValue(forKey: item.remotePort)
-                    }
-                }
+                self.finishStop(for: item, key: key)
             }
+            onBatchComplete?()
             semaphore.signal()
         }
 
@@ -185,6 +260,7 @@ public final class WatchLockdownClient: @unchecked Sendable {
     private let companion: CompanionProxyClient
     public let watchUDID: String
     private let channelLock = NSLock()
+    private let exchangeLock = NSLock()
     private var channel: WatchChannel
     private var activeServices: [ActiveService] = []
     private var isCancelled = false
@@ -284,6 +360,47 @@ public final class WatchLockdownClient: @unchecked Sendable {
         self.lockdownForward = lockdownForward
     }
 
+    internal static func combineCleanupResults(
+        _ first: ForwardCleanupResult,
+        _ second: ForwardCleanupResult
+    ) -> ForwardCleanupResult {
+        switch (first, second) {
+        case (.succeeded, .succeeded):
+            return .succeeded
+        case (.pending, _), (_, .pending):
+            return .pending
+        case (.failed(let error), _):
+            return .failed(error)
+        case (.succeeded, .failed(let error)):
+            return .failed(error)
+        }
+    }
+
+    private static func startTrackedForward(
+        remotePort: UInt16,
+        companion: CompanionProxyClient
+    ) throws -> (forward: CompanionProxyClient.PortForward, tracked: PortForwardCleanupCoordinator.TrackedForward) {
+        let scope = companion.cleanupScope
+        guard let generation = companion.forwardCleanup.beginForward(scope: scope, forPort: remotePort) else {
+            throw Error.portForwardCleanupPending(remotePort)
+        }
+        let forward: CompanionProxyClient.PortForward
+        do {
+            forward = try companion.startForwardingServicePort(remotePort)
+        } catch {
+            companion.forwardCleanup.abortForward(scope: scope, forPort: remotePort, generation: generation)
+            throw error
+        }
+        companion.forwardCleanup.commitForward(scope: scope, forPort: remotePort, generation: generation)
+        let tracked = PortForwardCleanupCoordinator.TrackedForward(
+            scope: scope,
+            remotePort: forward.remotePort,
+            generation: generation,
+            keepAlive: forward
+        )
+        return (forward, tracked)
+    }
+
     public static func connect(
         phoneDevice: Device,
         companion: CompanionProxyClient,
@@ -292,20 +409,9 @@ public final class WatchLockdownClient: @unchecked Sendable {
         status: @escaping @Sendable (String) -> Void = { _ in }
     ) async throws -> WatchLockdownClient {
         let client = try await WatchAppInstaller.runBlockingIO {
-            guard let generation = companion.forwardCleanup.beginForward(forPort: Self.lockdownPort) else {
-                throw Error.portForwardCleanupPending(Self.lockdownPort)
-            }
-            let forward: CompanionProxyClient.PortForward
-            do {
-                forward = try companion.startForwardingServicePort(Self.lockdownPort)
-            } catch {
-                companion.forwardCleanup.abortForward(forPort: Self.lockdownPort, generation: generation)
-                throw error
-            }
-            let tracked = PortForwardCleanupCoordinator.TrackedForward(
-                remotePort: forward.remotePort,
-                generation: generation,
-                keepAlive: forward
+            let (forward, tracked) = try Self.startTrackedForward(
+                remotePort: Self.lockdownPort,
+                companion: companion
             )
             let connection: Device.Connection
             do {
@@ -369,18 +475,21 @@ public final class WatchLockdownClient: @unchecked Sendable {
         }
 
         let cleanupDeadline = DispatchTime.now() + Self.forwardCleanupTimeout
+        var stopSessionResult: ForwardCleanupResult = .succeeded
         if !wasCancelled, let sessionToStop {
             let stopSessionDeadline = min(
                 cleanupDeadline,
                 DispatchTime.now() + Self.stopSessionCleanupTimeout
             )
-            let stopSessionResult = Self.runBoundedCleanup(until: stopSessionDeadline) {
-                try lockdownChannel.sendPlist([
-                    "Label": "xtool",
-                    "Request": "StopSession",
-                    "SessionID": sessionToStop,
-                ])
-                _ = try lockdownChannel.receivePlist()
+            let exchangeLock = self.exchangeLock
+            stopSessionResult = Self.runBoundedCleanup(until: stopSessionDeadline) {
+                try exchangeLock.withLock {
+                    _ = try Self.performExchange([
+                        "Label": "xtool",
+                        "Request": "StopSession",
+                        "SessionID": sessionToStop,
+                    ], on: lockdownChannel)
+                }
             }
             if case .pending = stopSessionResult {
                 lockdownChannel.cancel()
@@ -389,7 +498,8 @@ public final class WatchLockdownClient: @unchecked Sendable {
 
         let forwardsToStop = remainingForwards.reversed()
             + (lockdownForwardToStop.map { [$0] } ?? [])
-        return stopForwardsBounded(forwardsToStop, until: cleanupDeadline)
+        let forwardResult = stopForwardsBounded(forwardsToStop, until: cleanupDeadline)
+        return Self.combineCleanupResults(stopSessionResult, forwardResult)
     }
 
     public func startService(_ serviceName: String) throws -> WatchChannel {
@@ -406,20 +516,9 @@ public final class WatchLockdownClient: @unchecked Sendable {
         }
         let enableSSL = (response["EnableServiceSSL"] as? Bool) ?? false
 
-        guard let generation = companion.forwardCleanup.beginForward(forPort: remotePort) else {
-            throw Error.portForwardCleanupPending(remotePort)
-        }
-        let forward: CompanionProxyClient.PortForward
-        do {
-            forward = try companion.startForwardingServicePort(remotePort)
-        } catch {
-            companion.forwardCleanup.abortForward(forPort: remotePort, generation: generation)
-            throw error
-        }
-        let tracked = PortForwardCleanupCoordinator.TrackedForward(
+        let (forward, tracked) = try Self.startTrackedForward(
             remotePort: remotePort,
-            generation: generation,
-            keepAlive: forward
+            companion: companion
         )
 
         var registeredChannel: WatchChannel?
@@ -558,20 +657,9 @@ extension WatchLockdownClient {
             _ = stopForwardsBounded([previousForward])
         }
 
-        guard let generation = companion.forwardCleanup.beginForward(forPort: Self.lockdownPort) else {
-            throw Error.portForwardCleanupPending(Self.lockdownPort)
-        }
-        let forward: CompanionProxyClient.PortForward
-        do {
-            forward = try companion.startForwardingServicePort(Self.lockdownPort)
-        } catch {
-            companion.forwardCleanup.abortForward(forPort: Self.lockdownPort, generation: generation)
-            throw error
-        }
-        let tracked = PortForwardCleanupCoordinator.TrackedForward(
-            remotePort: forward.remotePort,
-            generation: generation,
-            keepAlive: forward
+        let (forward, tracked) = try Self.startTrackedForward(
+            remotePort: Self.lockdownPort,
+            companion: companion
         )
 
         let connection: Device.Connection
@@ -729,17 +817,29 @@ extension WatchLockdownClient {
         return response["Value"]
     }
 
-    private func request(_ name: String, fields: [String: Any] = [:]) throws -> [String: Any] {
-        var payload = fields
-        payload["Label"] = "xtool"
-        payload["Request"] = name
-        let lockdownChannel = channelLock.withLock { self.channel }
+    private static func performExchange(
+        _ payload: [String: Any],
+        on lockdownChannel: WatchChannel
+    ) throws -> [String: Any] {
         try lockdownChannel.sendPlist(payload)
         let response = try lockdownChannel.receivePlist()
         if let error = response["Error"] as? String {
             throw Error.lockdownError(error)
         }
         return response
+    }
+
+    private func request(_ name: String, fields: [String: Any] = [:]) throws -> [String: Any] {
+        try exchangeLock.withLock {
+            if let error = inactiveError {
+                throw error
+            }
+            var payload = fields
+            payload["Label"] = "xtool"
+            payload["Request"] = name
+            let lockdownChannel = channelLock.withLock { self.channel }
+            return try Self.performExchange(payload, on: lockdownChannel)
+        }
     }
 }
 

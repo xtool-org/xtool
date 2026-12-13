@@ -196,15 +196,82 @@ public final class WatchChannel: @unchecked Sendable {
             return
         }
 
-        var offset = 0
-        while offset < data.count {
-            if currentTLSState().cancelled {
+        let fileHandle = try connection.fileHandle()
+        try Self.writeRaw(
+            data,
+            toFD: fileHandle.fileDescriptor,
+            cancelToken: cancelToken,
+            isCancelled: { self.currentTLSState().cancelled }
+        )
+    }
+
+    internal final class RawCancelToken: @unchecked Sendable {
+        let raw: xtl_tls_cancel_token_t?
+
+        init() {
+            self.raw = xtl_tls_cancel_token_create()
+        }
+
+        deinit {
+            if let raw {
+                xtl_tls_cancel_token_free(raw)
+            }
+        }
+
+        func cancel() {
+            if let raw {
+                xtl_tls_cancel_token_signal(raw)
+            }
+        }
+
+        var isCancelled: Bool {
+            guard let raw else { return false }
+            return xtl_tls_cancel_token_is_cancelled(raw) != 0
+        }
+    }
+
+    internal static func writeRaw(
+        _ data: Data,
+        toFD fd: Int32,
+        timeoutMilliseconds: Int32 = 60_000,
+        cancelToken: RawCancelToken
+    ) throws {
+        try writeRaw(
+            data,
+            toFD: fd,
+            timeoutMilliseconds: timeoutMilliseconds,
+            cancelToken: cancelToken.raw,
+            isCancelled: { cancelToken.isCancelled }
+        )
+    }
+
+    internal static func writeRaw(
+        _ data: Data,
+        toFD fd: Int32,
+        timeoutMilliseconds: Int32 = 60_000,
+        cancelToken: xtl_tls_cancel_token_t?,
+        isCancelled: () -> Bool = { false }
+    ) throws {
+        guard !data.isEmpty else { return }
+        if isCancelled() {
+            throw CancellationError()
+        }
+        let status = data.withUnsafeBytes { buf -> Int32 in
+            guard let base = buf.baseAddress else { return 0 }
+            return xtl_fd_write_all(fd, base, buf.count, timeoutMilliseconds, cancelToken)
+        }
+        switch status {
+        case 0:
+            return
+        case -2:
+            throw CancellationError()
+        case -3:
+            throw Error.timedOut
+        default:
+            if isCancelled() {
                 throw CancellationError()
             }
-            let slice = data.subdata(in: offset..<data.count)
-            let sent = try connection.send(slice)
-            guard sent > 0 else { throw Error.unexpectedEOF }
-            offset += sent
+            throw Error.unexpectedEOF
         }
     }
 
