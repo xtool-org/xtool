@@ -41,6 +41,7 @@ public final class WatchChannel: @unchecked Sendable {
 
     private let connection: Device.Connection
     private let tlsLock = NSLock()
+    private let rawWriteLock = NSLock()
     private let cancelToken: xtl_tls_cancel_token_t?
     private var tls: xtl_tls_t?
     private var isCancelled = false
@@ -197,12 +198,14 @@ public final class WatchChannel: @unchecked Sendable {
         }
 
         let fileHandle = try connection.fileHandle()
-        try Self.writeRaw(
-            data,
-            toFD: fileHandle.fileDescriptor,
-            cancelToken: cancelToken,
-            isCancelled: { self.currentTLSState().cancelled }
-        )
+        try rawWriteLock.withLock {
+            try Self.writeRaw(
+                data,
+                toFD: fileHandle.fileDescriptor,
+                cancelToken: cancelToken,
+                isCancelled: { self.currentTLSState().cancelled }
+            )
+        }
     }
 
     internal final class RawCancelToken: @unchecked Sendable {
@@ -234,14 +237,16 @@ public final class WatchChannel: @unchecked Sendable {
         _ data: Data,
         toFD fd: Int32,
         timeoutMilliseconds: Int32 = 60_000,
-        cancelToken: RawCancelToken
+        cancelToken: RawCancelToken,
+        onBackpressure: (() -> Void)? = nil
     ) throws {
         try writeRaw(
             data,
             toFD: fd,
             timeoutMilliseconds: timeoutMilliseconds,
             cancelToken: cancelToken.raw,
-            isCancelled: { cancelToken.isCancelled }
+            isCancelled: { cancelToken.isCancelled },
+            onBackpressure: onBackpressure
         )
     }
 
@@ -250,15 +255,43 @@ public final class WatchChannel: @unchecked Sendable {
         toFD fd: Int32,
         timeoutMilliseconds: Int32 = 60_000,
         cancelToken: xtl_tls_cancel_token_t?,
-        isCancelled: () -> Bool = { false }
+        isCancelled: () -> Bool = { false },
+        onBackpressure: (() -> Void)? = nil
     ) throws {
         guard !data.isEmpty else { return }
         if isCancelled() {
             throw CancellationError()
         }
-        let status = data.withUnsafeBytes { buf -> Int32 in
+        let status: Int32 = data.withUnsafeBytes { buf in
             guard let base = buf.baseAddress else { return 0 }
-            return xtl_fd_write_all(fd, base, buf.count, timeoutMilliseconds, cancelToken)
+            guard let onBackpressure else {
+                return xtl_fd_write_all(
+                    fd,
+                    base,
+                    buf.count,
+                    timeoutMilliseconds,
+                    cancelToken,
+                    nil,
+                    nil
+                )
+            }
+            return withoutActuallyEscaping(onBackpressure) { escaping in
+                var callback = escaping
+                return withUnsafeMutablePointer(to: &callback) { ptr in
+                    xtl_fd_write_all(
+                        fd,
+                        base,
+                        buf.count,
+                        timeoutMilliseconds,
+                        cancelToken,
+                        { ctx in
+                            guard let ctx else { return }
+                            ctx.assumingMemoryBound(to: (() -> Void).self).pointee()
+                        },
+                        ptr
+                    )
+                }
+            }
         }
         switch status {
         case 0:

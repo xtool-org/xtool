@@ -685,6 +685,42 @@ import Musl
     }
 }
 
+private func readExactBounded(
+    fromFD fd: Int32,
+    count: Int,
+    timeout: Duration = .seconds(1)
+) -> [UInt8] {
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: timeout)
+    var buffer: [UInt8] = []
+    buffer.reserveCapacity(count)
+
+    while buffer.count < count {
+        let remaining = clock.now.duration(to: deadline)
+        guard remaining > .zero else { break }
+        let remainingMs = Int32(
+            max(1, min(1000, remaining.components.seconds * 1000 + remaining.components.attoseconds / 1_000_000_000_000_000))
+        )
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let rc = poll(&pfd, 1, remainingMs)
+        if rc < 0 {
+            if errno == EINTR { continue }
+            break
+        }
+        if rc == 0 {
+            continue
+        }
+        var chunk = [UInt8](repeating: 0, count: count - buffer.count)
+        let received = recv(fd, &chunk, chunk.count, Int32(MSG_DONTWAIT))
+        if received > 0 {
+            buffer.append(contentsOf: chunk.prefix(received))
+        } else if received == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+            break
+        }
+    }
+    return buffer
+}
+
 @Test func watchChannelWriteRawHandlesNonZeroStartIndexSlicesAndCancellation() throws {
     var fds: [Int32] = [-1, -1]
     #if canImport(Glibc)
@@ -698,14 +734,12 @@ import Musl
         if fds[1] >= 0 { _ = close(fds[1]) }
     }
 
-    // 1. Slice with nonzero startIndex sends exact slice bytes without trapping.
+    // 1. Slice with nonzero startIndex sends exact slice bytes without trapping; bounded receive.
     let slice = Data([10, 20, 30, 40])[1..<3]
     #expect(slice.startIndex == 1)
     let token = WatchChannel.RawCancelToken()
     try WatchChannel.writeRaw(slice, toFD: fds[0], timeoutMilliseconds: 1000, cancelToken: token)
-    var received = [UInt8](repeating: 0, count: 2)
-    let readCount = recv(fds[1], &received, received.count, 0)
-    #expect(readCount == 2)
+    let received = readExactBounded(fromFD: fds[1], count: 2, timeout: .seconds(1))
     #expect(received == [20, 30])
 
     // 2. Blocked raw write when peer stops draining returns CancellationError promptly on cancel.
@@ -716,35 +750,57 @@ import Musl
     let flagsBefore = fcntl(fds[0], F_GETFL, 0)
     #expect(flagsBefore >= 0)
 
+    // Transfer write-socket ownership to the worker so the test thread never closes it while in use.
+    let workerFD = fds[0]
+    fds[0] = -1
+
     let largePayload = Data(repeating: 0x5A, count: 4 * 1024 * 1024)
+    let reachedBackpressure = DispatchSemaphore(value: 0)
     let writeDone = DispatchSemaphore(value: 0)
     let caughtError = LockIsolated<(any Error)?>(nil)
-    let writeFD = fds[0]
+    let flagsAfter = LockIsolated<Int32>(-1)
     let clock = ContinuousClock()
 
     DispatchQueue.global(qos: .userInitiated).async {
+        defer {
+            flagsAfter.setValue(fcntl(workerFD, F_GETFL, 0))
+            _ = close(workerFD)
+            writeDone.signal()
+        }
         do {
             try WatchChannel.writeRaw(
                 largePayload,
-                toFD: writeFD,
+                toFD: workerFD,
                 timeoutMilliseconds: 30_000,
-                cancelToken: token
+                cancelToken: token,
+                onBackpressure: { reachedBackpressure.signal() }
             )
         } catch {
             caughtError.setValue(error)
         }
-        writeDone.signal()
     }
 
-    // Let the write fill the socket buffer and block, then signal cancellation.
-    Thread.sleep(forTimeInterval: 0.05)
+    // Wait until the worker deterministically hits backpressure before cancelling.
+    #expect(reachedBackpressure.wait(timeout: .now() + 2.0) == .success)
+
     let cancelStart = clock.now
     token.cancel()
-    #expect(writeDone.wait(timeout: .now() + 2.0) == .success)
+    let completed = writeDone.wait(timeout: .now() + 2.0)
     let cancelElapsed = cancelStart.duration(to: clock.now)
+
+    if completed != .success {
+        // Unblock the worker via peer shutdown rather than closing workerFD from the test thread.
+        if fds[1] >= 0 {
+            _ = shutdown(fds[1], Int32(SHUT_RDWR))
+            _ = close(fds[1])
+            fds[1] = -1
+        }
+    }
+
+    #expect(completed == .success)
     #expect(cancelElapsed < .seconds(1))
     #expect(caughtError.value is CancellationError)
-    #expect(fcntl(fds[0], F_GETFL, 0) == flagsBefore)
+    #expect(flagsAfter.value == flagsBefore)
 }
 
 @Test func watchTLSHandshakeOnClosedPeerReturnsErrorWithoutSIGPIPE() throws {
