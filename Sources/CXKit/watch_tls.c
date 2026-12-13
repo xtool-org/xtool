@@ -338,6 +338,14 @@ static EVP_PKEY *load_public_key_pem(const void *pem, size_t len) {
     return pkey;
 }
 
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
 static int wait_for_ssl_io(
     int fd,
     int ssl_err,
@@ -346,29 +354,30 @@ static int wait_for_ssl_io(
     const atomic_int *cancelled_b
 ) {
     const int slice_ms = 250;
-    int remaining = timeout_ms;
-    while (remaining > 0) {
+    const int64_t budget_ms = timeout_ms > 0 ? (int64_t)timeout_ms : 1;
+    const int64_t deadline_ms = monotonic_ms() + budget_ms;
+    while (1) {
         if (is_cancelled_any(cancelled_a, cancelled_b)) {
             return -1;
         }
+        int64_t now_ms = monotonic_ms();
+        if (now_ms >= deadline_ms) {
+            return -1;
+        }
+        int64_t left_ms = deadline_ms - now_ms;
+        int wait_ms = left_ms < slice_ms ? (int)left_ms : slice_ms;
         struct pollfd pfd;
         pfd.fd = fd;
         pfd.events = (ssl_err == SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
         pfd.revents = 0;
-        int wait_ms = remaining < slice_ms ? remaining : slice_ms;
-        int rc;
-        do {
-            rc = poll(&pfd, 1, wait_ms);
-        } while (rc < 0 && errno == EINTR);
+        int rc = poll(&pfd, 1, wait_ms);
         if (rc > 0) {
             return 0;
         }
-        if (rc < 0) {
+        if (rc < 0 && errno != EINTR) {
             return -1;
         }
-        remaining -= wait_ms;
     }
-    return -1;
 }
 
 static int verify_peer_certificate(SSL *ssl, const void *device_cert_pem, size_t device_cert_len) {
@@ -669,20 +678,14 @@ int xtl_tls_read_exact(xtl_tls_t tls, void *buf, size_t len) {
     return 0;
 }
 
-static int64_t monotonic_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0;
-    }
-    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
-}
-
 int xtl_fd_write_all(
     int fd,
     const void *data,
     size_t len,
     int timeout_ms,
-    xtl_tls_cancel_token_t cancel_token
+    xtl_tls_cancel_token_t cancel_token,
+    void (*on_wait)(void *),
+    void *on_wait_ctx
 ) {
     if (len == 0) {
         return 0;
@@ -692,17 +695,20 @@ int xtl_fd_write_all(
         return -2;
     }
 
-    int saved_fd_flags = fcntl(fd, F_GETFL, 0);
+    int saved_fd_flags = 0;
+    int restore_fd_flags = 0;
+#ifndef MSG_DONTWAIT
+    saved_fd_flags = fcntl(fd, F_GETFL, 0);
     if (saved_fd_flags < 0) {
         return -1;
     }
-    int restore_fd_flags = 0;
     if ((saved_fd_flags & O_NONBLOCK) == 0) {
         if (fcntl(fd, F_SETFL, saved_fd_flags | O_NONBLOCK) < 0) {
             return -1;
         }
         restore_fd_flags = 1;
     }
+#endif
 
 #if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
     int saved_nosigpipe = 0;
@@ -725,13 +731,16 @@ int xtl_fd_write_all(
     const unsigned char *ptr = (const unsigned char *)data;
     size_t remaining = len;
     int result = 0;
+    int notified_wait = 0;
     const int64_t budget_ms = timeout_ms > 0 ? (int64_t)timeout_ms : 1;
     int64_t deadline_ms = monotonic_ms() + budget_ms;
     const int slice_ms = 250;
-#ifdef MSG_NOSIGNAL
-    int send_flags = MSG_NOSIGNAL;
-#else
     int send_flags = 0;
+#ifdef MSG_NOSIGNAL
+    send_flags |= MSG_NOSIGNAL;
+#endif
+#ifdef MSG_DONTWAIT
+    send_flags |= MSG_DONTWAIT;
 #endif
 
     while (remaining > 0) {
@@ -750,6 +759,10 @@ int xtl_fd_write_all(
             continue;
         }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (on_wait && !notified_wait) {
+                notified_wait = 1;
+                on_wait(on_wait_ctx);
+            }
             int64_t now_ms = monotonic_ms();
             if (now_ms >= deadline_ms) {
                 result = -3;
@@ -761,11 +774,8 @@ int xtl_fd_write_all(
             pfd.fd = fd;
             pfd.events = POLLOUT;
             pfd.revents = 0;
-            int rc;
-            do {
-                rc = poll(&pfd, 1, wait_ms);
-            } while (rc < 0 && errno == EINTR);
-            if (rc < 0) {
+            int rc = poll(&pfd, 1, wait_ms);
+            if (rc < 0 && errno != EINTR) {
                 result = -1;
                 break;
             }

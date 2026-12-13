@@ -61,16 +61,19 @@ int xtl_tls_read_exact(xtl_tls_t tls, void *buf, size_t len);
 void xtl_tls_free(xtl_tls_t tls);
 
 /// Writes all `len` bytes to a raw (unencrypted) socket file descriptor while observing
-/// `cancel_token` promptly and suppressing `SIGPIPE`. Temporarily enables `O_NONBLOCK`
-/// (and `SO_NOSIGPIPE` where `MSG_NOSIGNAL` is unavailable) and restores prior socket
-/// options before returning.
+/// `cancel_token` promptly and suppressing `SIGPIPE`. Uses `MSG_DONTWAIT` where available
+/// (falling back to temporarily enabling `O_NONBLOCK`) and `SO_NOSIGPIPE` where `MSG_NOSIGNAL`
+/// is unavailable, restoring any modified socket options before returning.
+/// If `on_wait` is non-NULL, it is invoked once when the write first encounters backpressure.
 /// Returns 0 on success, -1 on I/O error, -2 on cancellation, or -3 on idle timeout.
 int xtl_fd_write_all(
     int fd,
     const void *data,
     size_t len,
     int timeout_ms,
-    _Nullable xtl_tls_cancel_token_t cancel_token
+    _Nullable xtl_tls_cancel_token_t cancel_token,
+    void (* _Nullable on_wait)(void * _Nullable),
+    void * _Nullable on_wait_ctx
 );
 
 typedef struct {
