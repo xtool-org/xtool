@@ -63,11 +63,13 @@ DEVICE SUBCOMMANDS:
 
 You can consume xtool itself as a Swift Package, to enable your own app to interact with Apple Developer Services, iOS devices, and more. You can use this by adding `XKit` or `XToolSupport` as a SwiftPM dependency.
 
-Note: while we aim to uphold semver semantics on the CLI interface (breaking change = major version bump), the Swift interface does not offer the same guarantees.
+The example uses the stable 1.24 release line, which requires Swift 6.2 or later.
+Keep the dependency within a minor release line because the Swift library API
+does not have the same compatibility guarantees as the CLI.
 
 ```swift
 // package dependency:
-.package(url: "https://github.com/xtool-org/xtool", .upToNextMinor(from: "1.2.0"))
+.package(url: "https://github.com/xtool-org/xtool", .upToNextMinor(from: "1.24.0"))
 // target dependency:
 .product(name: "XKit", package: "xtool")
 ```
