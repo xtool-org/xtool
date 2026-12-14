@@ -36,16 +36,54 @@ struct XcodeInstallation: Sendable, Equatable {
         app.appending(path: "Contents/Developer", directoryHint: .isDirectory)
     }
 
+    struct VersionInfo: Sendable, Equatable {
+        /// e.g. "26.1"
+        var shortVersion: String
+        /// e.g. "17B55"
+        var productBuildVersion: String?
+
+        /// The build settings that swift-build derives from the Xcode version when
+        /// building with Xcode. When building with a Swift toolchain, it uses a
+        /// placeholder version instead, which ends up in e.g. DTXcode/DTXcodeBuild.
+        var buildSettings: [String: String] {
+            var settings: [String: String] = [:]
+            if let productBuildVersion {
+                settings["XCODE_PRODUCT_BUILD_VERSION"] = productBuildVersion
+            }
+            let components = shortVersion.split(separator: ".").map { Int($0) }
+            guard let major = components.first ?? nil, components.allSatisfy({ $0 != nil }) else {
+                return settings
+            }
+            let minor = (components.count > 1 ? components[1] : nil) ?? 0
+            let patch = (components.count > 2 ? components[2] : nil) ?? 0
+            // same encoding as swift-build, e.g. 26.1 -> 2600, 2610, 2610
+            func format(_ value: Int) -> String {
+                let string = "\(value)"
+                return String(repeating: "0", count: max(0, 4 - string.count)) + string
+            }
+            settings["XCODE_VERSION_MAJOR"] = format(major * 100)
+            settings["XCODE_VERSION_MINOR"] = format(major * 100 + minor * 10)
+            settings["XCODE_VERSION_ACTUAL"] = format(major * 100 + minor * 10 + patch)
+            return settings
+        }
+    }
+
     /// The Xcode version, e.g. "26.1 (17B55)", if known.
     var version: String? {
+        guard let versionInfo else { return nil }
+        if let build = versionInfo.productBuildVersion {
+            return "\(versionInfo.shortVersion) (\(build))"
+        }
+        return versionInfo.shortVersion
+    }
+
+    /// The Xcode version info from `Xcode.app/Contents/version.plist`, if known.
+    var versionInfo: VersionInfo? {
         guard let data = try? Data(contentsOf: app.appending(path: "Contents/version.plist")),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               let version = plist["CFBundleShortVersionString"] as? String
         else { return nil }
-        if let build = plist["ProductBuildVersion"] as? String {
-            return "\(version) (\(build))"
-        }
-        return version
+        return VersionInfo(shortVersion: version, productBuildVersion: plist["ProductBuildVersion"] as? String)
     }
 
     /// If this is a slim copy of Xcode (see ``SlimXcode``), the version of the rules
