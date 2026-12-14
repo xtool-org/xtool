@@ -22,7 +22,7 @@ struct XcodePackageSDKDefaults {
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         #else
-        developerDirectory = try DarwinSDK.current()?.developerDirectory
+        developerDirectory = try XcodeInstallation.selected()?.developerDirectory
         #endif
         guard let developerDirectory else { return Self() }
         let platforms = try FileManager.default.contentsOfDirectory(

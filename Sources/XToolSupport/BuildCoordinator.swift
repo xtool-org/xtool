@@ -113,7 +113,6 @@ public actor BuildCoordinator {
         }
 
         #if !os(macOS)
-        let bundle = sessionManager.darwinSDK.bundle.path
         // we don't have appintentsmetadataprocessor yet
         overrides["LM_SKIP_METADATA_EXTRACTION"] = "1"
         // Our toolset doesn't yet include the tapi tool
@@ -122,13 +121,14 @@ public actor BuildCoordinator {
         overrides["GENERATE_INTERMEDIATE_TEXT_BASED_STUBS"] = "NO"
         overrides["SUPPORTS_TEXT_BASED_API"] = "NO"
         // equivalent of our SwiftPM-era `toolset.json` config
-        let bin = "\(bundle)/toolset/bin"
+        let toolchain = sessionManager.darwinToolchain
+        let bin = toolchain.binDirectory.path
         overrides["PBXCP_BITCODE_STRIP_TOOL[__destination_platform=YES]"] = "\(bin)/bitcode_strip"
         overrides["ALTERNATE_LINKER[__destination_platform=YES]"] = "lld"
         overrides["ALTERNATE_LINKER_PATH[__destination_platform=YES]"] = "\(bin)/ld64.lld"
         overrides["AR[__destination_platform=YES]"] = "\(bin)/llvm-lib"
         overrides["LIBTOOL[__destination_platform=YES]"] = "\(bin)/llvm-lib"
-        let developerDir = sessionManager.darwinSDK.developerDirectory.path
+        let developerDir = sessionManager.xcode.developerDirectory.path
         let swiftResourceDir = "\(developerDir)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift"
         overrides["SWIFT_RESOURCE_DIR[__destination_platform=YES]"] = swiftResourceDir
         overrides["SWIFT_LIBRARY_PATH[__destination_platform=YES]"] = "\(swiftResourceDir)/$(PLATFORM_NAME)"
@@ -143,7 +143,7 @@ public actor BuildCoordinator {
         // Also explicitly enable cross-import-overlays: they're on by default in Apple Swift
         // but off by default in OSS Swift.
         targetSwiftFlags += " " + """
-        -external-plugin-path "\(bundle)/toolset/plugins#\(bundle)/toolset/bin/OpenAppleMacrosServer" \
+        -external-plugin-path "\(toolchain.pluginsDirectory.path)#\(toolchain.macrosServer.path)" \
         -Xfrontend -enable-cross-import-overlays
         """
         #endif

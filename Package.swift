@@ -260,6 +260,11 @@ let package = Package(
                 .product(name: "Superutils", package: "xtool-core"),
                 .product(name: "Yams", package: "Yams"),
             ],
+            resources: [
+                // Makes sure we get an xtool_XToolSupport.bundle. in release builds
+                // we copy the Darwin toolchain into there.
+                .copy("Resources/README.md"),
+            ],
             cSettings: cSettings,
             swiftSettings: swiftSettings,
         ),

@@ -38,7 +38,12 @@ if [[ ! -f staging/linuxdeploy/linuxdeploy.AppImage ]]; then
 fi
 
 mkdir -p staging/tmp/AppDir/usr/bin
-find "${bin}"/ -name '*.resources' -or -name '*.bundle' -print0 | xargs -0 -I {} cp -a {} "${PWD}/staging/tmp/AppDir/usr/bin/"
+find "${bin}"/ -maxdepth 1 \( -name '*.resources' -or -name '*.bundle' \) -print0 | xargs -0 -I {} cp -a {} "${PWD}/staging/tmp/AppDir/usr/bin/"
+
+# bundle the Darwin toolchain in XToolSupport's resources (Bundle.module)
+echo "[info] Building Darwin toolchain"
+"${bin}/xtool" darwin-toolchain export --arch "${curr_arch}" \
+    staging/tmp/AppDir/usr/bin/xtool_XToolSupport.bundle/darwin-toolchain
 
 export LINUXDEPLOY_OUTPUT_VERSION="${XTOOL_VERSION:-unversioned}"
 export LDAI_OUTPUT="staging/tmp/xtool-${curr_arch}.AppImage"

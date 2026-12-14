@@ -153,7 +153,25 @@ struct MetalToolchainManager {
     }
 
     private var directory: URL {
-        d.persistentDirectory.appending(path: "metal")
+        Components.directory.appending(path: "metal-toolchain", directoryHint: .isDirectory)
+    }
+
+    /// Where older versions of xtool installed the toolchain
+    private var legacyDirectory: URL {
+        d.persistentDirectory.appending(path: "metal", directoryHint: .isDirectory)
+    }
+
+    private func migrateLegacyInstallation() {
+        guard legacyDirectory.dirExists, !directory.fileOrSymlinkExists else { return }
+        do {
+            try FileManager.default.createDirectory(
+                at: directory.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try FileManager.default.moveItem(at: legacyDirectory, to: directory)
+        } catch {
+            d.out.print("warning: failed to migrate Metal toolchain from '\(legacyDirectory.path)': \(error)")
+        }
     }
 
     private var installMarker: URL {
@@ -173,7 +191,8 @@ struct MetalToolchainManager {
     }
 
     fileprivate var isInstalled: Bool {
-        FileManager.default.fileExists(atPath: installMarker.path)
+        migrateLegacyInstallation()
+        return FileManager.default.fileExists(atPath: installMarker.path)
     }
 
     private func wineCommand(
@@ -238,6 +257,7 @@ struct MetalToolchainManager {
     /// Returns true if there was something to uninstall
     @discardableResult
     fileprivate func uninstall() throws -> Bool {
+        migrateLegacyInstallation()
         try? FileManager.default.removeItem(at: installMarker)
         do {
             try FileManager.default.removeItem(at: directory)
