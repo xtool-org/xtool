@@ -50,7 +50,7 @@ private struct EmbeddedBinaryValidationTool: EmulatedTool {
     }
 }
 
-private struct ObjcopyTool: EmulatedTool {
+struct ObjcopyTool: EmulatedTool {
     enum Mode {
         case strip
         case bitcodeStrip
@@ -71,7 +71,14 @@ private struct ObjcopyTool: EmulatedTool {
         workingDirectory: String?,
         environment: [String: String]
     ) async throws -> EmulatedToolResult {
-        let remaining = commandLine.dropFirst().filter { $0 != "-no_atom_info" }
+        var remaining = commandLine.dropFirst().filter { $0 != "-no_atom_info" }
+        // Swift Build strips app extensions with `-x -T`. Without --strip-all, llvm-objcopy
+        // (before llvm/llvm-project#228607) lets -T remove imported Swift symbols that the
+        // indirect symbol table still points at, and the next strip of the binary crashes.
+        // -T makes llvm-objcopy strip everything it can, so ask for that explicitly.
+        if mode == .strip, remaining.contains("-T"), let index = remaining.firstIndex(of: "-x") {
+            remaining[index] = "-s"
+        }
         return try await Subprocess.run(
             .name("llvm-objcopy"),
             arguments: Arguments(
