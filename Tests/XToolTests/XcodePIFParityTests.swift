@@ -43,7 +43,7 @@ struct XcodePIFParityTests {
         let packages = try await withDependencies {
             $0.out.write = { _, _, _ in }
         } operation: {
-            try await XcodePackagePIFBuilder(builder: builder, rootDirectory: temporary.url).build()
+            try await XcodePackagePIFBuilder(builder: builder, rootDirectory: temporary.url).build().projects
         }
         let actual = try XPIF.Container(workspace: builder.build(packageProjects: packages)).data()
         let expected = try Data(contentsOf: dump)

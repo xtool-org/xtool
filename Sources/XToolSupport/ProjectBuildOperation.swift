@@ -9,15 +9,16 @@ struct ProjectBuildResult: Sendable {
 }
 
 struct ProjectBuildOperation {
-    let buildCoordinator: BuildCoordinator
+    let build: ConfiguredBuild.Scoped
     let verbose: Bool
 
     func run() async throws -> ProjectBuildResult {
-        let (_, bundleID, installedProduct) = try await buildCoordinator.mainProductDetails()
+        let application = try await build.application()
+        let installedProduct = application.output
 
         Signposter.track("Starting build")
 
-        let operation = try await buildCoordinator.createBuildOperation()
+        let operation = try await build.createBuildOperation()
         try await withTaskCancellationHandler {
             for await event in try await operation.start() {
                 printEvent(event)
@@ -52,7 +53,7 @@ struct ProjectBuildOperation {
             printProgress(100, targetName: nil, message: "Build completed.\n")
         }
 
-        return ProjectBuildResult(url: output, bundleID: bundleID)
+        return ProjectBuildResult(url: output, bundleID: application.bundleID)
     }
 
     private func printEvent(_ event: SwiftBuildMessage) {

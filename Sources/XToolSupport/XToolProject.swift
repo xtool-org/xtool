@@ -77,28 +77,22 @@ enum XToolProject {
         }
     }
 
-    func describe(
-        configuration: BuildConfiguration,
-        triple: String,
-        scheme: String? = nil
-    ) async throws -> BuildDescription {
-        let scheme = scheme ?? base.schema.scheme
-        let pif: XPIF.Container
-        var targetSelection: BuildDescription.TargetSelection?
+    /// Loads the project from disk.
+    func load() async throws -> ProjectSnapshot {
         switch self {
         case .swiftPM(let swiftPM):
-            guard scheme == nil else { throw Console.Error("Scheme selection requires an Xcode project or workspace.") }
-            pif = try await SwiftPMBuildDescriber(project: swiftPM).describe()
+            let dumped = try await SwiftPMBuildDescriber(project: swiftPM).describe()
+            var sources = SourceMetadata(headers: SourceMetadata.headers(in: dumped.container))
+            sources.merge(dumped.sources)
+            return ProjectSnapshot(project: self, basePIF: dumped.container, schemes: .unsupported, sources: sources)
         case .xcode(let xcode):
-            (pif, targetSelection) = try await XcodeBuildDescriber(project: xcode, scheme: scheme).describe()
+            let (pif, builder, sources) = try await XcodeBuildDescriber(project: xcode).describe()
+            return ProjectSnapshot(project: self, basePIF: pif, schemes: .xcode(builder.schemeResolver), sources: sources)
         }
-        return BuildDescription(
-            directory: base.rootDirectory,
-            basePIF: pif,
-            configuration: configuration,
-            triple: triple,
-            targetSelection: targetSelection,
-        )
+    }
+
+    static func derivedDataDirectory(projectDirectory: URL) -> URL {
+        projectDirectory.appending(path: "xtool/.xtool-tmp/DerivedData")
     }
 }
 

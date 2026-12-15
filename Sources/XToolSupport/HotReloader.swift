@@ -11,27 +11,29 @@ import XUtils
 /// Recompiles Swift files as they're edited and hands the results to xload,
 /// which interposes the new implementations into the running app.
 ///
-/// The app must be built with `BuildDescription.hotReloadable == true`.
+/// The app must be built with ``ConfiguredBuild/Parameters/hotReloadable`` set.
 actor HotReloader {
     private struct WatchedFile {
-        var source: BuildCoordinator.SourceFile
+        var source: ConfiguredBuild.Scoped.SourceFile
         var modificationDate: Date?
     }
 
-    private let coordinator: BuildCoordinator
+    private let build: ConfiguredBuild
+    private let scope: BuildScope
     private let xloadPath: String
     private let stagingDirectory: URL
     private let outputDirectory: URL
 
     /// Keyed by canonical path.
     private var files: [String: WatchedFile]
-    private var commands: [String: BuildCoordinator.RecompileCommand] = [:]
+    private var commands: [String: ConfiguredBuild.Scoped.RecompileCommand] = [:]
     /// The latest dylib for each file, keyed by canonical path.
     private var dylibs: [String: URL] = [:]
     private var counter = 0
 
-    init(coordinator: BuildCoordinator, xloadPath: String? = nil) async throws {
-        self.coordinator = coordinator
+    init(build: ConfiguredBuild, scope: BuildScope, xloadPath: String? = nil) async throws {
+        self.build = build
+        self.scope = scope
 
         self.xloadPath = if let xloadPath {
             URL(filePath: xloadPath, relativeTo: d.workingDirectory).absoluteURL.path
@@ -48,7 +50,7 @@ actor HotReloader {
         }
 
         var files: [String: WatchedFile] = [:]
-        for source in try await coordinator.sourceFiles() where source.language == .swift {
+        for source in try await build.withScope(scope, { try await $0.sourceFiles() }) where source.language == .swift {
             // if a file belongs to multiple targets, arbitrarily pick the first
             guard let path = Self.canonicalPath(source.path), files[path] == nil else { continue }
             files[path] = WatchedFile(source: source, modificationDate: Self.modificationDate(path))
@@ -87,7 +89,7 @@ actor HotReloader {
         }
     }
 
-    private func reload(path: String, source: BuildCoordinator.SourceFile) async throws {
+    private func reload(path: String, source: ConfiguredBuild.Scoped.SourceFile) async throws {
         counter += 1
 
         let url = URL(filePath: path)
@@ -143,15 +145,15 @@ actor HotReloader {
 
     private func recompileCommand(
         path: String,
-        source: BuildCoordinator.SourceFile
-    ) async throws -> BuildCoordinator.RecompileCommand {
+        source: ConfiguredBuild.Scoped.SourceFile
+    ) async throws -> ConfiguredBuild.Scoped.RecompileCommand {
         if let cached = commands[path] { return cached }
-        let command = try await coordinator.recompileCommand(for: source)
+        let command = try await build.withScope(scope) { try await $0.recompileCommand(for: source) }
         commands[path] = command
         return command
     }
 
-    private func swiftc(for source: BuildCoordinator.SourceFile) async throws -> FilePath {
+    private func swiftc(for source: ConfiguredBuild.Scoped.SourceFile) async throws -> FilePath {
         if let toolchain = source.toolchain {
             let swiftc = FilePath(toolchain).appending("usr/bin/swiftc")
             if FileManager.default.isExecutableFile(atPath: swiftc.string) { return swiftc }

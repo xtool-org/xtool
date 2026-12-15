@@ -15,11 +15,13 @@ struct SwiftPMBuildDescriber {
         self.project = project
     }
 
-    func describe() async throws -> XPIF.Container {
-        try await describe(basePIF: basePIF())
+    func describe() async throws -> DumpedPIF {
+        var dumped = try await dump()
+        dumped.container = try describe(basePIF: dumped.container)
+        return dumped
     }
 
-    func basePIF() async throws -> XPIF.Container {
+    func dump() async throws -> DumpedPIF {
         try await d.swiftPMPIFDumper.dump(packagePath: project.manifest.deletingLastPathComponent())
     }
 
