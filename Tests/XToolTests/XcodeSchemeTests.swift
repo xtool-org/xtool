@@ -14,11 +14,10 @@ struct XcodeSchemeTests {
     @Test(arguments: ["Primary", "Secondary"])
     func selectsTargetsAcrossProjects(scheme: String) async throws {
         let description = try await describe(scheme: scheme)
-        let selection = try #require(description.targetSelection)
+        let selection = try #require(description.resolved)
         let projectName = scheme == "Primary" ? "App" : "OtherApp"
         let app = try #require(description.basePIF.workspace.projects.first { $0.name == projectName }?.targets.first)
         expectNoDifference(selection.application, app.id)
-        expectNoDifference(description.configuration, .debug) // The CLI configuration still takes precedence.
         if scheme == "Primary" {
             expectNoDifference(selection.buildTargets, [app.id])
             #expect(selection.buildImplicitDependencies)
@@ -28,7 +27,8 @@ struct XcodeSchemeTests {
             #expect(!selection.buildImplicitDependencies)
         }
         let original = try await describe(scheme: nil)
-        #expect(original.targetSelection == nil)
+        // the workspace has two applications, so there's no default
+        #expect(throws: Console.Error.self) { try BuildScope.test().resolveTargets(in: original.snapshot) }
         expectNoDifference(try description.basePIF.data(), try original.basePIF.data())
         let targets = description.basePIF.workspace.projects.flatMap(\.targets)
         let umbrella = try #require(targets.first { $0.id == "xtool:UMBRELLA" })
@@ -38,9 +38,24 @@ struct XcodeSchemeTests {
 
     @Test func findsSchemeForStandaloneProject() async throws {
         let description = try await describe(scheme: "Primary", container: "App.xcodeproj")
-        let selection = try #require(description.targetSelection)
+        let selection = try #require(description.resolved)
         let app = try #require(description.basePIF.workspace.projects.first { $0.name == "App" }?.targets.first)
         expectNoDifference(selection.application, app.id)
+    }
+
+    @Test func automaticScopeSelectsSoleApplication() async throws {
+        let snapshot = try await XToolProject.testXcode(projects().appending(path: "App.xcodeproj")).load()
+        let app = try #require(snapshot.basePIF.workspace.projects.first { $0.name == "App" }?.targets.first)
+        expectNoDifference(
+            try BuildScope.test().resolveTargets(in: snapshot),
+            BuildScope.ResolvedTargets(application: app.id, buildTargets: [app.id], buildImplicitDependencies: true)
+        )
+        expectNoDifference(
+            try BuildScope.test(.all).resolveTargets(in: snapshot),
+            BuildScope.ResolvedTargets(
+                application: nil, buildTargets: [XPIF.Workspace.umbrellaTargetGUID], buildImplicitDependencies: false
+            )
+        )
     }
 
     @Test func selectsPBXTargetUsingOriginalIdentifier() async throws {
@@ -52,7 +67,7 @@ struct XcodeSchemeTests {
         try FileManager.default.removeItem(at: projectURL.appending(path: "project.xcproj"))
         let description = try await describe(scheme: "Primary", container: "App.xcodeproj", root: root)
         let app = try #require(description.basePIF.workspace.projects.first { $0.name == "App" }?.targets.first)
-        expectNoDifference(description.targetSelection?.application, app.id)
+        expectNoDifference(description.resolved?.application, app.id)
     }
 
     @Test(arguments: [true, false])
@@ -62,7 +77,7 @@ struct XcodeSchemeTests {
         try FileManager.default.copyItem(at: projects(), to: root)
         let workspace = root.appending(path: "Schemes.xcworkspace")
         let original = try XcodeScheme(named: "Secondary", containers: [workspace])
-        let originalSelection = try #require(try await describe(scheme: "Secondary", root: root).targetSelection)
+        let originalSelection = try #require(try await describe(scheme: "Secondary", root: root).resolved)
         try FileManager.default.removeItem(at: workspace.appending(path: "xcshareddata/xcschemes/Secondary.xcscheme"))
         try original.write(in: workspace, shared: shared)
         let written = try XcodeScheme(named: "Secondary", containers: [workspace])
@@ -71,7 +86,7 @@ struct XcodeSchemeTests {
         expectNoDifference(written.buildTargets.map(\.buildableName), original.buildTargets.map(\.buildableName))
         expectNoDifference(written.runnable?.objectID, original.runnable?.objectID)
         expectNoDifference(written.buildImplicitDependencies, original.buildImplicitDependencies)
-        let selection = try #require(try await describe(scheme: "Secondary", root: root).targetSelection)
+        let selection = try #require(try await describe(scheme: "Secondary", root: root).resolved)
         expectNoDifference(selection.application, originalSelection.application)
         expectNoDifference(selection.buildTargets, originalSelection.buildTargets)
         expectNoDifference(selection.buildImplicitDependencies, originalSelection.buildImplicitDependencies)
@@ -150,12 +165,11 @@ struct XcodeSchemeTests {
         skipLSP: true
         """.utf8).write(to: root.appending(path: "xtool.yml"))
         let project = try await XToolProject.discover(start: root)
-        let configured = try await project.describe(configuration: .debug, triple: triple)
-        let overridden = try await project.describe(configuration: .debug, triple: triple, scheme: "Primary")
-        let other = try #require(configured.basePIF.workspace.projects.first { $0.name == "OtherApp" }?.targets.first)
-        let app = try #require(configured.basePIF.workspace.projects.first { $0.name == "App" }?.targets.first)
-        expectNoDifference(configured.targetSelection?.application, other.id)
-        expectNoDifference(overridden.targetSelection?.application, app.id)
+        let snapshot = try await project.load()
+        let other = try #require(snapshot.basePIF.workspace.projects.first { $0.name == "OtherApp" }?.targets.first)
+        let app = try #require(snapshot.basePIF.workspace.projects.first { $0.name == "App" }?.targets.first)
+        expectNoDifference(try BuildScope.test().resolveTargets(in: snapshot).application, other.id)
+        expectNoDifference(try BuildScope.test(.scheme("Primary")).resolveTargets(in: snapshot).application, app.id)
     }
 
     @Test func rejectsRunnableOutsideBuildSelection() async throws {
@@ -176,35 +190,37 @@ struct XcodeSchemeTests {
         let temporary = try TemporaryDirectory(name: "Schemes")
         try Data().write(to: temporary.url.appending(path: "Package.swift"))
         let project = try await XToolProject.discover(start: temporary.url)
-        await #expect(throws: Console.Error.self) {
-            try await project.describe(configuration: .debug, triple: triple, scheme: "Primary")
-        }
+        let snapshot = ProjectSnapshot(
+            project: project,
+            basePIF: .init(workspace: .init(id: "workspace", name: "Package", path: temporary.url.path, projects: [])),
+            schemes: .unsupported
+        )
+        #expect(throws: Console.Error.self) { try BuildScope.test(.scheme("Primary")).resolveTargets(in: snapshot) }
     }
 
     @Test func parsesCLIOptions() throws {
         expectNoDifference(try DevBuildCommand.parse(["--scheme", "Secondary"]).packOptions.scheme, "Secondary")
         expectNoDifference(try DevRunCommand.parse(["--scheme", "Primary"]).packOptions.scheme, "Primary")
         expectNoDifference(try DevBSPCommand.parse(["--scheme", "Secondary"]).scheme, "Secondary")
+        expectNoDifference(try DevBuildCommand.parse(["--scheme", "Secondary"]).packOptions.targets, .scheme("Secondary"))
+        expectNoDifference(try DevBuildCommand.parse([]).packOptions.targets, .automatic)
     }
 
     // TODO: needs an installed Darwin SDK on Linux
     #if os(macOS)
     @Test(.requiresXcode) func configuresBuildServiceWithSchemeTargets() async throws {
         let description = try await describe(scheme: "Secondary")
-        let selection = try #require(description.targetSelection)
-        let coordinator = try await BuildCoordinator(description: description)
-        do {
-            let productGUID = try await coordinator.mainProductGUID()
-            expectNoDifference(productGUID, selection.application.value)
-            let request = await coordinator.buildRequest
-            expectNoDifference(request.configuredTargets.map(\.guid), selection.buildTargets.map(\.value))
-            #expect(!request.useImplicitDependencies)
-            let details = try await coordinator.mainProductDetails()
-            expectNoDifference(details.productName, "OtherApp")
-            await coordinator.close()
-        } catch {
-            await coordinator.close()
-            throw error
+        let selection = try #require(description.resolved)
+        let parameters = ConfiguredBuild.Parameters()
+        try await description.snapshot.withConfiguredBuild(parameters) { build in
+            try await build.withScope(.test(.scheme("Secondary"), triple: triple)) { scoped in
+                expectNoDifference(try scoped.applicationGUID(), selection.application?.value)
+                let request = scoped.buildRequest()
+                expectNoDifference(request.configuredTargets.map(\.guid), selection.buildTargets.map(\.value))
+                #expect(!request.useImplicitDependencies)
+                let application = try await scoped.application()
+                expectNoDifference(application.name, "OtherApp")
+            }
         }
     }
     #endif
@@ -215,10 +231,18 @@ struct XcodeSchemeTests {
 
     private let triple = "arm64-apple-ios-simulator"
 
+    private struct Description {
+        var snapshot: ProjectSnapshot
+        /// The resolved scheme, or `nil` if no scheme was given.
+        var resolved: BuildScope.ResolvedTargets?
+        var basePIF: XPIF.Container { snapshot.basePIF }
+    }
+
     private func describe(
         scheme: String?, container: String = "Schemes.xcworkspace", root: URL? = nil
-    ) async throws -> BuildDescription {
-        try await XToolProject.testXcode((root ?? projects()).appending(path: container))
-            .describe(configuration: .debug, triple: triple, scheme: scheme)
+    ) async throws -> Description {
+        let snapshot = try await XToolProject.testXcode((root ?? projects()).appending(path: container)).load()
+        let resolved = try scheme.map { try BuildScope.test(.scheme($0)).resolveTargets(in: snapshot) }
+        return Description(snapshot: snapshot, resolved: resolved)
     }
 }

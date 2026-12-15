@@ -199,53 +199,50 @@ struct XcodeWorkspacePIFBuilderTests {
         #else
         let triple = "arm64-apple-ios"
         #endif
-        let description = try await XToolProject.testXcode(url).describe(configuration: .debug, triple: triple)
-        let coordinator = try await BuildCoordinator(description: description)
-        do {
-            let guid = try await coordinator.mainProductGUID()
-            let details = try await coordinator.mainProductDetails()
-            #expect(details.output.lastPathComponent == "CustomApp.app")
-            var request = await coordinator.buildRequest
-            request.configuredTargets = [
-                SWBConfiguredTarget(guid: guid),
-            ]
-            request.parameters.overrides.synthesized?.set(value: "NO", for: "CODE_SIGNING_ALLOWED")
-            request.parameters.overrides.synthesized?.set(value: "NO", for: "COMPILER_INDEX_STORE_ENABLE")
-            let derived = directory.appending(path: "DerivedData")
-            request.parameters.arenaInfo = SWBArenaInfo(
-                derivedDataPath: derived.path, buildProductsPath: derived.appending(path: "Products").path,
-                buildIntermediatesPath: derived.appending(path: "Intermediates").path, pchPath: derived.path,
-                indexRegularBuildProductsPath: nil, indexRegularBuildIntermediatesPath: nil,
-                indexPCHPath: derived.path, indexDataStoreFolderPath: nil, indexEnableDataStore: false
-            )
-            let manager = await coordinator.sessionManager
-            let output = URL(filePath: try await manager.session.evaluateMacroAsString(
-                "TARGET_BUILD_DIR", level: .target(guid),
-                buildParameters: request.parameters, overrides: nil
-            ))
-            let operation = try await manager.createBuildOperation(request: request)
-            var errors: [String] = []
-            for await event in try await operation.start() {
-                if case .diagnostic(let diagnostic) = event, diagnostic.kind == .error {
-                    errors.append(diagnostic.message)
+        let snapshot = try await XToolProject.testXcode(url).load()
+        try await snapshot.withConfiguredBuild(ConfiguredBuild.Parameters()) { build in
+            try await build.withScope(.test(triple: triple)) { scoped in
+                let guid = try scoped.applicationGUID()
+                let details = try await scoped.application()
+                #expect(details.output.lastPathComponent == "CustomApp.app")
+                var request = scoped.buildRequest()
+                request.configuredTargets = [
+                    SWBConfiguredTarget(guid: guid),
+                ]
+                request.parameters.overrides.synthesized?.set(value: "NO", for: "CODE_SIGNING_ALLOWED")
+                request.parameters.overrides.synthesized?.set(value: "NO", for: "COMPILER_INDEX_STORE_ENABLE")
+                let derived = directory.appending(path: "DerivedData")
+                request.parameters.arenaInfo = SWBArenaInfo(
+                    derivedDataPath: derived.path, buildProductsPath: derived.appending(path: "Products").path,
+                    buildIntermediatesPath: derived.appending(path: "Intermediates").path, pchPath: derived.path,
+                    indexRegularBuildProductsPath: nil, indexRegularBuildIntermediatesPath: nil,
+                    indexPCHPath: derived.path, indexDataStoreFolderPath: nil, indexEnableDataStore: false
+                )
+                let manager = build.swiftBuildSession
+                let output = URL(filePath: try await manager.session.evaluateMacroAsString(
+                    "TARGET_BUILD_DIR", level: .target(guid),
+                    buildParameters: request.parameters, overrides: nil
+                ))
+                let operation = try await manager.createBuildOperation(request: request)
+                var errors: [String] = []
+                for await event in try await operation.start() {
+                    if case .diagnostic(let diagnostic) = event, diagnostic.kind == .error {
+                        errors.append(diagnostic.message)
+                    }
+                }
+                await operation.waitForCompletion()
+                #expect(operation.state == .succeeded, "Build errors: \(errors)")
+                #expect(FileManager.default.fileExists(atPath: output.appending(path: "CustomApp.app/CustomApp").path))
+                let embeddedBinary = output.appending(path: "CustomApp.app/Frameworks/Support.framework/Support")
+                #expect(FileManager.default.fileExists(atPath: embeddedBinary.path))
+                if synchronizedFolders {
+                    #expect(FileManager.default.fileExists(atPath: output.appending(path: "CustomApp.app/Resource.txt").path))
+                    #expect(FileManager.default.fileExists(atPath: output
+                        .appending(path: "CustomApp.app/fr.lproj/Localizable.strings").path))
+                    #expect(FileManager.default.fileExists(atPath: embeddedBinary.deletingLastPathComponent()
+                        .appending(path: "Resource.txt").path))
                 }
             }
-            await operation.waitForCompletion()
-            #expect(operation.state == .succeeded, "Build errors: \(errors)")
-            #expect(FileManager.default.fileExists(atPath: output.appending(path: "CustomApp.app/CustomApp").path))
-            let embeddedBinary = output.appending(path: "CustomApp.app/Frameworks/Support.framework/Support")
-            #expect(FileManager.default.fileExists(atPath: embeddedBinary.path))
-            if synchronizedFolders {
-                #expect(FileManager.default.fileExists(atPath: output.appending(path: "CustomApp.app/Resource.txt").path))
-                #expect(FileManager.default.fileExists(atPath: output
-                    .appending(path: "CustomApp.app/fr.lproj/Localizable.strings").path))
-                #expect(FileManager.default.fileExists(atPath: embeddedBinary.deletingLastPathComponent()
-                    .appending(path: "Resource.txt").path))
-            }
-            await coordinator.close()
-        } catch {
-            await coordinator.close()
-            throw error
         }
     }
     #endif

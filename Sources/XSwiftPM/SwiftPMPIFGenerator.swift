@@ -11,6 +11,15 @@ import Dependencies
 import Foundation
 import XUtils
 
+/// A package graph's PIF, and information about it that the PIF doesn't capture.
+package struct GeneratedPIF: Sendable {
+    package var pif: Data
+    /// Header files, keyed by PIF target GUID.
+    package var headers: [String: Set<String>]
+    /// DocC catalogs, keyed by PIF target GUID.
+    package var doccCatalogs: [String: Set<String>]
+}
+
 /// Resolves a package graph and generates its PIF using SwiftPM in-process.
 ///
 /// This is equivalent to `swift package dump-pif --experimental-build-dylibs-as-frameworks`.
@@ -31,8 +40,8 @@ package struct SwiftPMPIFGenerator: Sendable {
         self.disableSandbox = disableSandbox
     }
 
-    /// Returns the PIF JSON for the package at `packagePath`.
-    package func generatePIF(packagePath: URL) async throws -> Data {
+    /// Returns the PIF for the package at `packagePath`.
+    package func generatePIF(packagePath: URL) async throws -> GeneratedPIF {
         // like the SwiftPM CLI (which chdirs into the package), use the package's real path.
         let packageRoot = try Basics.resolveSymlinks(
             Basics.AbsolutePath(validating: packagePath.standardizedFileURL.path)
@@ -43,7 +52,7 @@ package struct SwiftPMPIFGenerator: Sendable {
         )
     }
 
-    /// Returns the PIF JSON for a graph of `dependencies`, without a root package.
+    /// Returns the PIF for a graph of `dependencies`, without a root package.
     ///
     /// This is how Xcode resolves the package dependencies of a project or workspace.
     ///
@@ -59,7 +68,7 @@ package struct SwiftPMPIFGenerator: Sendable {
         resolvedFile: URL,
         configurationDirectory: URL,
         xcode: XcodePackageIntegration
-    ) async throws -> Data {
+    ) async throws -> GeneratedPIF {
         let fileSystem = Basics.localFileSystem
         let scratchDirectory = try Basics.AbsolutePath(validating: scratchDirectory.path)
         let location = try Workspace.Location(
@@ -82,7 +91,7 @@ package struct SwiftPMPIFGenerator: Sendable {
         rootInput: PackageGraphRootInput,
         location: Workspace.Location,
         xcode: XcodePackageIntegration? = nil
-    ) async throws -> Data {
+    ) async throws -> GeneratedPIF {
         let fileSystem = Basics.localFileSystem
         try fileSystem.createDirectory(location.scratchDirectory, recursive: true)
         let lock = try Self.lockScratchDirectory(location.scratchDirectory)
@@ -126,9 +135,20 @@ package struct SwiftPMPIFGenerator: Sendable {
         withExtendedLifetime(workspaceDelegate) {}
         try Self.checkErrors(scope, "Failed to load package graph.")
 
-        let pif = try await context.generatePIF(graph: graph)
+        let result = try await context.generatePIF(graph: graph)
         try Self.checkErrors(scope, "Failed to generate package PIF.")
-        return Data(pif.utf8)
+        var headers: [String: Set<String>] = [:]
+        var doccCatalogs: [String: Set<String>] = [:]
+        for moduleOrProduct in result.accompanyingMetadata {
+            guard let guid = moduleOrProduct.pifTarget?.id.value else { continue }
+            if !moduleOrProduct.headerFiles.isEmpty {
+                headers[guid, default: []].formUnion(moduleOrProduct.headerFiles.map(\.pathString))
+            }
+            if !moduleOrProduct.doccCatalogs.isEmpty {
+                doccCatalogs[guid, default: []].formUnion(moduleOrProduct.doccCatalogs.map(\.pathString))
+            }
+        }
+        return GeneratedPIF(pif: Data(result.pif.utf8), headers: headers, doccCatalogs: doccCatalogs)
     }
 
     /// Mirrors the configuration that the SwiftPM CLI (`SwiftCommandState`) uses by default.
@@ -180,7 +200,7 @@ package struct SwiftPMPIFGenerator: Sendable {
 
         /// Equivalent to `SwiftBuildSystem.generatePIF`, but with a placeholder for the host build products
         /// directory. This also avoids spinning up a Swift Build session just to compute that directory.
-        func generatePIF(graph: ModulesGraph) async throws -> String {
+        func generatePIF(graph: ModulesGraph) async throws -> PIFGenerationResult {
             let pluginWorkingDirectory = location.pluginWorkingDirectory
             return try await PIFBuilder.generatePIF(
                 buildParameters: buildParameters(),
@@ -209,7 +229,7 @@ package struct SwiftPMPIFGenerator: Sendable {
                 makeBuildDelegate: xcode.map { xcode in
                     { XcodePackagePIFBuilderDelegate(package: $0, xcode: xcode) }
                 }
-            ).pif
+            )
         }
 
         private func buildParameters() throws -> BuildParameters {

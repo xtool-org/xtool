@@ -26,7 +26,7 @@ struct XcodePackagePIFBuilderTests {
         let loaded = try #require(builder.projects.values.first)
         #expect(!loaded.references.contains { $0.url?.lastPathComponent == "Account.swift" })
         let temporary = try TemporaryDirectory(name: "DiscoveredPackages")
-        let packages = try await XcodePackagePIFBuilder(builder: builder, rootDirectory: temporary.url).build()
+        let packages = try await XcodePackagePIFBuilder(builder: builder, rootDirectory: temporary.url).build().projects
         let workspace = try builder.build(packageProjects: packages)
         let account = try #require(packages.flatMap(\.targets).first { $0.common.name == "Account-product" })
         #expect(workspace.projects[0].targets[0].common.dependencies.contains { $0.targetId == account.id })
@@ -91,43 +91,40 @@ struct XcodePackagePIFBuilderTests {
         let triple = "arm64-apple-ios"
         #endif
         let description = try await XToolProject.testXcode(fixtures.appending(path: "Packages.xcodeproj"))
-            .describe(configuration: .debug, triple: triple)
+            .load()
         let package = try #require(description.basePIF.workspace.projects.first { $0.id == "PACKAGE:localpackage" })
         #expect(package.targets.contains { $0.common.name == "Helper" })
         #expect(!package.targets.contains { $0.common.name.contains("Tests") })
-        let coordinator = try await BuildCoordinator(description: description)
-        do {
-            var request = await coordinator.buildRequest
-            let guid = try await coordinator.mainProductGUID()
-            request.configuredTargets = [SWBConfiguredTarget(guid: guid)]
-            request.parameters.overrides.synthesized?.set(value: "NO", for: "CODE_SIGNING_ALLOWED")
-            request.parameters.overrides.synthesized?.set(value: "NO", for: "COMPILER_INDEX_STORE_ENABLE")
-            let derived = temporary.url.appending(path: "DerivedData")
-            request.parameters.arenaInfo = SWBArenaInfo(
-                derivedDataPath: derived.path, buildProductsPath: derived.appending(path: "Products").path,
-                buildIntermediatesPath: derived.appending(path: "Intermediates").path, pchPath: derived.path,
-                indexRegularBuildProductsPath: nil, indexRegularBuildIntermediatesPath: nil,
-                indexPCHPath: derived.path, indexDataStoreFolderPath: nil, indexEnableDataStore: false
-            )
-            let manager = await coordinator.sessionManager
-            let output = URL(filePath: try await manager.session.evaluateMacroAsString(
-                "TARGET_BUILD_DIR", level: .target(guid),
-                buildParameters: request.parameters, overrides: nil
-            ))
-            let operation = try await manager.createBuildOperation(request: request)
-            var errors: [String] = []
-            for await event in try await operation.start() {
-                if case .diagnostic(let diagnostic) = event, diagnostic.kind == .error { errors.append(diagnostic.message) }
+        try await description.withConfiguredBuild(ConfiguredBuild.Parameters()) { build in
+            try await build.withScope(.test(triple: triple)) { scoped in
+                let guid = try scoped.applicationGUID()
+                var request = scoped.buildRequest()
+                request.configuredTargets = [SWBConfiguredTarget(guid: guid)]
+                request.parameters.overrides.synthesized?.set(value: "NO", for: "CODE_SIGNING_ALLOWED")
+                request.parameters.overrides.synthesized?.set(value: "NO", for: "COMPILER_INDEX_STORE_ENABLE")
+                let derived = temporary.url.appending(path: "DerivedData")
+                request.parameters.arenaInfo = SWBArenaInfo(
+                    derivedDataPath: derived.path, buildProductsPath: derived.appending(path: "Products").path,
+                    buildIntermediatesPath: derived.appending(path: "Intermediates").path, pchPath: derived.path,
+                    indexRegularBuildProductsPath: nil, indexRegularBuildIntermediatesPath: nil,
+                    indexPCHPath: derived.path, indexDataStoreFolderPath: nil, indexEnableDataStore: false
+                )
+                let manager = build.swiftBuildSession
+                let output = URL(filePath: try await manager.session.evaluateMacroAsString(
+                    "TARGET_BUILD_DIR", level: .target(guid),
+                    buildParameters: request.parameters, overrides: nil
+                ))
+                let operation = try await manager.createBuildOperation(request: request)
+                var errors: [String] = []
+                for await event in try await operation.start() {
+                    if case .diagnostic(let diagnostic) = event, diagnostic.kind == .error { errors.append(diagnostic.message) }
+                }
+                await operation.waitForCompletion()
+                #expect(operation.state == .succeeded, "Build errors: \(errors)")
+                #expect(FileManager.default.fileExists(atPath: output.appending(path: "App.app/App").path))
+                let resource = output.appending(path: "App.app/LocalPackage_Library.bundle/Message.txt")
+                expectNoDifference(try String(contentsOf: resource, encoding: .utf8), "Package fixture\n")
             }
-            await operation.waitForCompletion()
-            #expect(operation.state == .succeeded, "Build errors: \(errors)")
-            #expect(FileManager.default.fileExists(atPath: output.appending(path: "App.app/App").path))
-            let resource = output.appending(path: "App.app/LocalPackage_Library.bundle/Message.txt")
-            expectNoDifference(try String(contentsOf: resource, encoding: .utf8), "Package fixture\n")
-            await coordinator.close()
-        } catch {
-            await coordinator.close()
-            throw error
         }
     }
 
@@ -153,7 +150,7 @@ struct XcodePackagePIFBuilderTests {
             repositoryURL: repository.absoluteString, versionConstraint: .version("1.2.3")
         )), traits: [])]
         let builder = try XcodePIFBuilder(project: project)
-        let packages = try await XcodePackagePIFBuilder(builder: builder, rootDirectory: temporary.url).build()
+        let packages = try await XcodePackagePIFBuilder(builder: builder, rootDirectory: temporary.url).build().projects
         let package = try #require(packages.first { $0.id == "PACKAGE:remotelibrary" })
         #expect(package.projectDir.contains("/checkouts/RemoteLibrary"))
         let product = try #require(package.targets.first { $0.common.name == "Library-product" })

@@ -22,7 +22,8 @@ actor XToolBuildServer: QueueBasedMessageHandler {
     private let connectionToUnderlyingBuildServer: LocalConnection
     private let connectionFromUnderlyingBuildServer: LocalConnection
     private let connectionToClient: any LanguageServerProtocol.Connection
-    private var coordinator: BuildCoordinator?
+    /// The build server's own configured build: index preparation uses its own build arena.
+    private var build: ConfiguredBuild?
     private let triple: String
     private let scheme: String?
     private let exitHandler: @Sendable (Int) -> Void
@@ -60,23 +61,28 @@ actor XToolBuildServer: QueueBasedMessageHandler {
                 throw Console.Error("`xtool dev build-server` requires Swift 6.4 or later")
             }
             let project = try await XToolProject.discover(start: directory)
-            let description = try await project.describe(configuration: .debug, triple: triple, scheme: scheme)
-            let pif = description.basePIF
-            let coordinator = try await BuildCoordinator(description: description)
-            var buildRequest = await coordinator.buildRequest
-            // The transport may have closed while the coordinator was being created.
+            let snapshot = try await project.load()
+            let build = try await ConfiguredBuild(
+                snapshot: snapshot, parameters: ConfiguredBuild.Parameters(arena: .index)
+            )
+            // The transport may have closed while the build was being configured.
             guard state == .initializing else {
-                await coordinator.close()
+                await build.close()
                 throw CancellationError()
             }
-            self.coordinator = coordinator
-            packageRoot = URL(filePath: pif.workspace.path)
-            headersByTargetGUID = Self.headerMapping(in: pif)
-            buildRequest.configuredTargets = [SWBConfiguredTarget(guid: XPIF.Workspace.umbrellaTargetGUID.value)]
-            buildRequest = buildRequest.withIndexBuildArena()
+            self.build = build
+            // The build server covers every target, but still reject unknown schemes.
+            let scope = BuildScope(targets: .all, configuration: .debug, triple: triple)
+            if let scheme = scheme ?? snapshot.project.base.schema.scheme {
+                var schemeScope = scope
+                schemeScope.targets = .scheme(scheme)
+                _ = try schemeScope.resolveTargets(in: snapshot)
+            }
+            packageRoot = URL(filePath: snapshot.basePIF.workspace.path)
+            headersByTargetGUID = snapshot.sources.headers
             let server = SWBBuildServer(
-                session: coordinator.sessionManager.session,
-                buildRequest: buildRequest,
+                session: build.swiftBuildSession.session,
+                buildRequest: try await build.request(for: scope, targets: scope.resolveTargets(in: snapshot)),
                 connectionToClient: connectionFromUnderlyingBuildServer,
                 exitHandler: exitHandler
             )
@@ -98,8 +104,8 @@ actor XToolBuildServer: QueueBasedMessageHandler {
         state = .closed
         connectionToUnderlyingBuildServer.close()
         connectionFromUnderlyingBuildServer.close()
-        await coordinator?.close()
-        coordinator = nil
+        await build?.close()
+        build = nil
     }
 
     func handle(notification: some NotificationType) async {
@@ -301,42 +307,6 @@ actor XToolBuildServer: QueueBasedMessageHandler {
         return options
     }
 
-    static func headerMapping(in pif: XPIF.Container) -> [String: Set<URL>] {
-        var result: [String: Set<URL>] = [:]
-        for project in pif.workspace.projects {
-            var files: [XPIF.GUID: URL] = [:]
-            func collect(_ reference: XPIF.Reference, parent: URL) {
-                let common: XPIF.ReferenceCommon
-                switch reference {
-                case .file(let file): common = file.common
-                case .group(let group): common = group.common
-                }
-                let base: URL
-                switch common.pathBase {
-                case .absolute: base = URL(filePath: "/")
-                case .groupDir: base = parent
-                case .buildSetting("SOURCE_ROOT"): base = URL(filePath: project.projectDir)
-                case .buildSetting: return
-                }
-                let url = base.appending(path: common.path)
-                switch reference {
-                case .file: files[common.id] = url
-                case .group(let group): group.subitems.forEach { collect($0, parent: url) }
-                }
-            }
-            collect(.group(project.mainGroup), parent: URL(filePath: project.projectDir))
-            for target in project.targets {
-                for phase in target.common.buildPhases {
-                    guard case .headers(let phase) = phase else { continue }
-                    for file in phase.common.files {
-                        guard case .reference(let id) = file.ref, let url = files[id] else { continue }
-                        result[target.id.value, default: []].insert(url)
-                    }
-                }
-            }
-        }
-        return result
-    }
 }
 
 private extension BuildTargetIdentifier {
