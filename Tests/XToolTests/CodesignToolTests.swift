@@ -6,6 +6,7 @@ import Foundation
 import Testing
 import XKit
 import X509
+import XUtils
 @testable import XToolSupport
 
 @Suite(.dependency(\.signer, DependencyValues.live.signer))
@@ -262,10 +263,13 @@ struct CodesignToolTests {
             try original.write(to: path)
             let xml = Data("<plist><dict><key>value</key><string>\(value)</string></dict></plist>".utf8)
             try xml.write(to: root.appending(path: "entitlements.plist"))
-            let result = try await CodesignTool().execute(
-                commandLine: ["codesign", "--force", "--sign", "-", "--entitlements", "entitlements.plist", path.path],
-                workingDirectory: root.path, environment: [:]
-            )
+            let result = try await withDependencies {
+                $0.workingDirectory = root
+            } operation: {
+                try await CodesignTool().execute(
+                    commandLine: ["codesign", "--force", "--sign", "-", "--entitlements", "entitlements.plist", path.path]
+                )
+            }
             guard case .result(.exit(let status), _, let stderr) = result else {
                 Issue.record("Expected a tool exit status")
                 continue
@@ -290,9 +294,11 @@ struct CodesignToolTests {
             ["--force", "--sign", "-", "--preserve-metadata=requirements"],
             ["--force", "--sign", "-", "--options", "runtime"],
         ] {
-            let result = try await CodesignTool().execute(
-                commandLine: ["codesign"] + arguments + [path.path], workingDirectory: root.path, environment: [:]
-            )
+            let result = try await withDependencies {
+                $0.workingDirectory = root
+            } operation: {
+                try await CodesignTool().execute(commandLine: ["codesign"] + arguments + [path.path])
+            }
             guard case .result(.exit(let status), _, let stderr) = result else {
                 Issue.record("Expected a tool exit status")
                 continue
@@ -309,10 +315,11 @@ struct CodesignToolTests {
     }
 
     private func sign(_ arguments: [String], in directory: URL) async throws {
-        let result = try await CodesignTool().execute(
-            commandLine: ["codesign", "--force", "--sign", "-", "--timestamp=none"] + arguments,
-            workingDirectory: directory.path, environment: [:]
-        )
+        let result = try await withDependencies {
+            $0.workingDirectory = directory
+        } operation: {
+            try await CodesignTool().execute(commandLine: ["codesign", "--force", "--sign", "-", "--timestamp=none"] + arguments)
+        }
         guard case .result(.exit(let status), _, let stderr) = result else {
             Issue.record("Expected a tool exit status")
             return

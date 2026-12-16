@@ -59,7 +59,8 @@ struct PackOperation {
     func run<R>(
         _ body: (ProjectBuildResult, BuildCoordinator) async throws -> R
     ) async throws -> R {
-        let project = try await XToolProject.discover(start: URL(filePath: "."))
+        let directory = d.workingDirectory
+        let project = try await XToolProject.discover(start: directory)
 
         await project.tryEnsureLSPConfig()
 
@@ -90,7 +91,7 @@ struct DevXcodeCommand: AsyncParsableCommand {
     )
 
     func run() async throws {
-        let project = try await XToolProject.discover(start: URL(filePath: "."))
+        let project = try await XToolProject.discover(start: d.workingDirectory)
         guard case .swiftPM(let swiftPM) = project else {
             throw Console.Error("generate-xcode-project requires a SwiftPM-based project")
         }
@@ -385,15 +386,17 @@ struct SimInstallOperation {
                 group.addTask { try await hotReloader.watch() }
             }
 
-            try await Subprocess.run(
-                .path(simctl),
-                arguments: Arguments(["launch"] + launchFlags + [simulator, bundleID]),
-                environment: .inherit.updating(hotReloader?.launchEnvironment ?? [:]),
-                platformOptions: .withGracefulShutDown,
-                output: .xtoolOutput(),
-                error: .xtoolError(),
-            )
-            .checkSuccess()
+            try await withXToolOutput { output, error in
+                try await Subprocess.run(
+                    .path(simctl),
+                    arguments: Arguments(["launch"] + launchFlags + [simulator, bundleID]),
+                    environment: .inherit.updating(hotReloader?.launchEnvironment ?? [:]),
+                    platformOptions: .withGracefulShutDown,
+                    output: output,
+                    error: error,
+                )
+                .checkSuccess()
+            }
 
             // With the console attached, `launch` returns once the app exits, so we're done.
             // Otherwise it returns immediately, so keep watching until we're interrupted.

@@ -1,6 +1,8 @@
 #if !os(macOS)
+import Dependencies
 import Foundation
 import Testing
+import XUtils
 @testable import XToolSupport
 
 struct AssetCatalogToolTests {
@@ -8,9 +10,7 @@ struct AssetCatalogToolTests {
         // SwiftBuild discovers actool with this invocation, then decodes
         // `com.apple.<tool basename>.version` from stdout.
         let result = try await AssetCatalogTool().execute(
-            commandLine: ["/usr/bin/actool", "--version", "--output-format", "xml1"],
-            workingDirectory: nil,
-            environment: [:],
+            commandLine: ["/usr/bin/actool", "--version", "--output-format", "xml1"]
         )
         guard case .result(.exit(0), let stdout, _) = result else {
             Issue.record("Unexpected result: \(result)")
@@ -40,18 +40,18 @@ struct AssetCatalogToolTests {
         }
         """.utf8).write(to: color.appendingPathComponent("Contents.json"))
 
-        let result = try await AssetCatalogTool().execute(
-            commandLine: [
+        let result = try await withDependencies {
+            $0.workingDirectory = root
+        } operation: {
+            try await AssetCatalogTool().execute(commandLine: [
                 "actool", "--output-format", "human-readable-text",
                 "--accent-color", "Accent",
                 "--output-partial-info-plist", "out/partial.plist",
                 "--export-dependency-info", "out/deps",
                 "--platform", "iphoneos", "--minimum-deployment-target", "17.0",
                 "--compile", "out", "Assets.xcassets",
-            ],
-            workingDirectory: root.path,
-            environment: [:],
-        )
+            ])
+        }
         guard case .result(.exit(0), let stdout, _) = result else {
             Issue.record("Unexpected result: \(result)")
             return
@@ -63,11 +63,7 @@ struct AssetCatalogToolTests {
     }
 
     @Test func reportsErrorsOnStdout() async throws {
-        let result = try await AssetCatalogTool().execute(
-            commandLine: ["actool", "--bogus-flag"],
-            workingDirectory: nil,
-            environment: [:],
-        )
+        let result = try await AssetCatalogTool().execute(commandLine: ["actool", "--bogus-flag"])
         guard case .result(.exit(1), let stdout, _) = result else {
             Issue.record("Unexpected result: \(result)")
             return

@@ -1,3 +1,4 @@
+import Dependencies
 import Foundation
 import XUtils
 import XPIF
@@ -68,7 +69,12 @@ enum XToolProject {
     }
 
     func tryEnsureLSPConfig(quiet: Bool = false) async {
-        await LSPConfig.tryEnsure(using: base.schema, quiet: quiet, currentDirectory: base.rootDirectory)
+        let schema = base.schema
+        await withDependencies {
+            $0.workingDirectory = base.rootDirectory
+        } operation: {
+            await LSPConfig.tryEnsure(using: schema, quiet: quiet)
+        }
     }
 
     func describe(

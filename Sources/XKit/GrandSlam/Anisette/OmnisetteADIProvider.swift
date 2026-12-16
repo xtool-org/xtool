@@ -1,12 +1,13 @@
 import Foundation
 import Dependencies
+import XUtils
 
 struct OmnisetteADIProvider: RawADIProvider {
     @Dependency(\.httpClient) private var client
 
     private static let baseDefaultURL = URL(string: "https://ani.sidestore.io")!
     private static var defaultURL: URL {
-        if let url = ProcessInfo.processInfo.environment["XTL_OMNISETTE_URL"], let baseURL = URL(string: url) {
+        if let url = d.configuration[.omnisetteURL], let baseURL = URL(string: url) {
             return baseURL
         }
         return baseDefaultURL

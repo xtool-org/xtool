@@ -91,7 +91,7 @@ package struct SwiftPMPIFGenerator: Sendable {
         let scope = ObservabilitySystem { _, diagnostic in Self.report(diagnostic) }.topScope
 
         // xcrun passes an SDKROOT that messes with our sdk configuration
-        var processEnvironment = ProcessInfo.processInfo.environment
+        var processEnvironment = d.rawProcessEnvironment.variables()
         processEnvironment["SDKROOT"] = nil
         let environment = Basics.Environment(processEnvironment)
 

@@ -27,6 +27,13 @@ extension FilePath {
 }
 #endif
 
+extension URL {
+    /// The URL's path, as a `FilePath`.
+    package var filePath: FilePath {
+        FilePath(path)
+    }
+}
+
 extension FileDescriptor {
     /// Writes every byte, waiting for capacity if the descriptor is nonblocking.
     package func writeAllWaiting(_ bytes: UnsafeRawBufferPointer) throws {

@@ -115,6 +115,7 @@ let package = Package(
         .target(
             name: "XcodePIFConversion",
             dependencies: [
+                "XUtils",
                 "XPIF",
                 "XcodeProjects",
                 "XToolMacros",
@@ -151,6 +152,7 @@ let package = Package(
             name: "XUtils",
             dependencies: [
                 "CXKit",
+                "XToolMacros",
                 .product(name: "ConcurrencyExtras", package: "swift-concurrency-extras"),
                 .product(name: "Dependencies", package: "swift-dependencies"),
                 .product(name: "SystemPackage", package: "swift-system"),
@@ -258,6 +260,7 @@ let package = Package(
             name: "StringCatalogs",
             dependencies: [
                 "XCLIUtils",
+                "XUtils",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ],
             swiftSettings: swiftSettings,

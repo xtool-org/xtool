@@ -1,6 +1,7 @@
 import ArgumentParser
 import Foundation
 import XCLIUtils
+import XUtils
 
 /// Implements the parts of Xcode's `xcstringstool` that SwiftBuild invokes:
 ///
@@ -11,15 +12,8 @@ package struct XCStringsTool: EmulatedTool {
 
     package init() {}
 
-    package func execute(
-        commandLine: [String],
-        workingDirectory: String?,
-        environment: [String: String]
-    ) async throws -> EmulatedToolResult {
-        let directory = URL(
-            fileURLWithPath: workingDirectory ?? FileManager.default.currentDirectoryPath,
-            isDirectory: true,
-        )
+    package func execute(commandLine: [String]) async throws -> EmulatedToolResult {
+        let directory = d.workingDirectory
         var output = Output()
         let status: Int32
         do {

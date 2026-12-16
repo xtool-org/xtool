@@ -310,7 +310,7 @@ struct DarwinToolchainInstaller {
             url: url,
             destination: root,
             displayName: "Darwin tools",
-            envOverride: "XTL_TOOLSET_TARBALL",
+            envOverride: .toolsetTarball,
         )
 
         let emulatorURL = root.appending(path: "bin/xtool-emulate-tool")
@@ -343,7 +343,7 @@ struct DarwinToolchainInstaller {
             url: url,
             destination: tmpMacrosDir,
             displayName: "OpenAppleMacros",
-            envOverride: "XTL_OAM_TARBALL",
+            envOverride: .oamTarball,
         )
 
         struct MacrosInfo: Decodable {
@@ -375,14 +375,14 @@ struct DarwinToolchainInstaller {
         url: URL,
         destination directory: URL,
         displayName: String,
-        envOverride: String? = nil,
+        envOverride: ConfigurationKey? = nil,
     ) async throws {
         try FileManager.default.createDirectory(
             at: directory,
             withIntermediateDirectories: true
         )
 
-        if let envOverride, let path = ProcessInfo.processInfo.environment[envOverride] {
+        if let envOverride, let path = d.configuration[envOverride] {
             let source = URL(fileURLWithPath: path)
             if source.dirExists {
                 d.out.print("[Copying \(displayName)] \(source.path)")

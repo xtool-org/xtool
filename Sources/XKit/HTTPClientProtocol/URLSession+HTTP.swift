@@ -11,6 +11,7 @@ import ConcurrencyExtras
 import OpenAPIRuntime
 import OpenAPIURLSession
 import Dependencies
+import XUtils
 
 public struct UnknownHTTPError: Error {}
 
@@ -45,7 +46,9 @@ private struct Client: HTTPClientProtocol {
             _ session: URLSession,
             didReceive challenge: URLAuthenticationChallenge
         ) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
-            if ProcessInfo.processInfo.environment["XTL_DISABLE_TLS_VALIDATION"] == "1",
+            // Delegate callbacks don't run in a command, so this is the process's setting: hence
+            // `.persistentConfig`.
+            if d.configuration[.disableTLSValidation] == "1",
                let trust = challenge.protectionSpace.serverTrust {
                 return (.useCredential, URLCredential(trust: trust))
             } else {
