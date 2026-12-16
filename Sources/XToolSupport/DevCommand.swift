@@ -1,5 +1,6 @@
 import XCLIUtils
 import XPIF
+import Projserver
 import Foundation
 import ArgumentParser
 import XKit
@@ -71,6 +72,20 @@ struct PackOperation {
     func run<R>(
         _ body: (ProjectBuildResult, ConfiguredBuild) async throws -> R
     ) async throws -> R {
+        let project = try await configure()
+        let result = try await run(project) { $0 }
+        return try await body(result, project.build)
+    }
+
+    /// Builds the project, then invokes `body` before any other build can replace the app.
+    ///
+    /// Use this to modify the app in place. Other builds of the project wait for `body`, so it shouldn't
+    /// do anything open-ended, like running the app.
+    func run<R: Sendable>(exclusively body: (ProjectBuildResult) async throws -> R) async throws -> R {
+        try await run(configure(), exclusively: body)
+    }
+
+    private func configure() async throws -> (directory: URL, build: ConfiguredBuild) {
         let directory = d.workingDirectory
         let project = try await XToolProject.discover(start: directory)
 
@@ -82,10 +97,21 @@ struct PackOperation {
             options: ProjectModel.Options(disableSandbox: buildOptions.disableSandbox)
         )
         let build = try await model.configuredBuild(for: ConfiguredBuild.Parameters(hotReloadable: hotReloadable))
-        let result = try await build.withScope(scope) { scoped in
-            try await ProjectBuildOperation(build: scoped, verbose: buildOptions.verbose).run()
+        return (model.directory, build)
+    }
+
+    private func run<R: Sendable>(
+        _ project: (directory: URL, build: ConfiguredBuild),
+        exclusively body: (ProjectBuildResult) async throws -> R
+    ) async throws -> R {
+        @Dependency(\.projectStore) var projectStore
+        let (scope, verbose) = (scope, buildOptions.verbose)
+        return try await projectStore.withExclusiveBuild(directory: project.directory) {
+            let result = try await project.build.withScope(scope) { scoped in
+                try await ProjectBuildOperation(build: scoped, verbose: verbose).run()
+            }
+            return try await body(result)
         }
-        return try await body(result, build)
     }
 }
 
@@ -107,7 +133,7 @@ struct DevXcodeCommand: AsyncParsableCommand {
     }
 }
 
-struct DevBuildCommand: AsyncParsableCommand {
+struct DevBuildCommand: ProjserverCommand {
     static let configuration = CommandConfiguration(
         commandName: "build",
         abstract: "Build iOS app",
@@ -117,6 +143,7 @@ struct DevBuildCommand: AsyncParsableCommand {
     )
 
     @OptionGroup var packOptions: PackOperation.BuildOptions
+    @OptionGroup var projserverOptions: ProjserverOptions
 
     @Flag(
         name: .shortAndLong,
@@ -149,55 +176,57 @@ struct DevBuildCommand: AsyncParsableCommand {
         let url = try await PackOperation(
             triple: triple,
             buildOptions: packOptions
-        ).run().url
+        ).run(exclusively: { result in
+            if let signingAuthToken { try await signApp(at: result.url, token: signingAuthToken) }
+            return ipa ? try await packageApp(at: result.url) : result.url
+        })
 
-        if let signingAuthToken {
-            let installDelegate = XToolInstallerDelegate()
-            let installer = IntegratedInstaller(
-                auth: signingAuthToken.authData(),
-                delegate: installDelegate
-            )
-            do {
-                defer {
-                    await installDelegate.finish()
-                    d.out.print()
-                }
-                try await installer.signInPlace(app: url)
-            } catch let error as CancellationError {
-                throw error
-            } catch {
-                d.out.print("Error: \(error)")
-                throw ExitCode.failure
+        d.out.print("Wrote to \(url.path)")
+    }
+
+    private func signApp(at url: URL, token: AuthToken) async throws {
+        let installDelegate = XToolInstallerDelegate()
+        let installer = IntegratedInstaller(
+            auth: token.authData(),
+            delegate: installDelegate
+        )
+        do {
+            defer {
+                await installDelegate.finish()
+                d.out.print()
+            }
+            try await installer.signInPlace(app: url)
+        } catch let error as CancellationError {
+            throw error
+        } catch {
+            d.out.print("Error: \(error)")
+            throw ExitCode.failure
+        }
+    }
+
+    /// Moves the app into an `.ipa` next to it, and returns that.
+    private func packageApp(at url: URL) async throws -> URL {
+        @Dependency(\.zipCompressor) var compressor
+        let output = url.deletingPathExtension().appendingPathExtension("ipa")
+        let tmpDir = try TemporaryDirectory(name: "Payload")
+        let payloadDir = tmpDir.url
+        try FileManager.default.moveItem(at: url, to: payloadDir.appendingPathComponent(url.lastPathComponent))
+        let ipaURL = try await compressor.compress(directory: payloadDir) { progress in
+            if let progress {
+                let percent = Int(progress * 100)
+                d.out.print("\rPackaging... \(percent)%", terminator: "")
+            } else {
+                d.out.print("\rPackaging...", terminator: "")
             }
         }
-
-        let finalURL: URL
-        if ipa {
-            @Dependency(\.zipCompressor) var compressor
-            finalURL = url.deletingPathExtension().appendingPathExtension("ipa")
-            let tmpDir = try TemporaryDirectory(name: "Payload")
-            let payloadDir = tmpDir.url
-            try FileManager.default.moveItem(at: url, to: payloadDir.appendingPathComponent(url.lastPathComponent))
-            let ipaURL = try await compressor.compress(directory: payloadDir) { progress in
-                if let progress {
-                    let percent = Int(progress * 100)
-                    d.out.print("\rPackaging... \(percent)%", terminator: "")
-                } else {
-                    d.out.print("\rPackaging...", terminator: "")
-                }
-            }
-            d.out.print()
-            try? FileManager.default.removeItem(at: finalURL)
-            try FileManager.default.moveItem(at: ipaURL, to: finalURL)
-        } else {
-            finalURL = url
-        }
-
-        d.out.print("Wrote to \(finalURL.path)")
+        d.out.print()
+        try? FileManager.default.removeItem(at: output)
+        try FileManager.default.moveItem(at: ipaURL, to: output)
+        return output
     }
 }
 
-struct DevRunCommand: AsyncParsableCommand {
+struct DevRunCommand: ProjserverCommand {
     static let configuration = CommandConfiguration(
         commandName: "run",
         abstract: "Build and run iOS app",
@@ -207,6 +236,7 @@ struct DevRunCommand: AsyncParsableCommand {
     )
 
     @OptionGroup var packOptions: PackOperation.BuildOptions
+    @OptionGroup var projserverOptions: ProjserverOptions
 
     @Flag(
         name: [.customShort("s"), .customLong("simulator")],

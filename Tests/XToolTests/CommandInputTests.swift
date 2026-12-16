@@ -37,6 +37,20 @@ struct CommandInputTests {
     }
 
     @Test
+    func prependedDataIsReadFirst() async throws {
+        let channel = DataChannel()
+        let input = CommandInput(channel: channel).prepending(Data("foo\nbar".utf8))
+        channel.write(Data("baz\nlast".utf8))
+        channel.finish(error: nil)
+
+        #expect(try await input.read(upTo: .bytes(2)) == Data("fo".utf8))
+        #expect(try await input.readLine() == "o")
+        #expect(try await input.readLine() == "barbaz")
+        #expect(try await input.read() == Data("last".utf8))
+        #expect(try await input.read() == nil)
+    }
+
+    @Test
     func lineReadAccumulatesSplitUTF8AndCRLF() async throws {
         let channel = DataChannel()
         let input = CommandInput(channel: channel)
