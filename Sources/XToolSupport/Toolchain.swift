@@ -41,7 +41,8 @@ public struct ToolchainProvider: DependencyKey, Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         )
         #else
-        let swiftTool = try await Executable.name("swift").resolveExecutablePath(in: .inherit)
+        // not the build environment's PATH: Swift is often installed elsewhere (e.g. by swiftly)
+        let swiftTool = try await Executable.name("swift").resolveInCommandPath()
         #endif
 
         struct SwiftTargetInfo: Decodable {

@@ -47,7 +47,11 @@ struct SwiftPMPIFDumper: DependencyKey, Sendable {
     }
 
     private func generator() async throws -> SwiftPMPIFGenerator {
-        SwiftPMPIFGenerator(
+        #if !os(macOS)
+        // SwiftPM copies the environment's PATH into plugin commands
+        DarwinBuildEnvironment.applyIfInstalled()
+        #endif
+        return SwiftPMPIFGenerator(
             swiftTool: URL(filePath: try await d.toolchain.swiftTool.string),
             disableSandbox: disableManifestSandbox
         )
