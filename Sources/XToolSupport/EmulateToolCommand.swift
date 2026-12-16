@@ -20,11 +20,7 @@ struct EmulateToolCommand: AsyncParsableCommand {
     var arguments: [String] = []
 
     func run() async throws {
-        let result = try await d.emulatedTools.execute(
-            commandLine: [toolName] + arguments,
-            workingDirectory: nil,
-            environment: ProcessInfo.processInfo.environment,
-        )
+        let result = try await d.emulatedTools.execute(commandLine: [toolName] + arguments)
         let status: EmulatedToolExitStatus
         switch result {
         case .deferred:

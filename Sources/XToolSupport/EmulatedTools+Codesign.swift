@@ -2,6 +2,7 @@ import ArgumentParser
 import Dependencies
 import Foundation
 import XCLIUtils
+import XUtils
 import XKit
 
 struct CodesignTool: EmulatedTool {
@@ -9,20 +10,16 @@ struct CodesignTool: EmulatedTool {
 
     var name: String { "codesign" }
 
-    func execute(
-        commandLine: [String],
-        workingDirectory: String?,
-        environment: [String: String]
-    ) async throws -> EmulatedToolResult {
+    func execute(commandLine: [String]) async throws -> EmulatedToolResult {
         do {
-            try await execute(commandLine: commandLine, workingDirectory: workingDirectory)
+            try await run(commandLine: commandLine)
             return .result(status: .exit(0), stdout: Data(), stderr: Data())
         } catch {
             return .result(status: .exit(1), stdout: Data(), stderr: Data("codesign: \(error)\n".utf8))
         }
     }
 
-    private func execute(commandLine: [String], workingDirectory: String?) async throws {
+    private func run(commandLine: [String]) async throws {
         // Unsupported operations, including `-r- --display`, must fail. SwiftBuild
         // probes runtime dylib signatures before/after signing and restores the old
         // file when the outputs match; successful empty output would undo signing.
@@ -38,10 +35,7 @@ struct CodesignTool: EmulatedTool {
             """)
         }
         let preservedMetadata = try options.preservedMetadata()
-        let directory = URL(
-            fileURLWithPath: workingDirectory ?? FileManager.default.currentDirectoryPath,
-            isDirectory: true,
-        )
+        let directory = d.workingDirectory
         let path = URL(fileURLWithPath: options.path, relativeTo: directory).standardizedFileURL
         let entitlements: Data?
         if let entitlementsPath = options.entitlements {

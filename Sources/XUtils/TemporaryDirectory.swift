@@ -3,7 +3,7 @@ import ConcurrencyExtras
 import Dependencies
 
 package struct TemporaryDirectory: ~Copyable {
-    private static let debugTmp = ProcessInfo.processInfo.environment["XTL_DEBUG_TMP"] != nil
+    private static let debugTmp = d.configuration[.debugTemporaryDirectories] != nil
 
     private var shouldDelete: Bool
     private let base: URL

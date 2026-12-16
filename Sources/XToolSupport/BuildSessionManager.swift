@@ -30,7 +30,7 @@ actor BuildSessionManager {
         // swb looks here for tools first...
         setenv("__XCODE_BUILT_PRODUCTS_DIR_PATHS", toolsetPath, 1)
         // ...but also provide PATH as a fallback for nested tool invocations
-        setenv("PATH", "\(toolsetPath):\(ProcessInfo.processInfo.environment["PATH"] ?? "")", 1)
+        setenv("PATH", "\(toolsetPath):\(d.rawProcessEnvironment["PATH"] ?? "")", 1)
         setenv("XCODE_EXTRA_PLATFORM_FOLDERS", xcode.platformsDirectory.path, 1)
         if let executablePath = Bundle.main.executablePath {
             setenv("XTL_LOOPBACK_PATH", executablePath, 1)
@@ -212,11 +212,15 @@ private final class PlanningOperationDelegate: SWBPlanningOperationDelegate, SWB
         workingDirectory: String?,
         environment: [String: String]
     ) async throws -> SWBExternalToolResult {
-        return try await d.emulatedTools.execute(
-            commandLine: commandLine,
-            workingDirectory: workingDirectory,
-            environment: environment,
-        ).swb
+        try await withDependencies {
+            if let workingDirectory {
+                $0.workingDirectory = URL(filePath: workingDirectory, directoryHint: .isDirectory)
+            }
+            // the tool's own invocation, not the command that started the build
+            $0.rawCommandEnvironment = ProcessEnvironment(variables: environment)
+        } operation: {
+            try await d.emulatedTools.execute(commandLine: commandLine)
+        }.swb
     }
 }
 

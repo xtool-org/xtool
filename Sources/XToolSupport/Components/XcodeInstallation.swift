@@ -17,7 +17,7 @@ struct XcodeInstallation: Sendable, Equatable {
 
     // We don't use DEVELOPER_DIR since swift-build also reads that, which would make it
     // search Xcode.app for platforms (duplicating ours) and tools (which are Mach-Os).
-    static let environmentVariable = "XTL_XCODE_APP"
+    static let environmentVariable = ConfigurationKey.xcodeApp
 
     /// `Xcode.app`. May be a symlink.
     let app: URL
@@ -104,7 +104,7 @@ struct XcodeInstallation: Sendable, Equatable {
     /// The `Xcode.app` specified by ``environmentVariable``, if any.
     static func fromEnvironment() throws -> XcodeInstallation? {
         let variable = environmentVariable
-        guard let value = d.processEnvironment[variable], !value.isEmpty else { return nil }
+        guard let value = d.configuration[variable], !value.isEmpty else { return nil }
         let app = URL(fileURLWithPath: (value as NSString).expandingTildeInPath, isDirectory: true)
         guard developerDirectory(app: app).appending(path: "Platforms").dirExists else {
             var message = "\(variable) is set to '\(value)', but that does not appear to be an Xcode.app."
@@ -163,9 +163,9 @@ struct XcodeInstallation: Sendable, Equatable {
     // MARK: - Migration
 
     static func swiftPMDirectory() throws -> URL {
-        if let configurationDirectory = d.processEnvironment["XDG_CONFIG_HOME"] {
+        if let configurationDirectory = d.configuration[.configHome] {
             guard (configurationDirectory as NSString).isAbsolutePath else {
-                throw StringError("XDG_CONFIG_HOME must be an absolute path: '\(configurationDirectory)'")
+                throw StringError("\(ConfigurationKey.configHome) must be an absolute path: '\(configurationDirectory)'")
             }
             return URL(fileURLWithPath: configurationDirectory, isDirectory: true)
                 .appendingPathComponent("swiftpm", isDirectory: true)

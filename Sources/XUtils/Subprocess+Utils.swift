@@ -1,4 +1,5 @@
 #if canImport(Subprocess)
+import Dependencies
 import Subprocess
 import Foundation
 
@@ -45,30 +46,35 @@ extension PlatformOptions {
     }
 }
 
-extension Environment {
-    public static func currentMap() -> [Environment.Key: String] {
-        Dictionary(
-            uniqueKeysWithValues: ProcessInfo.processInfo.environment.map {
-                (Environment.Key(rawValue: $0)!, $1)
-            }
-        )
+/// Provides a subprocess with outputs that write to `d.out`.
+///
+/// Run a single subprocess in `body`, using each output once. This returns after everything that the
+/// subprocess wrote has been written to `d.out`.
+@discardableResult
+nonisolated(nonsending) public func withXToolOutput<R>(
+    _ body: (_ output: FileDescriptorOutput, _ error: FileDescriptorOutput) async throws -> R
+) async throws -> R {
+    @Dependency(\.out) var out
+    let output = try OutputForwarder(to: out, stream: .stdout)
+    let error = try OutputForwarder(to: out, stream: .stderr)
+    defer {
+        await output.finish()
+        await error.finish()
     }
+    return try await body(
+        .fileDescriptor(output.descriptor, closeAfterSpawningProcess: true),
+        .fileDescriptor(error.descriptor, closeAfterSpawningProcess: true)
+    )
 }
 
-extension OutputProtocol where Self == FileDescriptorOutput {
-    /// Writes subprocess output to `d.out`'s stdout
-    public static func xtoolOutput() throws -> Self {
-        try makeXToolOutput(for: .stdout)
-    }
-
-    /// Writes subprocess output to `d.out`'s stderr
-    public static func xtoolError() throws -> Self {
-        try makeXToolOutput(for: .stderr)
-    }
-
-    private static func makeXToolOutput(for stream: CommandOutput.Stream) throws -> Self {
-        let fd = try d.out.makeDescriptor(for: stream)
-        return .fileDescriptor(fd, closeAfterSpawningProcess: true)
+extension ProcessEnvironment {
+    /// These variables, as the whole environment of a subprocess.
+    package var subprocessEnvironment: Environment {
+        .custom([]).updating(
+            Dictionary(uniqueKeysWithValues: variables().map {
+                (Environment.Key(stringLiteral: $0.key), $0.value)
+            })
+        )
     }
 }
 #endif

@@ -10,11 +10,7 @@ import XUtils
 struct SwiftCompilerTool: EmulatedTool {
     var name: String { "swift-frontend" }
 
-    func execute(
-        commandLine: [String],
-        workingDirectory: String?,
-        environment: [String: String]
-    ) async throws -> EmulatedToolResult {
+    func execute(commandLine: [String]) async throws -> EmulatedToolResult {
         guard d.isHotReloadableBuild else { return .deferred }
 
         // The frontend unconditionally emits some symbols with hidden visibility, notably
@@ -28,14 +24,14 @@ struct SwiftCompilerTool: EmulatedTool {
         let result = try await Subprocess.run(
             .path(FilePath(commandLine[0])),
             arguments: Arguments(Array(commandLine.dropFirst())),
-            environment: Environment(environment),
-            workingDirectory: workingDirectory.map { FilePath($0) },
+            environment: d.rawCommandEnvironment.subprocessEnvironment,
+            workingDirectory: d.workingDirectory.filePath,
             output: .data(limit: .max),
             error: .data(limit: .max),
         )
         guard result.terminationStatus.isSuccess else { return result.emulatedToolResult }
 
-        let base = workingDirectory.map { URL(filePath: $0, directoryHint: .isDirectory) }
+        let base = d.workingDirectory
         // one -o per primary file
         for (index, argument) in arguments.enumerated() where argument == "-o" {
             guard arguments.indices.contains(index + 1) else { continue }

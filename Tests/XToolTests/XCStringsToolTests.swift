@@ -1,7 +1,9 @@
+import Dependencies
 import Foundation
 import StringCatalogs
 import Testing
 import XCLIUtils
+import XUtils
 
 #if os(macOS)
 import Subprocess
@@ -16,11 +18,11 @@ struct XCStringsToolTests {
     }
 
     private func run(_ arguments: [String], in directory: URL) async throws -> Run {
-        let result = try await XCStringsTool().execute(
-            commandLine: ["/usr/bin/xcstringstool"] + arguments,
-            workingDirectory: directory.path,
-            environment: [:],
-        )
+        let result = try await withDependencies {
+            $0.workingDirectory = directory
+        } operation: {
+            try await XCStringsTool().execute(commandLine: ["/usr/bin/xcstringstool"] + arguments)
+        }
         guard case .result(.exit(let status), let stdout, let stderr) = result else {
             Issue.record("Unexpected result: \(result)")
             return Run(status: -1, stdout: "", stderr: "")

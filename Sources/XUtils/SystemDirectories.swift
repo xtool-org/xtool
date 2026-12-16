@@ -21,7 +21,7 @@ extension SystemDirectories: DependencyKey {
         let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
         #if os(Linux)
         let caches: URL
-        if let xdgCachePath = ProcessInfo.processInfo.environment["XDG_CACHE_HOME"],
+        if let xdgCachePath = d.configuration[.cacheHome],
            (xdgCachePath as NSString).isAbsolutePath {
             caches = URL(fileURLWithPath: xdgCachePath, isDirectory: true)
         } else {
@@ -68,7 +68,7 @@ extension DependencyValues {
     ///
     /// This is inside ``SystemDirectories/caches`` unless overridden with `XTL_TMPDIR`.
     package var cacheDirectory: URL {
-        if let tmpdir = processEnvironment["XTL_TMPDIR"], !tmpdir.isEmpty {
+        if let tmpdir = configuration[.xtoolTemporaryDirectory], !tmpdir.isEmpty {
             return URL(fileURLWithPath: tmpdir, isDirectory: true)
                 .appending(path: "sh.xtool", directoryHint: .isDirectory)
         }

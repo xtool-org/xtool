@@ -3,6 +3,7 @@
 import Foundation
 import XcodeProjects
 import XPIF
+import XUtils
 
 /// An Xcode file type (e.g. `sourcecode.swift`), along with everything xtool knows about how Xcode treats it.
 ///
@@ -170,7 +171,7 @@ extension XcodeFileType {
 
 // MARK: - Known Types
 
-@CollectXcodeFileTypes
+@CollectStatics(keepSorted: true)
 extension XcodeFileType {
     // MARK: - archive
     static let archive = XcodeFileType(
