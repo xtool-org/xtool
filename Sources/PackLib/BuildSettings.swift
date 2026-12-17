@@ -113,6 +113,16 @@ public struct BuildSettings: Sendable {
         return copy
     }
 
+    public func withTriple(_ newTriple: String) async throws -> BuildSettings {
+        try await BuildSettings(
+            configuration: configuration,
+            triple: newTriple,
+            buildSystem: buildSystem,
+            packagePath: packagePath,
+            options: customOptions
+        )
+    }
+
     public func swiftPMInvocation(
         forTool tool: String,
         arguments: [String],

@@ -23,6 +23,7 @@ public struct Planner: Sendable {
     // anything older than this requires bundling the stdlib which
     // is doable but probably not worth the effort
     private static let minSupportedIOSVersion = "13.0"
+    private static let minSupportedWatchOSVersion = "9.0"
 
     private func buildGraph() async throws -> PackageGraph {
         let dependencyRoot = try await dumpDependencies()
@@ -111,7 +112,25 @@ public struct Planner: Sendable {
             extensionProducts = []
         }
 
-        return Plan(app: app, extensions: extensionProducts)
+        let watchAppProduct: Plan.Product?
+        if let watchApp = schema.watchApp {
+            watchAppProduct = try await product(
+                from: graph,
+                matching: watchApp.product,
+                type: .watchApplication,
+                plist: watchApp.infoPath,
+                idSpecifier: watchApp.bundleID.flatMap(PackSchema.IDSpecifier.bundleID) ?? .orgID(app.bundleID),
+                iconPath: watchApp.iconPath,
+                rootResources: watchApp.resources,
+                entitlementsPath: watchApp.entitlementsPath,
+                companionBundleID: app.bundleID,
+                architectures: watchApp.architectures
+            )
+        } else {
+            watchAppProduct = nil
+        }
+
+        return Plan(app: app, extensions: extensionProducts, watchApp: watchAppProduct)
     }
 
     // swiftlint:disable cyclomatic_complexity function_parameter_count
@@ -123,7 +142,9 @@ public struct Planner: Sendable {
         idSpecifier: PackSchema.IDSpecifier,
         iconPath: String?,
         rootResources: [String]?,
-        entitlementsPath: String?
+        entitlementsPath: String?,
+        companionBundleID: String? = nil,
+        architectures: [String]? = nil
     ) async throws -> Plan.Product {
         let library = try selectLibrary(
             from: graph.root.products?.filter { $0.type == .autoLibrary } ?? [],
@@ -164,8 +185,15 @@ public struct Planner: Sendable {
         }
 
         let bundleID = idSpecifier.formBundleID(product: library.name)
-        let deploymentTarget = graph.root.platforms?.first { $0.name == "ios" }?.version
-            ?? Self.minSupportedIOSVersion
+        let isWatchTarget = type == .watchApplication
+            || (type == .application && buildSettings.triple.contains("watchos"))
+        let deploymentTarget: String = if isWatchTarget {
+            graph.root.platforms?.first { $0.name == "watchos" }?.version
+                ?? Self.minSupportedWatchOSVersion
+        } else {
+            graph.root.platforms?.first { $0.name == "ios" }?.version
+                ?? Self.minSupportedIOSVersion
+        }
 
         var infoPlist: [String: Sendable] = [
             "CFBundleInfoDictionaryVersion": "6.0",
@@ -181,6 +209,10 @@ public struct Planner: Sendable {
         ]
 
         switch type {
+        case .application where isWatchTarget:
+            infoPlist["UIDeviceFamily"] = [4]
+            infoPlist["WKApplication"] = true
+            infoPlist["WKRunsIndependentlyOfCompanionApp"] = true
         case .application:
             infoPlist["UIDeviceFamily"] = [1, 2]
             infoPlist["UISupportedInterfaceOrientations"] = ["UIInterfaceOrientationPortrait"]
@@ -191,6 +223,13 @@ public struct Planner: Sendable {
                 "UIInterfaceOrientationLandscapeRight",
             ]
             infoPlist["UILaunchScreen"] = [:] as [String: Sendable]
+        case .watchApplication:
+            infoPlist["UIDeviceFamily"] = [4]
+            infoPlist["WKApplication"] = true
+            infoPlist["WKRunsIndependentlyOfCompanionApp"] = true
+            if let companionBundleID {
+                infoPlist["WKCompanionAppBundleIdentifier"] = companionBundleID
+            }
         case .appExtension:
             // Should set default parameters?
             infoPlist["NSExtension"] = [:] as [String: Sendable]
@@ -214,7 +253,8 @@ public struct Planner: Sendable {
             infoPlist: infoPlist,
             resources: resources,
             iconPath: iconPath,
-            entitlementsPath: entitlementsPath
+            entitlementsPath: entitlementsPath,
+            architectures: architectures
         )
     }
 
@@ -298,9 +338,14 @@ public struct Planner: Sendable {
 public struct Plan: Sendable {
     public var app: Product
     public var extensions: [Product]
+    public var watchApp: Product?
+
+    public var iosProducts: [Product] {
+        [app] + extensions
+    }
 
     public var allProducts: [Product] {
-        [app] + extensions
+        [app] + extensions + (watchApp.map { [$0] } ?? [])
     }
 
     public enum Resource: Codable, Sendable, Hashable {
@@ -319,6 +364,7 @@ public struct Plan: Sendable {
         public var resources: [Resource]
         public var iconPath: String?
         public var entitlementsPath: String?
+        public var architectures: [String]?
 
         public var targetName: String {
             "\(self.product)-\(self.type.targetSuffix)"
@@ -329,6 +375,11 @@ public struct Plan: Sendable {
             case .application:
                 baseDir
                     .appendingPathComponent(".", isDirectory: true)
+            case .watchApplication:
+                baseDir
+                    .appendingPathComponent("Watch", isDirectory: true)
+                    .appendingPathComponent(product, isDirectory: true)
+                    .appendingPathExtension("app")
             case .appExtension:
                 baseDir
                     .appendingPathComponent("PlugIns", isDirectory: true)
@@ -340,18 +391,29 @@ public struct Plan: Sendable {
 
     public enum ProductType: Sendable {
         case application
+        /// watchOS companion application, embedded in Watch/.
+        case watchApplication
         case appExtension
+
+        public var isExtension: Bool {
+            self == .appExtension
+        }
+
+        public var isWatchApplication: Bool {
+            self == .watchApplication
+        }
 
         fileprivate var targetSuffix: String {
             switch self {
             case .application: "App"
+            case .watchApplication: "WatchApp"
             case .appExtension: "Extension"
             }
         }
 
         fileprivate var fourCharCode: String {
             switch self {
-            case .application: "APPL"
+            case .application, .watchApplication: "APPL"
             case .appExtension: "XPC!"
             }
         }

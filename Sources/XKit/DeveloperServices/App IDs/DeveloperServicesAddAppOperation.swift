@@ -243,15 +243,43 @@ public struct DeveloperServicesAddAppOperation: DeveloperServicesOperation {
         )
     }
 
-    /// Registers the app + its extensions, returning the profile and entitlements of each
-    public func perform() async throws -> [URL: ProvisioningInfo] {
-        var apps: [URL] = [root]
+    /// Discovers the root app bundle plus all embedded extensions (`PlugIns/*.appex`,
+    /// `Extensions/*.appex`), embedded watchOS apps (`Watch/*.app`), and extensions
+    /// embedded inside each watchOS app (`Watch/*.app/PlugIns/*.appex`,
+    /// `Watch/*.app/Extensions/*.appex`).
+    internal static func discoverEmbeddedBundles(in root: URL) -> [URL] {
+        var bundles: [URL] = [root]
+        bundles += discoverExtensions(in: root)
 
-        for pluginsDir in ["PlugIns", "Extensions"] {
-            let plugins = root.appendingPathComponent(pluginsDir)
-            guard plugins.dirExists else { continue }
-            apps += plugins.implicitContents.filter { $0.pathExtension.lowercased() == "appex" }
+        let watchDir = root.appendingPathComponent("Watch")
+        if watchDir.dirExists {
+            let watchApps = watchDir.implicitContents
+                .filter { $0.pathExtension.lowercased() == "app" && $0.dirExists }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            for watchApp in watchApps {
+                bundles.append(watchApp)
+                bundles += discoverExtensions(in: watchApp)
+            }
         }
+
+        return bundles
+    }
+
+    private static func discoverExtensions(in bundle: URL) -> [URL] {
+        var extensions: [URL] = []
+        for pluginsDir in ["PlugIns", "Extensions"] {
+            let plugins = bundle.appendingPathComponent(pluginsDir)
+            guard plugins.dirExists else { continue }
+            extensions += plugins.implicitContents
+                .filter { $0.pathExtension.lowercased() == "appex" && $0.dirExists }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        }
+        return extensions
+    }
+
+    /// Registers the app + its extensions and embedded watch apps, returning the profile and entitlements of each
+    public func perform() async throws -> [URL: ProvisioningInfo] {
+        let apps = Self.discoverEmbeddedBundles(in: root)
 
         let isFreeTeam = try await context.auth.team()?.isFree == true
 
