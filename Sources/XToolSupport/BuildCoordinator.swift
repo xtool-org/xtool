@@ -101,12 +101,11 @@ public actor BuildCoordinator {
             overrides[setting] = version
         }
 
+        parameters.configurationName = description.configurationName
         switch description.configuration {
         case .debug:
-            parameters.configurationName = "Debug"
             parameters.action = "build"
         case .release:
-            parameters.configurationName = "Release"
             parameters.action = "install"
             overrides["DSTROOT"] = xtoolDir.appending(path: ".xtool-tmp/Install/\(description.triple)").path
             overrides["INSTALL_PATH"] = "/"
