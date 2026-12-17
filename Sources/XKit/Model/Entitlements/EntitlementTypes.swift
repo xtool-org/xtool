@@ -20,7 +20,8 @@ extension EntitlementContainer {
 //        AssociatedDomainsEntitlement.self,
         APSEnvironmentEntitlement.self,
         AppGroupEntitlement.self,
-//        NetworkExtensionEntitlement.self,
+        NetworkExtensionEntitlement.self,
+        DataProtectionEntitlement.self,
         MultipathEntitlement.self,
         VPNConfigurationEntitlement.self,
         SiriKitEntitlement.self,
@@ -149,8 +150,16 @@ public enum DataProtectionEntitlement: String, Entitlement {
 public struct NetworkExtensionEntitlement: Entitlement, RawRepresentable {
     public static let identifier = "com.apple.developer.networking.networkextension"
 
-    public var rawValue: Bool
-    public init(rawValue: Bool) { self.rawValue = rawValue }
+    public var rawValue: [String]
+    public init(rawValue: [String]) { self.rawValue = rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode([String].self)
+    }
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 public struct MultipathEntitlement: Entitlement, RawRepresentable {
