@@ -64,6 +64,7 @@ let package = Package(
         .package(url: "https://github.com/xtool-org/xtool-core", .upToNextMinor(from: "1.5.1")),
         .package(url: "https://github.com/xtool-org/SwiftyMobileDevice", .upToNextMinor(from: "1.7.0")),
         .package(url: "https://github.com/xtool-org/swift-rcodesign", .upToNextMinor(from: "0.2.0")),
+        .package(url: "https://github.com/xtool-org/AssetKit", .upToNextMinor(from: "1.2.0")),
         .package(url: "https://github.com/xtool-org/swift-build", branch: "release/6.4.x"),
         .package(url: "https://github.com/xtool-org/swift-package-manager", branch: "release/6.4.x"),
 
@@ -274,6 +275,11 @@ let package = Package(
                 .product(name: "SwiftASN1", package: "swift-asn1"),
                 .product(name: "Superutils", package: "xtool-core"),
                 .product(name: "Yams", package: "Yams"),
+                .product(
+                    name: "AssetKit",
+                    package: "AssetKit",
+                    condition: .when(platforms: [.linux])
+                ),
             ],
             resources: [
                 // Makes sure we get an xtool_XToolSupport.bundle. in release builds
