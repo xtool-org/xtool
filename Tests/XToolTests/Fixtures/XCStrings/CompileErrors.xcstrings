@@ -1,0 +1,130 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "%d %@ %f": {
+      "localizations": {
+        "fr": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%d %@ %f autres"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "devsub %lld": {
+      "localizations": {
+        "en": {
+          "substitutions": {
+            "n": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg n"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg ns"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "variations": {
+            "device": {
+              "mac": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "mac %#@n@"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "other %#@n@"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "fine": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bien"
+          }
+        }
+      }
+    },
+    "noformat": {
+      "localizations": {
+        "fr": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "un"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "autres"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "plural without number %*d": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%@ %*d"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%@ %*d"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "undefined %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%#@missing@"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

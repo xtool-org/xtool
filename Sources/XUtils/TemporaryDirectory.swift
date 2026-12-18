@@ -1,4 +1,6 @@
 import Foundation
+import ConcurrencyExtras
+import Dependencies
 
 package struct TemporaryDirectory: ~Copyable {
     private static let debugTmp = ProcessInfo.processInfo.environment["XTL_DEBUG_TMP"] != nil
@@ -11,7 +13,7 @@ package struct TemporaryDirectory: ~Copyable {
     ///
     /// Optional, but try calling this at launch to clean up old resources.
     package static func prepare() {
-        _ = TemporaryDirectoryRoot.shared
+        _ = TemporaryDirectoryRoot.current()
     }
 
     /// Creates a temporary directory where `lastPathComponent` is exactly `name`.
@@ -24,7 +26,7 @@ package struct TemporaryDirectory: ~Copyable {
                 .replacingOccurrences(of: ".", with: "_")
                 .replacingOccurrences(of: "/", with: "_")
                 .prefix(32)
-            self.base = try TemporaryDirectoryRoot.shared.url
+            self.base = try TemporaryDirectoryRoot.current().url
                 // ensures uniqueness
                 .appendingPathComponent("dir-\(basename)-\(UUID().uuidString)")
             self.url = base.appendingPathComponent(name, isDirectory: true)
@@ -61,7 +63,22 @@ package struct TemporaryDirectory: ~Copyable {
 }
 
 private struct TemporaryDirectoryRoot {
-    static let shared = TemporaryDirectoryRoot()
+    /// Roots keyed by the cache directory they live in.
+    ///
+    /// In practice there's only one cache directory per process, but tests can override
+    /// it. Keying by directory ensures that an override in one test doesn't leak into others.
+    private static let roots = LockIsolated<[String: TemporaryDirectoryRoot]>([:])
+
+    /// The root inside ``DependencyValues/cacheDirectory``, claiming it if needed.
+    static func current() -> TemporaryDirectoryRoot {
+        let directory = d.cacheDirectory.standardizedFileURL
+        return roots.withValue { roots in
+            if let root = roots[directory.path] { return root }
+            let root = TemporaryDirectoryRoot(directory: directory)
+            roots[directory.path] = root
+            return root
+        }
+    }
 
     private let _url: Result<URL, Errors>
     var url: URL {
@@ -70,9 +87,7 @@ private struct TemporaryDirectoryRoot {
         }
     }
 
-    private init() {
-        let url = XToolCache.directory
-
+    private init(directory url: URL) {
         Self.pruneOrphans(in: url)
 
         self._url = Result {
