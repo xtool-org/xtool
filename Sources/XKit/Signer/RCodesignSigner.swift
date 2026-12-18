@@ -48,13 +48,14 @@ public actor RCodesignSigner: Signer {
         }
 
         var originalPermissions: [(String, Int)] = []
-        try updatePermissions(dir: app) { path, permissions in
-            originalPermissions.append((path, permissions))
-            permissions = 0o644
-        }
         let signResult = Result {
+            try updatePermissions(dir: app) { path, permissions in
+                originalPermissions.append((path, permissions))
+                permissions = 0o644
+            }
             try RCodesign.sign(at: app, identity: signingIdentity, options: .init(entitlements: entitlements, shallow: !deep))
         }
+        // restore permissions even if we failed partway through updating them
         for (path, permissions) in originalPermissions {
             try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: path)
         }
@@ -62,12 +63,16 @@ public actor RCodesignSigner: Signer {
     }
 
     private func updatePermissions(dir: URL, transform: (String, inout Int) throws -> Void) throws {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
         guard let enumerator = FileManager.default.enumerator(
             at: dir,
-            includingPropertiesForKeys: [.isDirectoryKey]
+            includingPropertiesForKeys: Array(keys)
         ) else { throw Error.badFilePath }
         for case let file as URL in enumerator {
-            guard try file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == false else { continue }
+            let values = try file.resourceValues(forKeys: keys)
+            // Skip symlinks: setting permissions follows them, so we'd end up changing the target's
+            // permissions. e.g. Foo.framework/Versions/Current -> A would make A non-traversable.
+            guard values.isDirectory == false, values.isSymbolicLink == false else { continue }
             let path = file.path
             let attributes = try FileManager.default.attributesOfItem(atPath: path)
             guard let permissions = attributes[.posixPermissions] as? Int else { continue }
