@@ -88,7 +88,7 @@ enum XToolProject {
         }
         return BuildDescription(
             directory: base.rootDirectory,
-            pif: pif,
+            basePIF: pif,
             configuration: configuration,
             triple: triple,
             targetSelection: targetSelection,

@@ -1,39 +1,39 @@
 import XCLIUtils
 import XUtils
 import Foundation
-import Crypto
 import Dependencies
 import XcodePIFConversion
 import XcodeProjects
 import XPIF
+import XSwiftPM
 
 /// Resolves all Xcode package references as one SwiftPM graph.
 struct XcodePackagePIFBuilder {
     let builder: XcodePIFBuilder
-    /// Directory under which xtool stores its package resolution scratch space.
+    /// The xtool project's root directory, whose derived data holds package checkouts.
     let rootDirectory: URL
 
     func build() async throws -> [XPIF.Project] {
         guard !builder.packageReferences.isEmpty else { return [] }
         let references = builder.packageReferences
-        let manifest = try Self.manifest(references: references)
+        let dependencies = try Self.dependencies(references: references)
         let rootPaths = Self.rootPaths(references)
-        // SwiftPM's checkout paths appear in PIF. Keep the workspace stable across builds.
-        let key = SHA256.hash(data: Data(builder.packageWorkspaceURL.path.utf8))
-            .map { String(format: "%02x", $0) }.joined()
-        let directory = rootDirectory.appending(path: "xtool/.xtool-tmp/packages/\(key)/xtool-deps")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let manifestURL = directory.appending(path: "Package.swift")
-        if (try? String(contentsOf: manifestURL, encoding: .utf8)) != manifest {
-            try manifest.write(to: manifestURL, atomically: true, encoding: .utf8)
-        }
-        let resolved = builder.packageWorkspaceURL.appending(path: "xcshareddata/swiftpm/Package.resolved")
-        if let data = try? Data(contentsOf: resolved) {
-            try data.write(to: directory.appending(path: "Package.resolved"), options: .atomic)
-        }
-        @Dependency(\.swiftPMPIFDumper) var dumper
-        let pif = try await dumper.dump(packagePath: directory)
+        let swiftPMDirectory = builder.packageWorkspaceURL.appending(path: "xcshareddata/swiftpm")
+        try FileManager.default.createDirectory(at: swiftPMDirectory, withIntermediateDirectories: true)
         let defaults = try await XcodePackageSDKDefaults.load()
+        @Dependency(\.swiftPMPIFDumper) var dumper
+        let pif = try await dumper.dump(
+            dependencies: dependencies,
+            scratchDirectory: BuildDescription.derivedDataDirectory(projectDirectory: rootDirectory)
+                .appending(path: "SourcePackages"),
+            resolvedFile: swiftPMDirectory.appending(path: "Package.resolved"),
+            configurationDirectory: swiftPMDirectory.appending(path: "configuration"),
+            xcode: XcodePackageIntegration(
+                rootPackagePaths: rootPaths,
+                deviceFamilies: defaults.deviceFamilies,
+                versionMaps: defaults.versionMaps
+            )
+        )
         let allTargets = Dictionary(uniqueKeysWithValues: pif.workspace.projects.flatMap(\.targets).map { ($0.id, $0) })
         var pending = allTargets.values.compactMap { base -> XPIF.GUID? in
             guard case .target(let target) = base, target.id.value.hasPrefix("PACKAGE-PRODUCT:"),
@@ -46,10 +46,7 @@ struct XcodePackagePIFBuilder {
             pending += target.common.dependencies.map(\.targetId)
             if case .target(let target) = target, let dynamic = target.dynamicTargetVariantId { pending.append(dynamic) }
         }
-        return pif.workspace.projects.filter {
-            $0.id != "AGGREGATE" && URL(filePath: $0.projectDir).resolvingSymlinksInPath().path
-                != directory.resolvingSymlinksInPath().path
-        }.map { project in
+        return pif.workspace.projects.filter { $0.id != "AGGREGATE" }.map { project in
             var project = project
             // SwiftPM CLI includes test products; Xcode includes only the product dependency graph.
             project.targets.removeAll { !reachable.contains($0.id) }
@@ -62,26 +59,6 @@ struct XcodePackagePIFBuilder {
                         .filter { $0.value.hasPrefix("PACKAGE-RESOURCE:") } ?? [] : []
                     return (resources + [id]).filter { emitted.insert($0).inserted }
                 }
-            Self.configureProject(&project, defaults: defaults,
-                                  isRoot: rootPaths.contains(URL(filePath: project.projectDir).resolvingSymlinksInPath().path))
-            for index in project.targets.indices {
-                for config in project.targets[index].common.buildConfigs.indices {
-                    var configuration = project.targets[index].common.buildConfigs[config]
-                    // These are standalone CLI documentation and non-Darwin linker settings,
-                    // not settings supplied by Xcode's package PIF integration.
-                    for key in configuration.settings.values.keys where
-                        ["DOCC_EXTRACT_PROJECT_HEADERS_DOCUMENTATION", "SYMBOL_GRAPH_EXTRACTOR_OUTPUT_DIR",
-                         "TAPI_EXTRACT_API_OUTPUT_DIR"].contains(key)
-                        || key.hasPrefix("SWIFT_DISABLE_COMPILATION_FOR_STATIC_LINKING_WHEN_ANY_TARGET_IS_PROMOTED_TO_DYNAMIC[") {
-                        configuration.settings.values.removeValue(forKey: key)
-                    }
-                    if configuration.impartedBuildProperties.settings.values["LD_RUNPATH_SEARCH_PATHS"]
-                        == .array(["$(RPATH_ORIGIN)", "$(inherited)"]) {
-                        configuration.impartedBuildProperties.settings.values.removeValue(forKey: "LD_RUNPATH_SEARCH_PATHS")
-                    }
-                    project.targets[index].common.buildConfigs[config] = configuration
-                }
-            }
             return project
         }
     }
@@ -94,65 +71,43 @@ struct XcodePackagePIFBuilder {
         })
     }
 
-    private static func configureProject(_ project: inout XPIF.Project, defaults: XcodePackageSDKDefaults, isRoot: Bool) {
-        for index in project.buildConfigs.indices {
-            defaults.apply(to: &project.buildConfigs[index].settings)
-            if isRoot { project.buildConfigs[index].settings.values.removeValue(forKey: "BUILD_SERVER_PROTOCOL_TARGET_TAGS") }
-        }
-    }
-
-    static func manifest(references: [XcodePIFBuilder.PackageReference]) throws -> String {
-        var dependencies: [String: String] = [:]
+    static func dependencies(references: [XcodePIFBuilder.PackageReference]) throws -> [SwiftPMDependency] {
+        var dependencies: [String: SwiftPMDependency] = [:]
         for reference in references {
             let identity: String
-            var arguments: String
+            let location: SwiftPMDependency.Location
             switch reference.package.location {
             case .local(let local):
                 let sourceRoot = URL(filePath: reference.sourceRoot.path, directoryHint: .isDirectory)
                 let url = URL(fileURLWithPath: local.path, relativeTo: sourceRoot)
                     .standardizedFileURL.resolvingSymlinksInPath()
                 identity = url.lastPathComponent.lowercased()
-                arguments = "path: \(String(reflecting: url.path))"
+                location = .local(path: url.path)
             case .remote(let remote):
                 let component = (remote.repositoryURL as NSString).lastPathComponent
                 identity = (component.hasSuffix(".git") ? String(component.dropLast(4)) : component).lowercased()
                 guard let constraint = remote.versionConstraint else {
                     throw Console.Error("Swift package '\(remote.repositoryURL)' needs a version, branch, or revision requirement.")
                 }
-                arguments = "url: \(String(reflecting: remote.repositoryURL)), " + requirement(constraint)
+                location = .remote(url: remote.repositoryURL, requirement: requirement(constraint))
             }
-            if !reference.package.traits.isEmpty {
-                arguments += ", traits: [\(reference.package.traits.sorted().map { String(reflecting: $0) }.joined(separator: ", "))]"
-            }
-            let dependency = ".package(\(arguments))"
+            let dependency = SwiftPMDependency(location: location, traits: Set(reference.package.traits))
             if let existing = dependencies[identity], existing != dependency {
                 throw Console.Error("Conflicting references for Swift package '\(identity)'.")
             }
             dependencies[identity] = dependency
         }
-        let declarations = dependencies.sorted { $0.key < $1.key }.map { "        \($0.value)," }.joined(separator: "\n")
-        return """
-        // swift-tools-version: 6.1
-        import PackageDescription
-
-        let package = Package(
-            name: "xtool-deps",
-            dependencies: [
-        \(declarations)
-            ]
-        )
-
-        """
+        return dependencies.sorted { $0.key < $1.key }.map(\.value)
     }
 
-    private static func requirement(_ constraint: XCSchema.SwiftPackageVersionConstraint) -> String {
+    static func requirement(_ constraint: XCSchema.SwiftPackageVersionConstraint) -> SwiftPMDependency.Requirement {
         switch constraint {
-        case .revision(let value): "revision: \(String(reflecting: value))"
-        case .branch(let value): "branch: \(String(reflecting: value))"
-        case .version(let value): "exact: \(String(reflecting: value))"
-        case .versionRange(let min, let max): "\(String(reflecting: min))..<\(String(reflecting: max))"
-        case .upToNextMinorVersion(let value): ".upToNextMinor(from: \(String(reflecting: value)))"
-        case .upToNextMajorVersion(let value): "from: \(String(reflecting: value))"
+        case .revision(let value): .revision(value)
+        case .branch(let value): .branch(value)
+        case .version(let value): .exact(value)
+        case .versionRange(let min, let max): .range(min, max)
+        case .upToNextMinorVersion(let value): .upToNextMinor(from: value)
+        case .upToNextMajorVersion(let value): .upToNextMajor(from: value)
         }
     }
 }

@@ -51,7 +51,7 @@ struct XcodePIFBuilderTests {
         let workspace = try XcodePIFBuilder(project: fixtureProject()).build()
         let description = try BuildDescription(
             directory: URL(filePath: "."),
-            pif: XcodeBuildDescriber(project: .init(
+            basePIF: XcodeBuildDescriber(project: .init(
                 base: .init(rootDirectory: URL(filePath: "."), schema: .default), container: projectURL
             )).describe(pif: .init(workspace: workspace)),
             configuration: .debug,

@@ -65,6 +65,7 @@ let package = Package(
         .package(url: "https://github.com/xtool-org/SwiftyMobileDevice", .upToNextMinor(from: "1.7.0")),
         .package(url: "https://github.com/xtool-org/swift-rcodesign", .upToNextMinor(from: "0.2.0")),
         .package(url: "https://github.com/xtool-org/swift-build", branch: "release/6.4.x"),
+        .package(url: "https://github.com/xtool-org/swift-package-manager", branch: "release/6.4.x"),
 
         .package(url: "https://github.com/apple/swift-system", from: "1.4.0"),
         .package(url: "https://github.com/apple/swift-http-types", from: "1.3.1"),
@@ -207,6 +208,7 @@ let package = Package(
                 "XKit",
                 "XToolSupport",
                 "XCLIUtils",
+                "XSwiftPM",
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "X509", package: "swift-certificates"),
                 .product(name: "DependenciesTestSupport", package: "swift-dependencies"),
@@ -222,6 +224,18 @@ let package = Package(
                 "XUtils",
                 .product(name: "Dependencies", package: "swift-dependencies"),
                 .product(name: "ConcurrencyExtras", package: "swift-concurrency-extras"),
+            ],
+            swiftSettings: swiftSettings,
+        ),
+        // in-process SwiftPM (libSwiftPM). kept in its own target so that SwiftPM's
+        // extensions on standard types don't leak into the rest of xtool.
+        .target(
+            name: "XSwiftPM",
+            dependencies: [
+                "XUtils",
+                .product(name: "Dependencies", package: "swift-dependencies"),
+                .product(name: "SwiftPM-auto", package: "swift-package-manager"),
+                .product(name: "SwiftBuild", package: "swift-build"),
             ],
             swiftSettings: swiftSettings,
         ),
@@ -247,6 +261,7 @@ let package = Package(
                 "SwiftyMobileDevice",
                 "XKit",
                 "XCLIUtils",
+                "XSwiftPM",
                 "XUtils",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "ConcurrencyExtras", package: "swift-concurrency-extras"),

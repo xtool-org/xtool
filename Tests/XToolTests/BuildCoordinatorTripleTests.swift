@@ -63,7 +63,7 @@ struct BuildCoordinatorTripleTests {
             buildConfigs: [.init(id: "debug", name: "Debug", settings: projectSettings)]
         )
         let pif = XPIF.Container(workspace: .init(id: "workspace", name: "Package", path: root.path, projects: [project]))
-        return BuildDescription(directory: root, pif: pif, configuration: .debug, triple: triple)
+        return BuildDescription(directory: root, basePIF: pif, configuration: .debug, triple: triple)
     }
 }
 #endif

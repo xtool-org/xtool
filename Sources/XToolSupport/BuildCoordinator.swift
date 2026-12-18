@@ -29,8 +29,9 @@ public actor BuildCoordinator {
         self.sessionManager = sessionManager
 
         do {
+            let hostInfo = try await sessionManager.session.buildTargetInfo(triple: d.toolchain.hostTriple)
             Signposter.track("Sending PIF to build service")
-            try await sessionManager.sendPIF(description.pif)
+            try await sessionManager.sendPIF(description.pif(buildTargetInfo: hostInfo))
             self.targetInfo = try await sessionManager.session.buildTargetInfo(triple: description.triple)
             self.runtimeResourcePath = try await d.toolchain.runtimeResourcePath
         } catch {
@@ -163,7 +164,7 @@ public actor BuildCoordinator {
         request.configuredTargets = description.targetSelection?.buildTargets.map {
             SWBConfiguredTarget(guid: $0.value)
         } ?? []
-        request.setDerivedDataPath(xtoolDir.appending(path: ".xtool-tmp/DerivedData"))
+        request.setDerivedDataPath(description.derivedDataDirectory)
         return request
     }
 
@@ -177,7 +178,7 @@ public actor BuildCoordinator {
 
     func mainProductGUID() throws -> String {
         if let targetSelection = description.targetSelection { return targetSelection.application.value }
-        let apps = description.pif.workspace.projects.flatMap(\.targets).compactMap { base -> XPIF.Target? in
+        let apps = description.basePIF.workspace.projects.flatMap(\.targets).compactMap { base -> XPIF.Target? in
             guard case let .target(target) = base, target.productType == .application else { return nil }
             return target
         }

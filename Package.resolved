@@ -1,5 +1,5 @@
 {
-  "originHash" : "fb764cd64e5671d6825cc9ed7ec0039bc800944881e873ffb08fe04ad7f8ae9b",
+  "originHash" : "3c22172e4201fe826971276e1bdc0786068afe7aab9ccbd1c3fee9e84608d8d1",
   "pins" : [
     {
       "identity" : "aexml",
@@ -368,6 +368,15 @@
       "state" : {
         "revision" : "c97e0f0187d95542b4a254f5bb4dc67f43bf73c9",
         "version" : "1.4.0"
+      }
+    },
+    {
+      "identity" : "swift-package-manager",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/xtool-org/swift-package-manager",
+      "state" : {
+        "branch" : "release/6.4.x",
+        "revision" : "ffbfb14bb72605fd0a99758cb6b9446df76f186e"
       }
     },
     {

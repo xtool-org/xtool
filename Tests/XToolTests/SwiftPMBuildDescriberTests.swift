@@ -5,6 +5,7 @@ import Foundation
 import Testing
 import XcodeProjects
 import XPIF
+import XSwiftPM
 import XUtils
 @testable import XToolSupport
 
@@ -243,22 +244,22 @@ struct SwiftPMBuildDescriberTests {
     @Test(arguments: ["", "-linux-x86_64"])
     func relocatesPluginToolsIntoBuildArena(hostSuffix: String) {
         let root = URL(filePath: "/work/Package")
-        let swiftPMProducts = "/work/Package/.build/out/Products/Debug\(hostSuffix)"
+        let placeholder = SwiftPMPIFGenerator.hostBuildProductsPlaceholder
         let output = "/work/Package/.build/plugins/outputs/package/App/destination/Plugin/Generated.swift"
         var pif = pif(root: root, products: ["App"])
         pif.workspace.projects[0].targets[0].common.customTasks = [.init(
-            commandLine: ["/usr/bin/sandbox-exec", "\(swiftPMProducts)/Tool", "--tool=\(swiftPMProducts)/Tool", output],
-            environment: [.init("TOOL", "\(swiftPMProducts)/Tool")],
+            commandLine: ["/usr/bin/sandbox-exec", "\(placeholder)/Tool", "--tool=\(placeholder)/Tool", output],
+            environment: [.init("TOOL", "\(placeholder)/Tool")],
             workingDirectory: "/work/Package/.build/plugins/outputs",
             executionDescription: "Generate Generated.swift",
-            // A sibling package's .build is not SwiftPM's products directory.
-            inputFilePaths: ["\(swiftPMProducts)/Tool", "/work/Other/.build/out/Products/Debug/Tool"],
+            // Paths that don't use the placeholder are left alone.
+            inputFilePaths: ["\(placeholder)/Tool", "/work/Other/.build/out/Products/Debug/Tool"],
             outputFilePaths: [output],
             enableSandboxing: false,
             preparesForIndexing: true
         )]
 
-        let task = pif.relocatingPluginTools().workspace.projects[0].targets[0].common.customTasks[0]
+        let task = pif.relocatingPluginTools(hostSuffix: hostSuffix).workspace.projects[0].targets[0].common.customTasks[0]
 
         let tool = "$(BUILD_DIR)/$(CONFIGURATION)\(hostSuffix)/Tool"
         expectNoDifference(task.commandLine, ["/usr/bin/sandbox-exec", tool, "--tool=\(tool)", output])

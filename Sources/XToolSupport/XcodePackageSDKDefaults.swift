@@ -1,17 +1,11 @@
 import Foundation
 import XUtils
-import XPIF
 
-/// Xcode supplies platform version mappings and device families to libSwiftPM.
+/// The platform version mappings and device families that Xcode supplies to libSwiftPM
+/// (via `XcodePackageIntegration`).
 struct XcodePackageSDKDefaults {
     var versionMaps: [String: [String: String]] = [:]
     var deviceFamilies: Set<Int> = []
-
-    private static let alignedPlatforms: [(String, XPIF.BuildSettings.Platform, XPIF.BuildSettings.SingleValueSetting)] = [
-        ("tvOS", .tvOS, .TVOS_DEPLOYMENT_TARGET),
-        ("watchOS", .watchOS, .WATCHOS_DEPLOYMENT_TARGET),
-        ("xrOS", .xrOS, .XROS_DEPLOYMENT_TARGET),
-    ]
 
     static func load() async throws -> Self {
         let developerDirectory: URL?
@@ -49,23 +43,5 @@ struct XcodePackageSDKDefaults {
             }
         }
         return result
-    }
-
-    func apply(to settings: inout XPIF.BuildSettings) {
-        if let iOS = settings[.IPHONEOS_DEPLOYMENT_TARGET] {
-            for (family, platform, setting) in Self.alignedPlatforms {
-                // SwiftPM emits this key even for empty options, but only for declared platforms.
-                guard settings[.SPECIALIZATION_SDK_OPTIONS, platform] == nil,
-                      let versions = versionMaps["iOS_\(family)"],
-                      let version = versions.keys.filter({ $0.compare(iOS, options: .numeric) != .orderedDescending })
-                        .max(by: { $0.compare($1, options: .numeric) == .orderedAscending }),
-                      let mapped = versions[version], let current = settings[setting],
-                      mapped.compare(current, options: .numeric) != .orderedAscending else { continue }
-                settings[setting] = mapped
-            }
-        }
-        if !deviceFamilies.isEmpty {
-            settings[single: "TARGETED_DEVICE_FAMILY"] = deviceFamilies.sorted().map(String.init).joined(separator: ",")
-        }
     }
 }
