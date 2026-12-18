@@ -61,11 +61,15 @@ struct XcodeInstallCommand: AsyncParsableCommand {
     )
     var slim = false
 
+    @Flag(help: "Keep tvOS, watchOS and visionOS SDKs when slimming Xcode (also XTL_ALL_PLATFORMS=1).")
+    var allPlatforms = false
+
     func run() async throws {
         try await InstallXcodeOperation(
             path: path,
             method: method,
             slim: slim,
+            allPlatforms: allPlatforms,
         ).run()
     }
 }
@@ -176,13 +180,16 @@ struct XcodePrepareCommand: AsyncParsableCommand {
     @Flag(help: "Only keep the parts of Xcode that xtool uses.")
     var slim = false
 
+    @Flag(help: "Keep tvOS, watchOS and visionOS SDKs when slimming Xcode (also XTL_ALL_PLATFORMS=1).")
+    var allPlatforms = false
+
     func run() async throws {
         let input = try XcodeInstaller.Input(path: input)
         let outputDir = URL(fileURLWithPath: (output as NSString).expandingTildeInPath, isDirectory: true)
             .standardizedFileURL
         let app = outputDir.appending(path: "Xcode.app", directoryHint: .isDirectory)
         if slim {
-            try await XcodeInstaller(input: input, slim: true).export(to: app)
+            try await XcodeInstaller(input: input, slim: true, allPlatforms: allPlatforms).export(to: app)
             d.out.print("Created a slim copy of Xcode at \(app.path)")
         } else {
             guard case .xip(let xip) = input else {
@@ -202,6 +209,7 @@ struct InstallXcodeOperation {
     var path: String
     var method: XcodeInstaller.Method = .copy
     var slim = false
+    var allPlatforms = false
 
     func run() async throws {
         #if os(macOS)
@@ -209,7 +217,7 @@ struct InstallXcodeOperation {
         #else
         // validate input before doing anything else
         let input = try XcodeInstaller.Input(path: path)
-        try await XcodeInstaller(input: input, method: method, slim: slim).install()
+        try await XcodeInstaller(input: input, method: method, slim: slim, allPlatforms: allPlatforms).install()
         d.out.print("Installed Xcode")
         #endif
     }

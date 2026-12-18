@@ -4,6 +4,10 @@ import XUtils
 /// The platform version mappings and device families that Xcode supplies to libSwiftPM
 /// (via `XcodePackageIntegration`).
 struct XcodePackageSDKDefaults {
+    static let requiredPlatforms = ["iPhoneOS", "iPhoneSimulator", "MacOSX"]
+    static let optionalPlatforms = ["AppleTVOS", "AppleTVSimulator", "WatchOS", "WatchSimulator", "XROS", "XRSimulator"]
+    static let allPlatforms = requiredPlatforms + optionalPlatforms
+
     var versionMaps: [String: [String: String]] = [:]
     var deviceFamilies: Set<Int> = []
 

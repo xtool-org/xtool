@@ -9,10 +9,13 @@ struct SwiftPMBuildDescriber {
 
     var schema: PackSchema { project.base.schema }
 
-    static let supportedPlatforms = ["macosx", "iphoneos", "iphonesimulator"]
+    static let supportedPlatforms = XcodePackageSDKDefaults.allPlatforms.map { $0.lowercased() }
 
-    init(project: XToolProject.SwiftPM) {
+    let isWatchOS: Bool
+
+    init(project: XToolProject.SwiftPM, triple: String? = nil) {
         self.project = project
+        self.isWatchOS = triple?.contains("-apple-watchos") == true
     }
 
     func describe() async throws -> XPIF.Container {
@@ -124,7 +127,7 @@ struct SwiftPMBuildDescriber {
     }
 
     private func bundleSettings(_ product: ProjectProduct, root: URL) throws -> XPIF.BuildSettings {
-        let (plist, plistSettings) = try product.infoPlistConfiguration(at: root)
+        let (plist, plistSettings) = try product.infoPlistConfiguration(at: root, isWatchOS: isWatchOS)
         var settings = plistSettings
         if !plist.isEmpty {
             let directory = root.appending(path: "xtool/.xtool-tmp/\(product.targetName)")
@@ -144,19 +147,11 @@ struct SwiftPMBuildDescriber {
         }
         settings[.SKIP_INSTALL] = product.isExtension ? "YES" : "NO"
         settings[.INSTALL_PATH] = "/"
-        settings[.LD_RUNPATH_SEARCH_PATHS, .iOS] = ["$(inherited)", "@executable_path/Frameworks"]
-        settings[.LD_RUNPATH_SEARCH_PATHS, .macOS] = ["$(inherited)", "@executable_path/../Frameworks"]
         if product.isExtension {
             settings[.APPLICATION_EXTENSION_API_ONLY] = "YES"
             // SwiftPM selects swiftc as the linker driver, but Swift Build's extension
             // product type passes -fapplication-extension, which requires clang.
             settings[single: "LINKER_DRIVER"] = "clang"
-            settings[.LD_RUNPATH_SEARCH_PATHS, .iOS] = [
-                "$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks",
-            ]
-            settings[.LD_RUNPATH_SEARCH_PATHS, .macOS] = [
-                "$(inherited)", "@executable_path/../Frameworks", "@executable_path/../../../../Frameworks",
-            ]
         }
         return settings
     }
