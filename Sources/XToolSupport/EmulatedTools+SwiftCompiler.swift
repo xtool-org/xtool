@@ -1,6 +1,7 @@
 import Dependencies
 import Foundation
 import Subprocess
+import XCLIUtils
 import XUtils
 
 /// swift-frontend proxy that applies some fixes to hot-reloadable builds.

@@ -210,6 +210,7 @@ let package = Package(
                 "XToolSupport",
                 "XCLIUtils",
                 "XSwiftPM",
+                "StringCatalogs",
                 .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "X509", package: "swift-certificates"),
                 .product(name: "DependenciesTestSupport", package: "swift-dependencies"),
@@ -252,6 +253,15 @@ let package = Package(
                 .product(name: "Dependencies", package: "swift-dependencies"),
             ]
         ),
+        // emulates the parts of Xcode's xcstringstool that SwiftBuild uses
+        .target(
+            name: "StringCatalogs",
+            dependencies: [
+                "XCLIUtils",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            swiftSettings: swiftSettings,
+        ),
         .target(
             name: "XToolSupport",
             dependencies: [
@@ -264,6 +274,7 @@ let package = Package(
                 "XCLIUtils",
                 "XSwiftPM",
                 "XUtils",
+                "StringCatalogs",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "ConcurrencyExtras", package: "swift-concurrency-extras"),
                 .product(name: "SystemPackage", package: "swift-system"),
