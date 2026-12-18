@@ -1,0 +1,207 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "SELF": {
+      "extractionState": "manual"
+    },
+    "Self": {
+      "extractionState": "manual"
+    },
+    "TYPE": {
+      "extractionState": "manual"
+    },
+    "comment": {
+      "comment": "Opens /* a nested comment, closes */ it, and */* both",
+      "extractionState": "manual"
+    },
+    "control characters": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "a\u0001b\rc\r\nd"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "\u0007\r"
+          }
+        }
+      }
+    },
+    "dynamic": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$*2$d"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$*2$d fr"
+          }
+        }
+      }
+    },
+    "my self": {
+      "extractionState": "manual"
+    },
+    "plural after star": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%*d %@ %d"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%*d %@ %d"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "plural with star precision": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%@ %d %.*f"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%@ %d %.*f"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "self!": {
+      "extractionState": "manual"
+    },
+    "specifier and star before substitution": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d %*d %#@x@"
+          },
+          "substitutions": {
+            "x": {
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "one %arg"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "star before substitution": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%*d %#@x@"
+          },
+          "substitutions": {
+            "x": {
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "one %arg"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "star precision before substitution": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%.*f %#@x@"
+          },
+          "substitutions": {
+            "x": {
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "one %arg"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "type": {
+      "extractionState": "manual"
+    },
+    "width %*d": {
+      "extractionState": "manual"
+    }
+  },
+  "version": "1.0"
+}

@@ -118,6 +118,10 @@ public actor BuildCoordinator {
         #if !os(macOS)
         // we don't have appintentsmetadataprocessor yet
         overrides["LM_SKIP_METADATA_EXTRACTION"] = "1"
+        // CopyStringsFile can only detect the encoding of a .strings file on Darwin, so
+        // default to UTF-8 unless the project or file reference says otherwise. Files
+        // without a reference (like those compiled from string catalogs) need this.
+        overrides["STRINGS_FILE_INPUT_ENCODING"] = "$(inherited:default=$(InputFileTextEncoding:default=utf-8))"
         // Our toolset doesn't yet include the tapi tool
         overrides["EAGER_LINKING"] = "NO"
         overrides["GENERATE_TEXT_BASED_STUBS"] = "NO"

@@ -1,6 +1,7 @@
 #if !os(macOS)
 import AssetKit
 import Foundation
+import XCLIUtils
 
 /// Compiles asset catalogs with AssetKit in place of Xcode's `actool`.
 struct AssetCatalogTool: EmulatedTool {

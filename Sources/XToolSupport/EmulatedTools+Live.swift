@@ -1,12 +1,14 @@
 import Dependencies
 import Foundation
+import StringCatalogs
 import Subprocess
+import XCLIUtils
 import XUtils
 
 // MARK: - Tools
 
 extension EmulatedTools: DependencyKey {
-    static let liveValue = EmulatedTools({
+    package static let liveValue = EmulatedTools({
         var tools: [any EmulatedTool] = [
             SwiftCompilerTool(),
             MetalTool(),
@@ -21,6 +23,7 @@ extension EmulatedTools: DependencyKey {
             CodesignTool(),
             DerqTool(),
             AssetCatalogTool(),
+            XCStringsTool(),
         ]
         #endif
         return tools
