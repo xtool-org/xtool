@@ -13,12 +13,14 @@ struct OmnisetteADIProvider: RawADIProvider {
            !raw.isEmpty,
            var components = URLComponents(string: raw),
            let scheme = components.scheme?.lowercased(),
-           scheme == "http" || scheme == "https",
-           let host = components.host,
+           let host = components.host?.lowercased(),
            !host.isEmpty {
-            components.scheme = scheme
-            if let normalized = components.url {
-                return normalized
+            let isLoopback = host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+            if scheme == "https" || (scheme == "http" && isLoopback) {
+                components.scheme = scheme
+                if let normalized = components.url {
+                    return normalized
+                }
             }
         }
         return defaultURL

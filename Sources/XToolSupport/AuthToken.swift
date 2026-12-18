@@ -66,7 +66,6 @@ extension AuthToken {
         case .xcode(let xcode):
             @Dependency(\.anisetteDataProvider) var anisetteProvider
             guard xcode.anisetteProviderID == anisetteProvider.providerID else {
-                try? clear()
                 return nil
             }
         case .appStoreConnect:
