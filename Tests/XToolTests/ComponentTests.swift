@@ -636,3 +636,18 @@ func migratesLegacySlimXcode(slim: Bool) async throws {
         #expect(!legacyBundle.fileOrSymlinkExists)
     }
 }
+
+// MARK: - Xcode version
+
+@Test(arguments: [
+    ("27.2", "27B52", ["XCODE_VERSION_MAJOR": "2700", "XCODE_VERSION_MINOR": "2720", "XCODE_VERSION_ACTUAL": "2720"]),
+    ("9.4.1", "9F2000", ["XCODE_VERSION_MAJOR": "0900", "XCODE_VERSION_MINOR": "0940", "XCODE_VERSION_ACTUAL": "0941"]),
+    ("26", nil, ["XCODE_VERSION_MAJOR": "2600", "XCODE_VERSION_MINOR": "2600", "XCODE_VERSION_ACTUAL": "2600"]),
+    ("26.beta", "17A5241e", [:]),
+] as [(String, String?, [String: String])])
+func xcodeVersionBuildSettings(shortVersion: String, build: String?, expected: [String: String]) {
+    var expected = expected
+    if let build { expected["XCODE_PRODUCT_BUILD_VERSION"] = build }
+    let info = XcodeInstallation.VersionInfo(shortVersion: shortVersion, productBuildVersion: build)
+    #expect(info.buildSettings == expected)
+}

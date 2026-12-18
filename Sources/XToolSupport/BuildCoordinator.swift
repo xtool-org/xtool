@@ -62,6 +62,8 @@ public actor BuildCoordinator {
         var targetSwiftFlags = "$(inherited)"
 
         let xtoolDir = description.directory.appending(path: "xtool")
+        // projects can check this to determine that they're being built with xtool
+        overrides["XTL_BUILD"] = "YES"
         // if you have a macOS Xcode project with a package dependency, and build in debug
         // mode, the Xcode targets will use [arm64, x86_64] but the package targets will
         // only declare [arm64], causing the build to fail
@@ -147,6 +149,11 @@ public actor BuildCoordinator {
         -external-plugin-path "\(toolchain.pluginsDirectory.path)#\(toolchain.macrosServer.path)" \
         -Xfrontend -enable-cross-import-overlays
         """
+        // swb only knows the Xcode version when building with Xcode itself, so tell it
+        // explicitly. This populates Info.plist keys like DTXcode and DTXcodeBuild.
+        for (key, value) in sessionManager.xcode.versionInfo?.buildSettings ?? [:] {
+            overrides[key] = value
+        }
         #endif
 
         overrides["OTHER_LDFLAGS[__destination_platform=YES]"] = targetLinkerFlags
