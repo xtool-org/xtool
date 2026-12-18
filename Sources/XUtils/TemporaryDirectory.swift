@@ -101,6 +101,10 @@ private struct TemporaryDirectoryRoot {
     private static func claimDirectory(in url: URL) throws -> URL {
         // create a lockfile + tmpdir. while we hold the lock, other instaces of
         // xtool will not delete the directory during their prune step.
+        //
+        // the lock must be close-on-exec. otherwise child processes inherit it, and
+        // any that outlive us (e.g. a detached `git fsmonitor--daemon`) keep the
+        // directory locked forever.
 
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
 
@@ -113,26 +117,42 @@ private struct TemporaryDirectoryRoot {
             let fd = try FileDescriptor.open(
                 FilePath(lockFile.path),
                 .writeOnly,
-                options: [.create, .exclusiveLock],
+                options: [.create, .exclusiveLock, .closeOnExec],
                 permissions: [.ownerReadWrite, .groupRead, .otherRead],
             )
             #else
             let fd = try FileDescriptor.open(
                 FilePath(lockFile.path),
                 .writeOnly,
-                options: [.create],
+                options: [.create, .closeOnExec],
                 permissions: [.ownerReadWrite, .groupRead, .otherRead],
             )
             guard try fd.tryLock(mode: .exclusive) else {
                 // someone else raced us and claimed the right to prune between when we created the file and
                 // when we tried to lock it
+                try? fd.close()
                 continue
             }
             #endif
+            guard isLinked(fd, at: lockFile.path) else {
+                // a pruner removed the lock file between when we opened it and when we locked it,
+                // so our lock doesn't protect anything. (we'd also leave a directory without a lock,
+                // which pruners treat as unowned.)
+                try? fd.close()
+                continue
+            }
             // leak the file descriptor so that the lock is held until the process exits
             return url.appending(path: random)
         }
         throw Errors.tmpdirClaimFailed(url)
+    }
+
+    /// Whether `fd` refers to the file currently at `path`.
+    private static func isLinked(_ fd: FileDescriptor, at path: String) -> Bool {
+        var opened = stat()
+        var linked = stat()
+        guard fstat(fd.rawValue, &opened) == 0, stat(path, &linked) == 0 else { return false }
+        return opened.st_dev == linked.st_dev && opened.st_ino == linked.st_ino
     }
 
     private static func pruneOrphans(in url: URL) {
@@ -146,8 +166,17 @@ private struct TemporaryDirectoryRoot {
                     try? FileManager.default.removeItem(at: lock)
                     continue
                 }
-                guard basename.hasPrefix("pid-") && basename.hasSuffix(".lock") else { continue }
-                let lockFD = try FileDescriptor.open(FilePath(lock.path), .readWrite)
+                guard basename.hasPrefix("pid-") else { continue }
+                guard basename.hasSuffix(".lock") else {
+                    // a directory is only ever created after its lock, and the lock is only
+                    // removed after the directory. so a directory without a lock is unowned
+                    // (e.g. left behind by an older version of xtool).
+                    if !FileManager.default.fileExists(atPath: lock.path + ".lock") {
+                        try? FileManager.default.removeItem(at: lock)
+                    }
+                    continue
+                }
+                let lockFD = try FileDescriptor.open(FilePath(lock.path), .readWrite, options: .closeOnExec)
                 defer { try? lockFD.close() }
                 if try lockFD.tryLock(mode: .exclusive) {
                     // we must remove the directory first. if we instead removed the lock first,
