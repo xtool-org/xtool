@@ -61,8 +61,22 @@ struct ProjectProduct {
 
     var targetName: String { "\(product)-\(isExtension ? "Extension" : "App")" }
 
+    private func configureRunpaths(in settings: inout XPIF.BuildSettings) {
+        var paths = ["$(inherited)", "@executable_path/Frameworks"]
+        var macPaths = ["$(inherited)", "@executable_path/../Frameworks"]
+        if isExtension {
+            paths.append("@executable_path/../../Frameworks")
+            macPaths.append("@executable_path/../../../../Frameworks")
+        }
+        for sdk in ["iphone", "appletv", "watch", "xr"] {
+            settings[multiple: "LD_RUNPATH_SEARCH_PATHS[sdk=\(sdk)*]"] = paths
+        }
+        settings[multiple: "LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]"] = macPaths
+    }
+
     func infoPlistConfiguration(
         at root: URL,
+        isWatchOS: Bool,
     ) throws -> (contents: [String: Any], settings: XPIF.BuildSettings) {
         var plist: [String: Any] = [:]
         if let path = infoPath {
@@ -82,6 +96,9 @@ struct ProjectProduct {
         settings[.MARKETING_VERSION] = plistSetting(plist, "CFBundleShortVersionString", "MARKETING_VERSION", "1.0.0")
         let families = (plist.removeValue(forKey: "UIDeviceFamily") as? [Int]) ?? [1, 2]
         settings[single: "TARGETED_DEVICE_FAMILY[sdk=iphone*]"] = families.map(String.init).joined(separator: ",")
+        settings[single: "TARGETED_DEVICE_FAMILY[sdk=appletv*]"] = "3"
+        settings[single: "TARGETED_DEVICE_FAMILY[sdk=watch*]"] = "4"
+        settings[single: "TARGETED_DEVICE_FAMILY[sdk=xr*]"] = "7"
         if plist["CFBundleExecutable"] != nil {
             settings[single: "EXECUTABLE_NAME"] = plistSetting(plist, "CFBundleExecutable", "EXECUTABLE_NAME", product)
         }
@@ -89,6 +106,11 @@ struct ProjectProduct {
             settings[single: "DEVELOPMENT_LANGUAGE"] = plistSetting(plist, "CFBundleDevelopmentRegion", "DEVELOPMENT_LANGUAGE", "en")
         }
         if !isExtension {
+            // Watch apps without a companion require WKWatchOnly; only inject when
+            // building for watchOS and the supplied Info.plist leaves the key unset.
+            if isWatchOS, plist["WKWatchOnly"] == nil, plist["WKCompanionAppBundleIdentifier"] == nil {
+                plist["WKWatchOnly"] = true
+            }
             if plist["UILaunchScreen"] == nil {
                 settings[single: "INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphone*]"] = "YES"
             }
@@ -105,6 +127,7 @@ struct ProjectProduct {
                 ]
             }
         }
+        configureRunpaths(in: &settings)
         return (plist, settings)
     }
 
