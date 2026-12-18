@@ -74,6 +74,10 @@ extension AuthToken {
         return decoded
     }
 
+    static var isStored: Bool {
+        (try? storage.data(forKey: "XTLAuthToken")) != nil
+    }
+
     static func clear() throws {
         try Self.storage.setData(nil, forKey: "XTLAuthToken")
     }
