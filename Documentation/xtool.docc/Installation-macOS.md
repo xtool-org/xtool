@@ -10,22 +10,24 @@ This article outlines the steps to install `xtool` for declarative, SwiftPM-driv
 
 ### Xcode
 
-Though we don't rely on the Xcode build system, you still need to install Xcode for the iOS SDK and toolchain. You'll want to [install Xcode](https://developer.apple.com/xcode/) and launch it once, completing any installation prompts.
+Install and launch [Xcode 16.3 or later](https://developer.apple.com/xcode/) to get the iOS SDK and Swift 6.1 or later. On macOS, the SwiftPM build path uses the implicit iOS SDK that was introduced in Swift 6.1.
 
-Confirm that Xcode is set up with the iOS SDK:
+Confirm that the selected Xcode has the iOS SDK:
 
 ```bash
 xcrun -sdk iphoneos -show-sdk-path
 # /Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.4.sdk
 ```
 
-As well as Swift:
+Check the Swift version from the same Xcode installation:
 
 ```bash
-swift --version
+xcrun swift --version
 # swift-driver version: 1.120.5 Apple Swift version 6.1 (swiftlang-6.1.0.110.21 clang-1700.0.13.3)
 # Target: arm64-apple-macosx15.0
 ```
+
+If the build reports `No valid Swift SDK bundles found`, check which installation `xcode-select -p` reports. Install or select a compatible Xcode in Xcode → Settings → Locations → Command Line Tools, then repeat both checks. `xtool sdk install` does not install the iOS SDK on macOS.
 
 ## Installation
 
