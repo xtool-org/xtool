@@ -10,7 +10,7 @@ import XUtils
 /// (linker, archiver, Apple macros server, etc.)
 struct DarwinToolchain: Sendable {
     // bump this when the installation logic changes
-    static let epoch = 1
+    static let epoch = 2
 
     // tag from https://github.com/xtool-org/darwin-tools-linux-llvm
     static let darwinToolsVersion = "1.3.0"
@@ -313,6 +313,8 @@ struct DarwinToolchainInstaller {
             envOverride: "XTL_TOOLSET_TARBALL",
         )
 
+        try ELFStack.raise(inDirectory: root.appending(path: "bin"))
+
         let emulatorURL = root.appending(path: "bin/xtool-emulate-tool")
         try Data("""
         #!/bin/sh
@@ -453,5 +455,74 @@ struct DarwinToolchainInstaller {
             try await execution.standardInputWriter.finish()
         }
         .checkSuccess()
+    }
+}
+
+// The static musl tools ship with a zero PT_GNU_STACK size. ThinLTO workers in ld64.lld
+// can overflow musl's default thread stack, so request the equivalent of -z stack-size=8388608.
+enum ELFStack {
+    private static let size: UInt64 = 8 << 20
+
+    static func raise(inDirectory directory: URL) throws {
+        let manager = FileManager.default
+        for url in try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            // Visit the multi-call llvm binary once, skipping all its symlinks.
+            let attributes = try manager.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else { continue }
+            let data = try Data(contentsOf: url, options: .mappedIfSafe)
+            guard let offset = stackSizeOffset(in: data) else { continue }
+
+            // Only the staging directory is modified. Temporarily add owner write permission if
+            // the archive extracted a read-only executable (e.g. 0555) and restore it afterward.
+            let originalMode = (attributes[.posixPermissions] as? NSNumber)?.intValue
+            let needsWrite = originalMode.map { ($0 & 0o200) == 0 } ?? false
+            if needsWrite, let originalMode {
+                try manager.setAttributes([.posixPermissions: originalMode | 0o200], ofItemAtPath: url.path)
+            }
+            defer {
+                if needsWrite, let originalMode {
+                    try? manager.setAttributes([.posixPermissions: originalMode], ofItemAtPath: url.path)
+                }
+            }
+            let file = try FileHandle(forWritingTo: url)
+            defer { try? file.close() }
+            try file.seek(toOffset: UInt64(offset))
+            try file.write(contentsOf: withUnsafeBytes(of: size.littleEndian) { Data($0) })
+        }
+    }
+
+    /// Locate p_memsz in an ELF64 little-endian program header table.
+    private static func stackSizeOffset(in data: Data) -> Int? {
+        func load<T: FixedWidthInteger>(_ offset: Int, as type: T.Type) -> T {
+            data.withUnsafeBytes { T(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: T.self)) }
+        }
+        guard data.count >= 64, data.starts(with: [0x7f, 0x45, 0x4c, 0x46, 2, 1]) else { return nil }
+        let table = load(32, as: UInt64.self)
+        let stride = Int(load(54, as: UInt16.self))
+        let count = Int(load(56, as: UInt16.self))
+        guard table >= 64, table <= UInt64(data.count), stride >= 56,
+              count <= (data.count - Int(table)) / stride else { return nil }
+
+        var stack: Int?
+        for index in 0..<count {
+            let header = Int(table) + index * stride
+            switch load(header, as: UInt32.self) {
+            case 3: // PT_INTERP can follow PT_GNU_STACK. Leave glibc and unknown loaders alone.
+                let start = load(header + 8, as: UInt64.self)
+                let length = load(header + 32, as: UInt64.self)
+                guard start <= UInt64(data.count), length <= UInt64(data.count) - start else { return nil }
+                let bytes = data[Int(start)..<Int(start + length)]
+                guard bytes.last == 0 else { return nil }
+                let path = String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+                guard path.split(separator: "/").last?.hasPrefix("ld-musl-") == true else { return nil }
+            case 0x6474_e551: // PT_GNU_STACK
+                if load(header + 40, as: UInt64.self) < size {
+                    stack = header + 40
+                }
+            default:
+                continue
+            }
+        }
+        return stack
     }
 }

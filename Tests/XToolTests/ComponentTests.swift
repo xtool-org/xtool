@@ -651,3 +651,59 @@ func xcodeVersionBuildSettings(shortVersion: String, build: String?, expected: [
     let info = XcodeInstallation.VersionInfo(shortVersion: shortVersion, productBuildVersion: build)
     #expect(info.buildSettings == expected)
 }
+
+private func toolELF(interpreter: String? = nil, stackMiB: UInt8 = 0) -> Data {
+    var data = Data(count: 64 + 56 * (interpreter == nil ? 1 : 2))
+    data[0..<6] = Data([0x7f, 0x45, 0x4c, 0x46, 2, 1])
+    data[32] = 64 // e_phoff
+    data[54] = 56 // e_phentsize
+    data[56] = interpreter == nil ? 1 : 2
+    data[64..<68] = Data([0x51, 0xe5, 0x74, 0x64]) // PT_GNU_STACK
+    data[64 + 40 + 2] = stackMiB << 4 // p_memsz
+    if let interpreter {
+        data[120] = 3 // PT_INTERP after PT_GNU_STACK
+        data[120 + 8] = UInt8(data.count)
+        data[120 + 32] = UInt8(interpreter.utf8.count + 1)
+        data.append(contentsOf: interpreter.utf8)
+        data.append(0)
+    }
+    return data
+}
+
+@Test func raisesStaticToolStackThroughLLVMAliasesOnlyOnce() async throws {
+    try await withTemporaryHome { bin in
+        let llvm = bin.appending(path: "llvm")
+        let alias = bin.appending(path: "llvm-lib")
+        try toolELF().write(to: llvm)
+        try FileManager.default.createSymbolicLink(atPath: alias.path, withDestinationPath: "llvm")
+
+        try ELFStack.raise(inDirectory: bin)
+        let patched = try Data(contentsOf: llvm)
+        #expect(patched == toolELF(stackMiB: 8))
+        #expect(try Data(contentsOf: alias) == patched)
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: alias.path) == "llvm")
+        try ELFStack.raise(inDirectory: bin)
+        #expect(try Data(contentsOf: llvm) == patched)
+    }
+}
+
+@Test func raisesOnlySmallMuslToolStacks() async throws {
+    try await withTemporaryHome { bin in
+        let tool = bin.appending(path: "ld64.lld")
+        let musl = "/lib/ld-musl-aarch64.so.1"
+        try toolELF(interpreter: musl).write(to: tool)
+        try ELFStack.raise(inDirectory: bin)
+        #expect(try Data(contentsOf: tool) == toolELF(interpreter: musl, stackMiB: 8))
+
+        for original in [
+            Data("#!/bin/sh\n".utf8),
+            toolELF(interpreter: "/lib64/ld-linux-x86-64.so.2"),
+            toolELF(stackMiB: 12),
+            toolELF().dropLast(),
+        ] {
+            try original.write(to: tool)
+            try ELFStack.raise(inDirectory: bin)
+            #expect(try Data(contentsOf: tool) == original)
+        }
+    }
+}
