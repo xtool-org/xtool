@@ -11,7 +11,11 @@ struct OmnisetteADIProvider: RawADIProvider {
         if let raw = ProcessInfo.processInfo.environment["XTL_ANISETTE_URL"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty,
-           let parsed = URL(string: raw) {
+           let parsed = URL(string: raw),
+           let scheme = parsed.scheme?.lowercased(),
+           scheme == "http" || scheme == "https",
+           let host = parsed.host,
+           !host.isEmpty {
             return parsed
         }
         return defaultURL
