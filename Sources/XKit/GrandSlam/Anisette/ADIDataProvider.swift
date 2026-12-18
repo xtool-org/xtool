@@ -241,7 +241,11 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     private static var providerID: String? {
-        "mac-omnisette"
+        let configured = OmnisetteADIProvider.configuredURL
+        if configured == OmnisetteADIProvider.defaultURL {
+            return "mac-omnisette"
+        }
+        return "mac-omnisette:\(configured.absoluteString)"
     }
 
     public var providerID: String? { Self.providerID }
