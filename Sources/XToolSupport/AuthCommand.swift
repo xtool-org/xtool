@@ -175,7 +175,7 @@ struct AuthLogoutCommand: AsyncParsableCommand {
     ) var reset2FA = false
 
     func run() async throws {
-        if (try? AuthToken.saved()) != nil {
+        if AuthToken.isStored {
             try AuthToken.clear()
             d.out.print("Logged out")
         } else {

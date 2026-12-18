@@ -66,13 +66,16 @@ extension AuthToken {
         case .xcode(let xcode):
             @Dependency(\.anisetteDataProvider) var anisetteProvider
             guard xcode.anisetteProviderID == anisetteProvider.providerID else {
-                try? clear()
                 return nil
             }
         case .appStoreConnect:
             break
         }
         return decoded
+    }
+
+    static var isStored: Bool {
+        (try? storage.data(forKey: "XTLAuthToken")) != nil
     }
 
     static func clear() throws {

@@ -6,9 +6,29 @@ struct OmnisetteADIProvider: RawADIProvider {
 
     // should implement v3 of https://github.com/SideStore/omnisette-server
     // list: https://servers.sidestore.io/servers.json
+    static let defaultURL = URL(string: "https://mac-ani.jkcoxson.com")!
+    static var configuredURL: URL {
+        if let raw = ProcessInfo.processInfo.environment["XTL_ANISETTE_URL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           var components = URLComponents(string: raw),
+           let scheme = components.scheme?.lowercased(),
+           let host = components.host?.lowercased(),
+           !host.isEmpty {
+            let isLoopback = host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+            if scheme == "https" || (scheme == "http" && isLoopback) {
+                components.scheme = scheme
+                if let normalized = components.url {
+                    return normalized
+                }
+            }
+        }
+        return defaultURL
+    }
+
     private let url: URL
     init(
-        url: URL = URL(string: "https://mac-ani.jkcoxson.com")!
+        url: URL = OmnisetteADIProvider.configuredURL
     ) {
         self.url = url
     }
@@ -32,9 +52,11 @@ struct OmnisetteADIProvider: RawADIProvider {
             let clientInfo: String
             let userAgent: String
         }
-        let body = try await client.makeRequest(
-            HTTPRequest(url: url.appendingPathComponent("v3/client_info"))
-        ).body
+        let body = try await GrandSlamClient.retryTransient {
+            try await client.makeRequest(
+                HTTPRequest(url: url.appendingPathComponent("v3/client_info"))
+            )
+        }.body
         let clientInfo = try Self.decoder.decode(ClientInfo.self, from: body)
         return ClientInfoWithUserAgent(
             clientInfo: clientInfo.clientInfo,
@@ -83,7 +105,9 @@ struct OmnisetteADIProvider: RawADIProvider {
             identifier: userID.rawBytes,
             adiPb: provisioningInfo
         ))
-        let response = try await client.makeRequest(request, body: body).body
+        let response = try await GrandSlamClient.retryTransient {
+            try await client.makeRequest(request, body: body)
+        }.body
         let decoded = try Self.decoder.decode(Response.self, from: response)
         if let rinfo = UInt64(decoded.rinfo) {
             routingInfo = rinfo

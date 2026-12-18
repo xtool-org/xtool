@@ -42,8 +42,27 @@ struct GrandSlamClient: Sendable {
 
         // GrandSlam doesn't seem to like reused (keep-alive) connections so create a
         // new one for each request. cf https://github.com/rileytestut/AltSign/pull/52
-        let resp = try await httpClient.makeRequest(httpRequest, body: body, ephemeral: true)
+        // Apple's GsService2 edge also intermittently returns transient HTTP 503 responses.
+        let resp = try await Self.retryTransient {
+            try await httpClient.makeRequest(httpRequest, body: body, ephemeral: true)
+        }
         return try R.Decoder.decode(data: resp.body)
     }
 
+    static func retryTransient<T>(
+        isolation: isolated (any Actor)? = #isolation,
+        maxAttempts: Int = 6,
+        operation: () async throws -> T
+    ) async throws -> T {
+        for attempt in 0..<max(0, maxAttempts - 1) {
+            do {
+                return try await operation()
+            } catch let error as HTTPResponseError
+                where [502, 503, 504].contains(error.status.code) {
+                let delayMs = min(4000, 400 * (1 << attempt))
+                try await Task.sleep(for: .milliseconds(delayMs))
+            }
+        }
+        return try await operation()
+    }
 }

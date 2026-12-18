@@ -103,7 +103,8 @@ public struct ADIDataProvider: AnisetteDataProvider {
             .map { String(format: "%02X", $0) }
             .joined()
 
-        if (try? storage.string(forKey: Self.providerIDKey)) != Self.providerID {
+        if Self.keySuffix.isEmpty,
+           (try? storage.string(forKey: Self.providerIDKey)) != Self.providerID {
             self.resetProvisioning()
             try? storage.setString(Self.providerID, forKey: Self.providerIDKey)
         }
@@ -111,8 +112,18 @@ public struct ADIDataProvider: AnisetteDataProvider {
 
     private static let localUserUIDKey = "XTLLocalUserUID"
     private static let providerIDKey = "XTLADIProviderID"
-    private static let provisioningKey = "XTLProvisioningInfo"
-    private static let routingInfoKey = "XTLRoutingInfo"
+    private static var keySuffix: String {
+        let configured = OmnisetteADIProvider.configuredURL
+        if configured == OmnisetteADIProvider.defaultURL {
+            return ""
+        }
+        let digest = SHA256.hash(data: Data(configured.absoluteString.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        return "-\(digest)"
+    }
+    private static var provisioningKey: String { "XTLProvisioningInfo\(keySuffix)" }
+    private static var routingInfoKey: String { "XTLRoutingInfo\(keySuffix)" }
 
     private struct GSARequest<T: Encodable>: Encodable {
         let header: [String: String] = [:]
@@ -241,7 +252,11 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     private static var providerID: String? {
-        "mac-omnisette"
+        let configured = OmnisetteADIProvider.configuredURL
+        if configured == OmnisetteADIProvider.defaultURL {
+            return "mac-omnisette"
+        }
+        return "mac-omnisette:\(configured.absoluteString)"
     }
 
     public var providerID: String? { Self.providerID }
