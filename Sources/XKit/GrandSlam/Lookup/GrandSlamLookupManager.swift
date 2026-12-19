@@ -12,10 +12,6 @@ import HTTPTypesFoundation
 
 actor GrandSlamLookupManager {
 
-    enum LookupError: Error {
-        case untrustedEndpoint
-    }
-
     private static let lookupURL = URL(string: "https://gsa.apple.com/grandslam/GsService2/lookup")!
 
     private struct Response: Decodable {
@@ -47,8 +43,8 @@ actor GrandSlamLookupManager {
         }
 
         let client = httpClient
-        let (_, body) = try await GrandSlamRetry.run(maxAttempts: 6) {
-            try await client.makeRequest(request, ephemeral: true, followRedirects: false)
+        let (_, body) = try await GrandSlamRetry.run {
+            try await client.makeRequest(request, ephemeral: true)
         }
 
         return try self.decoder.decode(Response.self, from: body).urls
@@ -65,16 +61,7 @@ actor GrandSlamLookupManager {
         switch endpoint {
         case .lookup(let keyPath):
             let endpoints = try await fetchEndpoints()
-            // Lookup answers decide where credentials are sent:
-            // only accept HTTPS URLs on Apple hosts, never an
-            // arbitrary or plaintext endpoint from the response.
-            guard let url = URL(string: endpoints[keyPath: keyPath]),
-                  url.scheme == "https",
-                  let host = url.host,
-                  host == "apple.com" || host.hasSuffix(".apple.com")
-                  || host == "icloud.com" || host.hasSuffix(".icloud.com")
-            else { throw LookupError.untrustedEndpoint }
-            return url
+            return URL(string: endpoints[keyPath: keyPath])!
         case .url(let url):
             return url
         }

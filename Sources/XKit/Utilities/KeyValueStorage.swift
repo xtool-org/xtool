@@ -102,30 +102,14 @@ public struct DirectoryStorage: KeyValueStorage {
             // best-effort: a failure here shouldn't prevent reading.
             try? Self.secure(base)
         }
-        // Absent is nil; an existing but unreadable file throws,
-        // so callers can tell the two apart. Read directly (no
-        // fileExists precheck, which races with deletion).
-        do {
-            return try Data(contentsOf: url(for: key))
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return nil
-        } catch let error as POSIXError where error.code == .ENOENT {
-            return nil
-        }
+        return try? Data(contentsOf: url(for: key))
     }
 
     public func setData(_ data: Data?, forKey key: String) throws {
         let base = base
         let url = url(for: key)
         guard let data else {
-            // Deleting an absent key is a successful no-op.
-            do {
-                try FileManager.default.removeItem(at: url)
-            } catch let error as CocoaError where error.code == .fileNoSuchFile {
-                return
-            } catch let error as POSIXError where error.code == .ENOENT {
-                return
-            }
+            try FileManager.default.removeItem(at: url)
             return
         }
 
@@ -234,27 +218,17 @@ public struct KeychainStorage: KeyValueStorage {
         lock.lock()
         defer { lock.unlock() }
 
-        guard let data = data else {
-            try Self.check(SecItemDelete(makeQuery(forKey: key, [:])), ignoreNotFound: true)
-            return
-        }
+        // remove old before setting new value
+        try Self.check(SecItemDelete(makeQuery(forKey: key, [:])), ignoreNotFound: true)
 
-        // Non-destructive replacement: update in place when the
-        // item exists so a failed write leaves the previous
-        // value intact; add only when absent.
-        let updateStatus = SecItemUpdate(
-            makeQuery(forKey: key, [:]),
-            [kSecValueData: data] as CFDictionary
-        )
-        if updateStatus == errSecItemNotFound {
-            let query = makeQuery(forKey: key, [
-                kSecValueData: data,
-                kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock
-            ])
-            try Self.check(SecItemAdd(query, nil))
-        } else {
-            try Self.check(updateStatus)
-        }
+        guard let data = data else { return }
+
+        let query = makeQuery(forKey: key, [
+            kSecValueData: data,
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock
+        ])
+
+        try Self.check(SecItemAdd(query, nil))
     }
 
 }

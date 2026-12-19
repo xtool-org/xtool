@@ -16,7 +16,6 @@ import WebSocketKit
 import OpenAPIRuntime
 import OpenAPIAsyncHTTPClient
 import Dependencies
-import ConcurrencyExtras
 
 extension HTTPClientDependencyKey: DependencyKey {
     public static let liveValue: HTTPClientProtocol = Client()
@@ -50,7 +49,6 @@ private struct Client: HTTPClientProtocol {
     }()
 
     var client: HTTPClient
-    var noRedirectClient: HTTPClient
 
     init() {
         var config = HTTPClient.Configuration(
@@ -60,69 +58,24 @@ private struct Client: HTTPClientProtocol {
         )
         config.timeout.connect = .seconds(60)
         self.client = HTTPClient(configuration: config)
-        var noRedirectConfig = config
-        noRedirectConfig.redirectConfiguration = .disallow
-        self.noRedirectClient = HTTPClient(configuration: noRedirectConfig)
     }
 
     func makeWebSocket(url: URL) async throws -> any WebSocketSession {
-        // Cancellation/deadline must settle the upgrade wait and
-        // close the pending channel: a socket that arrives after
-        // cancellation is closed immediately, never handed out.
-        let state = LockIsolated(
-            (cancelled: false, wrapper: WebSocketSessionWrapper?.none,
-             continuation: CheckedContinuation<any WebSocketSession, Error>?.none)
-        )
+        let (stream, continuation) = AsyncStream.makeStream(of: WebSocketSessionWrapper.self)
+        async let value = stream.first(where: { _ in true })
+        // must be after the `async let` so that we finish if connect throws
+        defer { continuation.finish() }
         // we can't use the async overload because we need to immediately subscribe
         // to onText/onBinary in the same EventLoop tick that the WebSocket is created.
         // This is also why we create the SessionWrapper inside the closure.
-        let future = WebSocket.connect(to: url, on: client.eventLoopGroup) { webSocket in
-            let wrapper = WebSocketSessionWrapper(webSocket: webSocket)
-            let action = state.withValue { state -> (CheckedContinuation<any WebSocketSession, Error>?, Bool) in
-                if state.cancelled { return (nil, true) }
-                state.wrapper = wrapper
-                return (nil, false)
-            }
-            if action.1 { wrapper.close() }
+        let future = WebSocket.connect(to: url, on: client.eventLoopGroup) {
+            continuation.yield(WebSocketSessionWrapper(webSocket: $0))
         }
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                let cancelled = state.withValue { state -> Bool in
-                    if state.cancelled { return true }
-                    state.continuation = continuation
-                    return false
-                }
-                if cancelled {
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-                future.whenComplete { result in
-                    let pending = state.withValue { state -> CheckedContinuation<any WebSocketSession, Error>? in
-                        defer { state.continuation = nil }
-                        return state.continuation
-                    }
-                    guard let pending else { return }
-                    switch result {
-                    case .success:
-                        if let wrapper = state.value.wrapper {
-                            pending.resume(returning: wrapper)
-                        } else {
-                            pending.resume(throwing: Errors.connectFailed)
-                        }
-                    case .failure(let error):
-                        pending.resume(throwing: error)
-                    }
-                }
-            }
-        } onCancel: {
-            let pending = state.withValue { state -> (CheckedContinuation<any WebSocketSession, Error>?, WebSocketSessionWrapper?) in
-                state.cancelled = true
-                defer { state.continuation = nil }
-                return (state.continuation, state.wrapper)
-            }
-            pending.1?.close()
-            pending.0?.resume(throwing: CancellationError())
+        try await future.get()
+        guard let webSocket = await value else {
+            throw Errors.connectFailed
         }
+        return webSocket
     }
 
     private enum Errors: Error {
@@ -133,17 +86,12 @@ private struct Client: HTTPClientProtocol {
         AsyncHTTPClientTransport(configuration: .init(client: client))
     }
 
-    var noRedirectTransport: any ClientTransport {
-        AsyncHTTPClientTransport(configuration: .init(client: noRedirectClient))
-    }
-
     func withEphemeralClient<T>(
         perform: (any HTTPClientProtocol) async throws -> T
     ) async throws -> T {
         let ephemeralClient = Client()
         let result = await Result { try await perform(ephemeralClient) }
         try? await ephemeralClient.client.shutdown()
-        try? await ephemeralClient.noRedirectClient.shutdown()
         return try result.get()
     }
 }
