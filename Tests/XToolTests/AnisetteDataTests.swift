@@ -24,4 +24,16 @@ struct AnisetteDataTests {
         )
         #expect(data.dictionary["X-Apple-I-Client-Time"] == expected)
     }
+
+    @Test(arguments: [
+        ("https", "mac-ani.jkcoxson.com", "https://mac-ani.jkcoxson.com"),
+        ("http", "localhost:6969", "http://localhost:6969"),
+        ("http", "127.0.0.1:6969", "http://127.0.0.1:6969"),
+        ("http", "[::1]:6969", "http://[::1]:6969"),
+        ("http", "[::1]", "http://[::1]"),
+        ("https", "anisette.lillq.me:8443", "https://anisette.lillq.me:8443"),
+    ])
+    func baseURLPreservesHostAndPort(scheme: String, authority: String, expected: String) {
+        #expect(makeBaseURL(scheme: scheme, authority: authority)?.absoluteString == expected)
+    }
 }

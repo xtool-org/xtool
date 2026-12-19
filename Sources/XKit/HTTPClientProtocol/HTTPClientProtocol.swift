@@ -31,13 +31,10 @@ extension HTTPClientProtocol {
     ) async throws -> (response: HTTPResponse, body: HTTPBody?) {
         let transport = asOpenAPITransport
         let request = request
-        var baseComponents = URLComponents()
-        baseComponents.scheme = request.scheme
-        baseComponents.host = request.authority
         return try await transport.send(
             request,
             body: body,
-            baseURL: baseComponents.url!,
+            baseURL: makeBaseURL(scheme: request.scheme, authority: request.authority)!,
             operationID: "dummy"
         )
     }
@@ -177,4 +174,17 @@ public protocol WebSocketSession: Sendable {
 public enum WebSocketMessage: Sendable {
     case text(String)
     case data(Data)
+}
+
+func makeBaseURL(scheme: String?, authority: String?) -> URL? {
+    if let scheme, let authority,
+       let parsed = URLComponents(string: "\(scheme)://\(authority)"),
+       parsed.path.isEmpty, parsed.query == nil, parsed.fragment == nil,
+       let url = parsed.url {
+        return url
+    }
+    var baseComponents = URLComponents()
+    baseComponents.scheme = scheme
+    baseComponents.host = authority
+    return baseComponents.url
 }
