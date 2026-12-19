@@ -1,5 +1,6 @@
 import Foundation
 import Dependencies
+import XUtils
 
 struct OmnisetteADIProvider: RawADIProvider {
     @Dependency(\.httpClient) private var client
@@ -14,11 +15,53 @@ struct OmnisetteADIProvider: RawADIProvider {
     /// XTL_ANISETTE_URL picks another v3 server from the list above (the default one sometimes answers 502).
     /// The provider ID stays "mac-omnisette", so the saved provisioning is kept.
     static var defaultURL: URL {
-        if let value = ProcessInfo.processInfo.environment["XTL_ANISETTE_URL"], !value.isEmpty,
-           let url = URL(string: value) {
-            return url
+        let fallback = URL(string: "https://mac-ani.jkcoxson.com")!
+        guard let value = ProcessInfo.processInfo.environment["XTL_ANISETTE_URL"], !value.isEmpty else {
+            return fallback
         }
-        return URL(string: "https://mac-ani.jkcoxson.com")!
+        switch overrideURL(value) {
+        case .success(let url):
+            return url
+        case .failure(let reason):
+            stderrPrint("warning: ignoring XTL_ANISETTE_URL=\(value): \(reason); using \(fallback.absoluteString)")
+            return fallback
+        }
+    }
+
+    /// An absolute http(s) URL with a host. Provisioning data and one-time passwords go to this server, so plain
+    /// http is only accepted for a server on this machine (a self-hosted one, e.g. http://localhost:6969).
+    static func overrideURL(_ value: String) -> Result<URL, OverrideError> {
+        guard let url = URL(string: value),
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = url.host, !host.isEmpty
+        else { return .failure(.notAbsolute) }
+        if scheme == "http" && !["localhost", "127.0.0.1", "::1", "[::1]"].contains(host.lowercased()) {
+            return .failure(.cleartextRemote)
+        }
+        return .success(url)
+    }
+
+    enum Errors: Error, CustomStringConvertible {
+        case serverError(url: URL, result: String, message: String?)
+
+        var description: String {
+            switch self {
+            case let .serverError(url, result, message):
+                "Anisette server \(url.absoluteString) answered \(result)\(message.map { ": \($0)" } ?? "")"
+            }
+        }
+    }
+
+    enum OverrideError: Error, CustomStringConvertible {
+        case notAbsolute
+        case cleartextRemote
+
+        var description: String {
+            switch self {
+            case .notAbsolute: "not an absolute http(s) URL with a host"
+            case .cleartextRemote: "plain http is only allowed for localhost; use https"
+            }
+        }
     }
 
     static let decoder: JSONDecoder = {
@@ -92,6 +135,12 @@ struct OmnisetteADIProvider: RawADIProvider {
             adiPb: provisioningInfo
         ))
         let response = try await client.makeRequest(request, body: body).body
+        // A server answers {"result": "GetHeadersError", "message": ..} when it can't use this provisioning
+        // (e.g. "not provisioned" after XTL_ANISETTE_URL switched to an incompatible server): say so.
+        struct Failure: Decodable { var result: String; var message: String? }
+        if let failure = try? Self.decoder.decode(Failure.self, from: response), failure.result != "Headers" {
+            throw Errors.serverError(url: url, result: failure.result, message: failure.message)
+        }
         let decoded = try Self.decoder.decode(Response.self, from: response)
         if let rinfo = UInt64(decoded.rinfo) {
             routingInfo = rinfo

@@ -33,7 +33,17 @@ extension HTTPClientProtocol {
         let request = request
         var baseComponents = URLComponents()
         baseComponents.scheme = request.scheme
-        baseComponents.host = request.authority
+        // The authority may carry a port (a self-hosted server at localhost:6969). Put into `host`, it makes
+        // `url` nil and the unwrap below trap.
+        if let authority = request.authority,
+           let colon = authority.lastIndex(of: ":"),
+           !authority.hasSuffix("]"),
+           let port = Int(authority[authority.index(after: colon)...]) {
+            baseComponents.host = String(authority[..<colon])
+            baseComponents.port = port
+        } else {
+            baseComponents.host = request.authority
+        }
         return try await transport.send(
             request,
             body: body,
