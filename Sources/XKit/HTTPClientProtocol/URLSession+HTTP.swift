@@ -19,7 +19,35 @@ extension HTTPClientDependencyKey: DependencyKey {
 }
 
 private struct Client: HTTPClientProtocol {
-    final class ClientDelegate: NSObject, URLSessionWebSocketDelegate {
+    final class ClientDelegate: NSObject, URLSessionWebSocketDelegate, URLSessionTaskDelegate {
+        /// When true, redirects to a different authority (or a
+        /// scheme downgrade) are refused before the body is resent.
+        let restrictRedirectsToOrigin: Bool
+
+        init(restrictRedirectsToOrigin: Bool = false) {
+            self.restrictRedirectsToOrigin = restrictRedirectsToOrigin
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard restrictRedirectsToOrigin,
+                  let original = task.originalRequest?.url,
+                  let target = request.url
+            else {
+                completionHandler(request)
+                return
+            }
+            let sameAuthority = original.scheme == target.scheme
+                && original.host == target.host
+                && original.port == target.port
+            completionHandler(sameAuthority ? request : nil)
+        }
+
         let webSocketCallbacks = LockIsolated<[
             URLSessionWebSocketTask: @Sendable (URLSessionWebSocketTask.CloseCode?) -> Void
         ]>([:])
@@ -54,10 +82,13 @@ private struct Client: HTTPClientProtocol {
         }
     }
 
-    private let clientDelegate = ClientDelegate()
+    private let clientDelegate: ClientDelegate
     private let session: URLSession
 
-    init() {
+    init(restrictRedirectsToOrigin: Bool = false) {
+        self.clientDelegate = ClientDelegate(
+            restrictRedirectsToOrigin: restrictRedirectsToOrigin
+        )
         // no need for cert handling since the Apple Root CA is already
         // installed on any devices which support the Security APIs which
         // would have been required to add the custom root anyway
@@ -74,6 +105,15 @@ private struct Client: HTTPClientProtocol {
         let ephemeralClient = Client()
         let result = await Result { try await perform(ephemeralClient) }
         ephemeralClient.session.finishTasksAndInvalidate()
+        return try result.get()
+    }
+
+    func withRedirectRestrictedClient<T>(
+        perform: (any HTTPClientProtocol) async throws -> T
+    ) async throws -> T {
+        let restrictedClient = Client(restrictRedirectsToOrigin: true)
+        let result = await Result { try await perform(restrictedClient) }
+        restrictedClient.session.finishTasksAndInvalidate()
         return try result.get()
     }
 

@@ -22,6 +22,13 @@ public protocol HTTPClientProtocol: Sendable {
     func withEphemeralClient<T>(
         perform: (any HTTPClientProtocol) async throws -> T
     ) async throws -> T
+
+    /// Runs `perform` with a client that never follows a redirect
+    /// to a different authority, so a request body bound for one
+    /// origin cannot be resent to another.
+    func withRedirectRestrictedClient<T>(
+        perform: (any HTTPClientProtocol) async throws -> T
+    ) async throws -> T
 }
 
 extension HTTPClientProtocol {
@@ -47,8 +54,25 @@ extension HTTPClientProtocol {
         body: Data? = nil,
         requireHTTPSuccess: Bool = true,
         ephemeral: Bool = false,
+        restrictRedirectsToOrigin: Bool = false,
         onProgress: @isolated(any) (Double?) -> Void = { _ in }
     ) async throws -> (response: HTTPResponse, body: Data) {
+        if restrictRedirectsToOrigin {
+            // The restricted client is already a fresh, single-use
+            // client, so `ephemeral` is redundant here. Passing it
+            // through would swap in an unrestricted ephemeral
+            // client and silently drop the redirect restriction.
+            return try await self.withRedirectRestrictedClient { client in
+                try await client.makeRequest(
+                    request,
+                    body: body,
+                    requireHTTPSuccess: requireHTTPSuccess,
+                    ephemeral: false,
+                    restrictRedirectsToOrigin: false,
+                    onProgress: onProgress
+                )
+            }
+        }
         if ephemeral {
             return try await self.withEphemeralClient { client in
                 try await client.makeRequest(
@@ -146,6 +170,12 @@ private struct UnimplementedHTTPClient: HTTPClientProtocol, ClientTransport {
     }
 
     func withEphemeralClient<T>(
+        perform: (any HTTPClientProtocol) async throws -> T
+    ) async throws -> T {
+        try await perform(self)
+    }
+
+    func withRedirectRestrictedClient<T>(
         perform: (any HTTPClientProtocol) async throws -> T
     ) async throws -> T {
         try await perform(self)

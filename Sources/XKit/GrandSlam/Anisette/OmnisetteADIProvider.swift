@@ -88,6 +88,14 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
             : nil
     }
 
+    static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return true
+        }
+        return Task.isCancelled
+    }
+
     func hasAlternativeOrigin(afterFailing failed: Set<String>) -> Bool {
         urls.contains { !failed.contains($0.absoluteString) }
     }
@@ -115,7 +123,7 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
                 let result = try await operation(urls[index])
                 currentIndex.setValue(index)
                 return result
-            } catch is CancellationError {
+            } catch let error where Self.isCancellation(error) {
                 // Cancellation is the caller's decision, not a
                 // server failure; never advance to the next server.
                 throw CancellationError()
@@ -230,8 +238,15 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         var request = HTTPRequest(url: url.appendingPathComponent("v3/get_headers"))
         request.method = .post
         request.headerFields[.contentType] = "application/json"
-        let response = try await GrandSlamRetry.run(maxAttempts: 3) {
-            try await client.makeRequest(request, body: body).body
+        // The blob is bound to its creating origin: a redirect
+        // must not resend it to a different authority.
+        let (httpResponse, response) = try await GrandSlamRetry.run(maxAttempts: 3) {
+            try await client.makeRequest(
+                request, body: body, restrictRedirectsToOrigin: true
+            )
+        }
+        guard httpResponse.status.kind != .redirection else {
+            throw OmnisetteError.provisioningOriginUnavailable
         }
         let decoded = try Self.decoder.decode(Response.self, from: response)
         if let rinfo = UInt64(decoded.rinfo) {

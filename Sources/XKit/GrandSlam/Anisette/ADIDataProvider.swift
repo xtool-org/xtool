@@ -193,6 +193,43 @@ public struct ADIDataProvider: AnisetteDataProvider {
         let underlying: Error
     }
 
+    /// Transports surface cancellation differently (CancellationError,
+    /// URLError.cancelled); both are the caller's decision, never a
+    /// candidate-server failure.
+    private static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return true
+        }
+        return Task.isCancelled
+    }
+
+    /// Removing an already-absent key is successful cleanup.
+    private func removeIfPresent(_ key: String, string: Bool = false) throws {
+        do {
+            if string {
+                try storage.setString(nil, forKey: key)
+            } else {
+                try storage.setData(nil, forKey: key)
+            }
+        } catch let error as NSError
+            where error.domain == NSCocoaErrorDomain
+                && error.code == NSFileNoSuchFileError {
+            // Already gone: cleanup goal reached.
+        }
+    }
+
+    /// Marker an older binary's reset removes but never creates:
+    /// it clears both legacy keys, and its own provisioning writes
+    /// a numeric routing value, not this sentinel. A V3 record is
+    /// only valid while the legacy store still agrees with it, so
+    /// forgetting the device on either version forgets it on both.
+    private static func legacySentinel(for record: ProvisioningRecord) -> String {
+        let digest = SHA256.hash(data: record.provisioningInfo)
+            .map { String(format: "%02x", $0) }.joined()
+        return "v3:" + digest
+    }
+
     private struct GSARequest<T: Encodable>: Encodable {
         let header: [String: String] = [:]
         let request: T
@@ -300,7 +337,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
             provisioningInfo = try await session.endProvisioning(
                 routingInfo: rinfo, ptm: ptm, tk: tk
             )
-        } catch is CancellationError {
+        } catch let error where Self.isCancellation(error) {
             throw CancellationError()
         } catch {
             // Only failures of the anisette finish exchange itself
@@ -350,7 +387,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 provisioningInfo: record.provisioningInfo,
                 origin: record.origin
             )
-        } catch is CancellationError {
+        } catch let error where Self.isCancellation(error) {
             throw CancellationError()
         } catch {
             throw CandidateFailure(origin: record.origin, underlying: error)
@@ -370,26 +407,69 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     private func loadRecord() throws -> ProvisioningRecord? {
-        if let data = try storage.data(forKey: Self.recordKey) {
-            return try JSONDecoder().decode(ProvisioningRecord.self, from: data)
+        let legacyInfo = try storage.data(forKey: Self.provisioningKey)
+        let legacyRouting = try storage.string(forKey: Self.routingInfoKey)
+        let legacyPair: ProvisioningRecord? = {
+            guard let legacyInfo, let legacyRouting,
+                  let routingInfo = UInt64(legacyRouting)
+            else { return nil }
+            return ProvisioningRecord(
+                routingInfo: routingInfo,
+                provisioningInfo: legacyInfo,
+                origin: rawProvider.legacyProvisioningOrigin
+            )
+        }()
+
+        if let data = try storage.data(forKey: Self.recordKey),
+           // A corrupt record must not brick login forever: treat
+           // it as absent and fall through to the legacy pair or
+           // fresh provisioning. Storage read errors still throw.
+           let record = try? JSONDecoder().decode(ProvisioningRecord.self, from: data) {
+            // Mirrored records (default origin, or a provider that
+            // does not track origins) are valid only while the
+            // legacy pair still agrees with them, so an older
+            // binary's reset forgets them here too.
+            let isMirrored = !rawProvider.tracksProvisioningOrigin
+                || record.origin == rawProvider.legacyProvisioningOrigin
+            if isMirrored {
+                // Default-origin record is mirrored in the legacy
+                // pair. If an older binary reset or reprovisioned,
+                // the pair no longer matches: its state wins.
+                if let legacyPair,
+                   legacyPair.provisioningInfo == record.provisioningInfo,
+                   legacyPair.routingInfo == record.routingInfo {
+                    return record
+                }
+                return adoptableLegacy(legacyPair)
+            }
+            // Nondefault record: valid only while its sentinel is
+            // untouched. An older binary's reset deletes it and
+            // its reprovisioning replaces it with a numeric pair;
+            // either way the stale V3 record must not come back.
+            if legacyPair != nil {
+                return adoptableLegacy(legacyPair)
+            }
+            guard legacyInfo == nil,
+                  legacyRouting == Self.legacySentinel(for: record)
+            else { return nil }
+            return record
         }
+        return adoptableLegacy(legacyPair)
+    }
+
+    private func adoptableLegacy(
+        _ legacyPair: ProvisioningRecord?
+    ) -> ProvisioningRecord? {
         // Legacy pair written by older binaries, which only ever
         // used their single default server. Adopt it only when its
         // origin is deterministic; an unknown origin is never sent
         // to a guessed server.
-        guard let provisioningInfo = try storage.data(forKey: Self.provisioningKey),
-              let routingInfoString = try storage.string(forKey: Self.routingInfoKey),
-              let routingInfo = UInt64(routingInfoString)
-        else { return nil }
+        guard let legacyPair else { return nil }
         if rawProvider.tracksProvisioningOrigin,
            rawProvider.legacyProvisioningOrigin == nil {
             return nil
         }
-        return ProvisioningRecord(
-            routingInfo: routingInfo,
-            provisioningInfo: provisioningInfo,
-            origin: rawProvider.legacyProvisioningOrigin
-        )
+        return legacyPair
     }
 
     private func saveRecord(_ record: ProvisioningRecord) throws {
@@ -401,13 +481,19 @@ public struct ADIDataProvider: AnisetteDataProvider {
         // created by the historical default server, the only one
         // an older binary would send it to. A nondefault record
         // must never be readable through the legacy keys.
-        if record.origin != nil,
-           record.origin == rawProvider.legacyProvisioningOrigin {
+        if !rawProvider.tracksProvisioningOrigin
+            || (record.origin != nil
+                && record.origin == rawProvider.legacyProvisioningOrigin) {
             try storage.setData(record.provisioningInfo, forKey: Self.provisioningKey)
             try storage.setString("\(record.routingInfo)", forKey: Self.routingInfoKey)
         } else if rawProvider.tracksProvisioningOrigin {
-            try storage.setData(nil, forKey: Self.provisioningKey)
-            try storage.setString(nil, forKey: Self.routingInfoKey)
+            // No rollback-readable pair, but leave the sentinel an
+            // older binary's reset would remove (see loadRecord).
+            try removeIfPresent(Self.provisioningKey)
+            try storage.setString(
+                Self.legacySentinel(for: record),
+                forKey: Self.routingInfoKey
+            )
         }
     }
 
@@ -441,13 +527,13 @@ public struct ADIDataProvider: AnisetteDataProvider {
         if let record = try loadRecord() {
             do {
                 return try await fetchAnisetteData(record: record)
-            } catch is CancellationError {
+            } catch let error where Self.isCancellation(error) {
                 throw CancellationError()
-            } catch {
-                // The saved blob is bound to its creating server;
-                // on failure provision fresh data elsewhere rather
-                // than offering the blob to another operator.
-                if let origin = record.origin {
+            } catch let failure as CandidateFailure {
+                // Only an OTP failure at the creating server may
+                // authorize fresh provisioning elsewhere. Metadata
+                // or other errors propagate with the record intact.
+                if let origin = failure.origin {
                     failedOrigins.insert(origin)
                 }
             }
@@ -471,7 +557,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 }
                 try saveRecord(candidate)
                 return data
-            } catch is CancellationError {
+            } catch let error where Self.isCancellation(error) {
                 throw CancellationError()
             } catch let failure as CandidateFailure {
                 lastError = failure.underlying

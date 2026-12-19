@@ -50,13 +50,17 @@ private struct Client: HTTPClientProtocol {
 
     var client: HTTPClient
 
-    init() {
+    init(restrictRedirectsToOrigin: Bool = false) {
         var config = HTTPClient.Configuration(
             tlsConfiguration: Self.tlsConfiguration,
             proxy: Self.proxyConfiguration,
             decompression: .enabled(limit: .none)
         )
         config.timeout.connect = .seconds(60)
+        if restrictRedirectsToOrigin {
+            // Never resend a bound request body to another origin.
+            config.redirectConfiguration = .disallow
+        }
         self.client = HTTPClient(configuration: config)
     }
 
@@ -92,6 +96,15 @@ private struct Client: HTTPClientProtocol {
         let ephemeralClient = Client()
         let result = await Result { try await perform(ephemeralClient) }
         try? await ephemeralClient.client.shutdown()
+        return try result.get()
+    }
+
+    func withRedirectRestrictedClient<T>(
+        perform: (any HTTPClientProtocol) async throws -> T
+    ) async throws -> T {
+        let restrictedClient = Client(restrictRedirectsToOrigin: true)
+        let result = await Result { try await perform(restrictedClient) }
+        try? await restrictedClient.client.shutdown()
         return try result.get()
     }
 }
