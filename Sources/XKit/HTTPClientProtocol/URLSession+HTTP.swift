@@ -56,6 +56,18 @@ private struct Client: HTTPClientProtocol {
                 && effectivePort(of: lhs) == effectivePort(of: rhs)
         }
 
+        /// WebSocket upgrade redirects offered per task, and
+        /// whether the offered target was verified to stay on
+        /// the configured authority. Recorded because a direct
+        /// upgrade may open without a response URL naming the
+        /// reached authority: with no redirect offered (or only
+        /// a verified same-authority one) the socket is on the
+        /// configured authority, while a refused redirect must
+        /// never result in an accepted socket.
+        let webSocketRedirects = LockIsolated<[
+            URLSessionWebSocketTask: Bool
+        ]>([:])
+
         func urlSession(
             _ session: URLSession,
             task: URLSessionTask,
@@ -76,14 +88,19 @@ private struct Client: HTTPClientProtocol {
             // Fail closed: a restricted redirect whose origin or
             // target cannot be established is refused, never
             // followed on the assumption it stayed on-authority.
-            guard let original = task.originalRequest?.url,
-                  let target = request.url,
-                  Self.isSameAuthority(original, target)
-            else {
-                completionHandler(nil)
-                return
+            let verified = task.originalRequest?.url.flatMap { original in
+                request.url.map { Self.isSameAuthority(original, $0) }
+            } ?? false
+            if let webSocketTask = task as? URLSessionWebSocketTask {
+                webSocketRedirects.withValue {
+                    // Once an unverified redirect was offered,
+                    // a later verified one cannot rehabilitate
+                    // the task.
+                    $0[webSocketTask] = ($0[webSocketTask] ?? true)
+                        && verified
+                }
             }
-            completionHandler(request)
+            completionHandler(verified ? request : nil)
         }
 
         enum WebSocketOpenOutcome: Sendable {
@@ -197,21 +214,30 @@ private struct Client: HTTPClientProtocol {
         } onCancel: {
             task.cancel()
         }
+        let redirectVerified = clientDelegate.webSocketRedirects
+            .withValue { $0.removeValue(forKey: task) }
         if Task.isCancelled {
             task.cancel()
             throw CancellationError()
         }
         switch outcome {
         case .opened:
-            // The response names the authority actually reached
-            // for the upgrade. Provisioning material must stay
-            // with the configured server, so refuse a socket
-            // that landed elsewhere — and refuse one whose
-            // reached authority cannot be established at all,
-            // rather than assuming no redirect happened.
-            guard let reached = task.response?.url,
-                  ClientDelegate.isSameAuthority(url, reached)
-            else {
+            // Provisioning material must stay with the
+            // configured server. If the response names the
+            // authority actually reached, it must match. A
+            // direct upgrade may open without a response URL;
+            // that is accepted only when the delegate saw no
+            // redirect for this task, or only redirects it
+            // verified stayed on-authority before allowing
+            // them. A refused redirect that somehow opened is
+            // rejected, never assumed safe.
+            if let reached = task.response?.url {
+                guard ClientDelegate.isSameAuthority(url, reached)
+                else {
+                    task.cancel(with: .normalClosure, reason: nil)
+                    throw URLError(.cannotConnectToHost)
+                }
+            } else if redirectVerified == false {
                 task.cancel(with: .normalClosure, reason: nil)
                 throw URLError(.cannotConnectToHost)
             }

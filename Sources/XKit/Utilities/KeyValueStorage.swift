@@ -26,6 +26,13 @@ public protocol KeyValueStorage: Sendable {
     /// multi-key commit cannot interleave with another process.
     /// Not reentrant. Default: no cross-process exclusion.
     func withExclusiveAccess<T>(_ body: () throws -> T) throws -> T
+    /// Async variant whose lock acquisition is cancellable:
+    /// cancelling the task while another process holds the
+    /// exclusion abandons the wait instead of blocking in it.
+    /// Not reentrant. Default: no cross-process exclusion.
+    func withExclusiveAccessAsync<T>(
+        _ body: () async throws -> T
+    ) async throws -> T
 }
 
 private enum KeyValueStorageDependencyKey: DependencyKey {
@@ -43,6 +50,12 @@ extension DependencyValues {
 extension KeyValueStorage {
     public func withExclusiveAccess<T>(_ body: () throws -> T) throws -> T {
         try body()
+    }
+
+    public func withExclusiveAccessAsync<T>(
+        _ body: () async throws -> T
+    ) async throws -> T {
+        try await body()
     }
 
     public func string(forKey key: String) throws -> String? {
@@ -105,7 +118,12 @@ public struct DirectoryStorage: KeyValueStorage {
         base.appendingPathComponent(key)
     }
 
-    public func withExclusiveAccess<T>(_ body: () throws -> T) throws -> T {
+    /// Creates the base directory if needed and opens the
+    /// advisory lock file beside the values it serializes.
+    /// Securing permissions is best-effort here so a cached
+    /// read does not fail when the directory cannot be
+    /// secured; writes still secure strictly in `setData`.
+    private func openLockFile() throws -> FileDescriptor {
         let base = base
         if !FileManager.default.fileExists(atPath: base.path) {
             try FileManager.default.createDirectory(
@@ -114,21 +132,47 @@ public struct DirectoryStorage: KeyValueStorage {
                 attributes: [.posixPermissions: 0o700]
             )
         }
-        try Self.secure(base)
-        // Advisory lock file beside the values it serializes.
-        // Failing to lock fails the whole operation rather than
-        // committing without exclusion.
-        let lockURL = base.appendingPathComponent(".storage-lock")
-        let fd = try FileDescriptor.open(
-            FilePath(lockURL.path),
+        try? Self.secure(base)
+        return try FileDescriptor.open(
+            FilePath(base.appendingPathComponent(".storage-lock").path),
             .readWrite,
             options: [.create, .noFollow],
             permissions: [.ownerReadWrite]
         )
+    }
+
+    public func withExclusiveAccess<T>(_ body: () throws -> T) throws -> T {
+        // Failing to lock fails the whole operation rather than
+        // committing without exclusion.
+        let fd = try openLockFile()
         return try fd.closeAfter {
             try fd.lock(mode: .exclusive)
             return try body()
         }
+    }
+
+    public func withExclusiveAccessAsync<T>(
+        _ body: () async throws -> T
+    ) async throws -> T {
+        let fd = try openLockFile()
+        // Closing the descriptor releases the lock, including
+        // when the wait below is cancelled before acquiring it.
+        defer { try? fd.close() }
+        // Nonblocking attempts with a cancellable wait, so a
+        // cancelled caller stops waiting (and stops retrying
+        // after EINTR) instead of blocking in flock while
+        // another process holds the exclusion.
+        while true {
+            try Task.checkCancellation()
+            do {
+                if try fd.tryLock(mode: .exclusive) { break }
+            } catch let error as Errno where error == .interrupted {
+                continue
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try Task.checkCancellation()
+        return try await body()
     }
 
     public func data(forKey key: String) throws -> Data? {
@@ -137,7 +181,22 @@ public struct DirectoryStorage: KeyValueStorage {
             // best-effort: a failure here shouldn't prevent reading.
             try? Self.secure(base)
         }
-        return try? Data(contentsOf: url(for: key))
+        do {
+            return try Data(contentsOf: url(for: key))
+        } catch let error as NSError where Self.isMissingFile(error) {
+            // Genuinely absent is nil; any other read failure
+            // (permissions, I/O) propagates so callers never
+            // mistake an unreadable value for a missing one.
+            return nil
+        }
+    }
+
+    private static func isMissingFile(_ error: NSError) -> Bool {
+        (error.domain == NSCocoaErrorDomain
+            && (error.code == NSFileNoSuchFileError
+                || error.code == NSFileReadNoSuchFileError))
+            || (error.domain == NSPOSIXErrorDomain
+                && error.code == Int(ENOENT))
     }
 
     public func setData(_ data: Data?, forKey key: String) throws {
@@ -180,13 +239,25 @@ public struct DirectoryStorage: KeyValueStorage {
         guard !securedDirectories.value.contains(path) else { return }
 
         let fileManager = FileManager.default
-        try restrict(path, to: 0o700, fileManager: fileManager)
-        for name in try fileManager.contentsOfDirectory(atPath: path) {
-            let child = base.appendingPathComponent(name).path
-            // attributesOfItem doesn't follow symlinks, so this skips anything that isn't a plain file.
-            guard try fileManager.attributesOfItem(atPath: child)[.type] as? FileAttributeType == .typeRegular
-                else { continue }
-            try restrict(child, to: 0o600, fileManager: fileManager)
+        do {
+            try restrict(path, to: 0o700, fileManager: fileManager)
+            for name in try fileManager.contentsOfDirectory(atPath: path) {
+                let child = base.appendingPathComponent(name).path
+                do {
+                    // attributesOfItem doesn't follow symlinks, so this skips anything that isn't a plain file.
+                    guard try fileManager.attributesOfItem(atPath: child)[.type] as? FileAttributeType == .typeRegular
+                        else { continue }
+                    try restrict(child, to: 0o600, fileManager: fileManager)
+                } catch let error as NSError where isMissingFile(error) {
+                    // Removed by another process mid-scan: there
+                    // is nothing left to secure for this child.
+                    continue
+                }
+            }
+        } catch let error as NSError where isMissingFile(error) {
+            // The directory itself vanished; do not mark it
+            // secured, a later access retries.
+            return
         }
 
         securedDirectories.withValue { _ = $0.insert(path) }

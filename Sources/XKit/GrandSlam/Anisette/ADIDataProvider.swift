@@ -29,6 +29,12 @@ public protocol RawADIProvider: Sendable {
     /// Like the above, but `beforeAttempt` runs before each
     /// issuer attempt begins, so the caller can stop failover
     /// (e.g. after a reset) before material reaches a new issuer.
+    /// Every conformer must implement this explicitly: a
+    /// provider that fails over internally has to run the
+    /// callback before each of its own attempts, which no
+    /// default implementation can guarantee. A single-issuer
+    /// provider may run the callback once and forward to the
+    /// callback-free overload.
     func startProvisioning(
         spim: Data,
         userID: UUID,
@@ -67,6 +73,16 @@ private struct UnimplementedRawADIProvider: RawADIProvider {
     ) async throws -> (machineID: Data, otp: Data) {
         let closure: (UUID, inout UInt64, Data) async throws -> (Data, Data) = unimplemented()
         return try await closure(userID, &routingInfo, provisioningInfo)
+    }
+
+    func startProvisioning(
+        spim: Data,
+        userID: UUID,
+        excludingOrigins: Set<String>,
+        beforeAttempt: @Sendable () throws -> Void
+    ) async throws -> (any RawADIProvisioningSession, Data) {
+        let closure: (Data, UUID) async throws -> (any RawADIProvisioningSession, Data) = unimplemented()
+        return try await closure(spim, userID)
     }
 
     func clientInfo() async throws -> ClientInfoWithUserAgent {
@@ -119,20 +135,6 @@ extension RawADIProvider {
         excludingOrigins: Set<String>
     ) async throws -> (RawADIProvisioningSession, Data) {
         try await startProvisioning(spim: spim, userID: userID)
-    }
-
-    public func startProvisioning(
-        spim: Data,
-        userID: UUID,
-        excludingOrigins: Set<String>,
-        beforeAttempt: @Sendable () throws -> Void
-    ) async throws -> (RawADIProvisioningSession, Data) {
-        try beforeAttempt()
-        return try await startProvisioning(
-            spim: spim,
-            userID: userID,
-            excludingOrigins: excludingOrigins
-        )
     }
 
     public func requestOTP(
@@ -658,10 +660,18 @@ public struct ADIDataProvider: AnisetteDataProvider {
         writtenByThisSave written: [String: Set<Data?>]
     ) {
         for (key, value) in previous.reversed() {
-            guard let ours = written[key],
-                  let current = try? storage.data(forKey: key),
-                  current != value,
-                  ours.contains(current)
+            guard let ours = written[key] else { continue }
+            // Read without try?: a key this save deleted reads
+            // back as nil and must still be restored, while a
+            // failed read means the current value is unknown
+            // and must not be clobbered.
+            let current: Data?
+            do {
+                current = try storage.data(forKey: key)
+            } catch {
+                continue
+            }
+            guard current != value, ours.contains(current)
             else { continue }
             try? storage.setData(value, forKey: key)
         }
@@ -753,8 +763,14 @@ public struct ADIDataProvider: AnisetteDataProvider {
     public var providerID: String? { Self.providerID }
 
     public func provisioningData() -> ProvisioningData? {
-        guard let record = try? Self.stateLock.withValue({ _ in
-            try storage.withExclusiveAccess { try loadRecord() }
+        // No stateLock: the storage exclusion already keeps a
+        // commit or reset in another process from interleaving,
+        // and loadRecord never treats a mixed state as
+        // authoritative if one is read anyway. Holding
+        // stateLock across a blocking lock wait would stall
+        // unrelated provisioning operations behind it.
+        guard let record = try? storage.withExclusiveAccess({
+            try loadRecord()
         }) else { return nil }
         return ProvisioningData(
             localUserUID: localUserUID,
@@ -767,9 +783,17 @@ public struct ADIDataProvider: AnisetteDataProvider {
         let startGeneration = generation()
         var failedOrigins: Set<String> = []
 
-        let savedRecord = try Self.stateLock.withValue { _ in
-            try storage.withExclusiveAccess { try loadRecord() }
+        // Cancellable lock acquisition without holding
+        // stateLock while waiting: if another process holds
+        // the exclusion, cancelling this fetch abandons the
+        // wait instead of blocking in flock and stalling every
+        // other local provisioning operation behind stateLock.
+        // State is revalidated by the generation guard below
+        // before any material is sent.
+        let savedRecord = try await storage.withExclusiveAccessAsync {
+            try loadRecord()
         }
+        try guardGenerationUnchanged(startGeneration)
         if let record = savedRecord {
             do {
                 try guardGenerationUnchanged(startGeneration)
