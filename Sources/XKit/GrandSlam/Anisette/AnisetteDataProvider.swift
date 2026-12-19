@@ -19,7 +19,7 @@ public protocol AnisetteDataProvider: Sendable {
     var providerID: String? { get }
 
     // This is a suggestion and not a requirement.
-    func resetProvisioning() async
+    func resetProvisioning() async throws
     func provisioningData() -> ProvisioningData?
 
     func deviceInfo() async throws -> DeviceInfo
@@ -36,7 +36,7 @@ public struct ProvisioningData: Hashable, Codable, Sendable {
 extension AnisetteDataProvider {
     public var providerID: String? { nil }
     public func provisioningData() -> ProvisioningData? { nil }
-    public func resetProvisioning() async {}
+    public func resetProvisioning() async throws {}
 }
 
 extension DependencyValues {

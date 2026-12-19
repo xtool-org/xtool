@@ -28,6 +28,34 @@ private struct Client: HTTPClientProtocol {
             self.restrictRedirectsToOrigin = restrictRedirectsToOrigin
         }
 
+        /// Effective port, so an explicit default port (":443")
+        /// and an implicit one are the same authority. WebSocket
+        /// schemes share their HTTP counterparts' defaults.
+        static func effectivePort(of url: URL) -> Int? {
+            if let port = url.port { return port }
+            switch url.scheme?.lowercased() {
+            case "https", "wss": return 443
+            case "http", "ws": return 80
+            default: return nil
+            }
+        }
+
+        static func isSameAuthority(_ lhs: URL, _ rhs: URL) -> Bool {
+            // ws/wss and http/https are the same authority family;
+            // anything else must match exactly, so a downgrade
+            // from https to http is still refused.
+            func family(_ scheme: String?) -> String? {
+                switch scheme?.lowercased() {
+                case "https", "wss": return "secure"
+                case "http", "ws": return "plain"
+                default: return scheme?.lowercased()
+                }
+            }
+            return family(lhs.scheme) == family(rhs.scheme)
+                && lhs.host?.lowercased() == rhs.host?.lowercased()
+                && effectivePort(of: lhs) == effectivePort(of: rhs)
+        }
+
         func urlSession(
             _ session: URLSession,
             task: URLSessionTask,
@@ -35,17 +63,22 @@ private struct Client: HTTPClientProtocol {
             newRequest request: URLRequest,
             completionHandler: @escaping (URLRequest?) -> Void
         ) {
-            guard restrictRedirectsToOrigin,
+            // WebSocket tasks here carry provisioning material
+            // bound to the configured server, so their upgrade
+            // redirects are always restricted to that authority,
+            // not only on redirect-restricted clients.
+            let restricted = restrictRedirectsToOrigin
+                || task is URLSessionWebSocketTask
+            guard restricted,
                   let original = task.originalRequest?.url,
                   let target = request.url
             else {
                 completionHandler(request)
                 return
             }
-            let sameAuthority = original.scheme == target.scheme
-                && original.host == target.host
-                && original.port == target.port
-            completionHandler(sameAuthority ? request : nil)
+            completionHandler(
+                Self.isSameAuthority(original, target) ? request : nil
+            )
         }
 
         enum WebSocketOpenOutcome: Sendable {
@@ -165,6 +198,17 @@ private struct Client: HTTPClientProtocol {
         }
         switch outcome {
         case .opened:
+            // If the upgrade was redirected, the response names
+            // the authority actually reached. Provisioning
+            // material must stay with the configured server, so
+            // refuse a socket that landed elsewhere. A missing
+            // response URL is not positive evidence of a
+            // redirect and does not reject the socket.
+            if let reached = task.response?.url,
+               !ClientDelegate.isSameAuthority(url, reached) {
+                task.cancel(with: .normalClosure, reason: nil)
+                throw URLError(.cannotConnectToHost)
+            }
             return WebSocketSessionWrapper(task: task)
         case .closed(let code):
             throw Errors.webSocketClosed(code)

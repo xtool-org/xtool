@@ -184,7 +184,7 @@ struct AuthLogoutCommand: AsyncParsableCommand {
 
         if reset2FA {
             @Dependency(\.anisetteDataProvider) var anisetteProvider
-            await anisetteProvider.resetProvisioning()
+            try await anisetteProvider.resetProvisioning()
             d.out.print("Forgot device")
         }
     }
