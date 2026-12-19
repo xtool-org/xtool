@@ -152,7 +152,30 @@ public struct ADIDataProvider: AnisetteDataProvider {
 
     private func clientInfo() async throws -> ClientInfoWithUserAgent {
         if let clientInfo = _clientInfo.value { return clientInfo }
-        let clientInfo = try await rawProvider.clientInfo()
+        let raw = try await rawProvider.clientInfo()
+        // Apple's GrandSlam edge drops requests whose client info names
+        // the OS "<macOS;...>" or the client "com.apple.dt.Xcode" with an
+        // HTML 503/403 before credentials are checked. Native macOS
+        // reports "<Mac OS X;...>" and "com.apple.akd/1.0", so rewrite
+        // those tokens if an anisette server ever serves the blocked
+        // spellings.
+        var sanitized = raw.clientInfo
+            .replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
+        sanitized = sanitized.replacingOccurrences(
+            of: #"com\.apple\.dt\.Xcode(/[0-9.]+)?"#,
+            with: "com.apple.akd/1.0",
+            options: .regularExpression
+        )
+        // Allow overriding the reported identity for diagnosis, e.g.
+        // XTL_CLIENT_INFO='<Mac15,7> <Mac OS X;15.8.1;24H32> <com.apple.AuthKit/1 (com.apple.akd/1.0)>'
+        let env = ProcessInfo.processInfo.environment
+        if let override = env["XTL_CLIENT_INFO"], !override.isEmpty {
+            sanitized = override
+        }
+        let clientInfo = ClientInfoWithUserAgent(
+            clientInfo: sanitized,
+            akdUserAgent: env["XTL_USER_AGENT"] ?? raw.akdUserAgent
+        )
         _clientInfo.setValue(clientInfo)
         return clientInfo
     }
@@ -168,7 +191,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
         var request = HTTPRequest(url: endpointURL)
         request.method = .post
         request.headerFields = [
-            .contentType: "text/x-xml-plist",
+            .contentType: "text/xml",
             .acceptLanguage: "en_US",
             .init(AnisetteData.localUserIDKey)!: self.localUserID,
         ]
@@ -178,7 +201,9 @@ public struct ADIDataProvider: AnisetteDataProvider {
             request.headerFields[.init(key)!] = value
         }
 
-        let (_, response) = try await self.httpClient.makeRequest(request, body: body, ephemeral: true)
+        let (_, response) = try await GrandSlamRetry.run {
+            try await self.httpClient.makeRequest(request, body: body, ephemeral: true)
+        }
 
         return try GrandSlamOperationDecoder<Response>.decode(data: response)
     }

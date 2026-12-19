@@ -21,12 +21,17 @@ struct GrandSlamClient: Sendable {
     init() {}
 
     func send<R: GrandSlamRequest>(_ request: R) async throws -> R.Decoder.Value {
+        // Fresh anisette data is fetched for each attempt.
+        try await GrandSlamRetry.run(maxAttempts: 6) { try await sendOnce(request) }
+    }
+
+    private func sendOnce<R: GrandSlamRequest>(_ request: R) async throws -> R.Decoder.Value {
         let anisetteData = try await anisetteDataProvider.fetchAnisetteData()
         let url = try await lookupManager.fetchURL(forEndpoint: R.endpoint)
 
         let content = request.content(anisetteData: anisetteData)
         var httpRequest = HTTPRequest(method: content.httpMethod, url: url)
-        httpRequest.headerFields[.contentType] = "text/x-xml-plist"
+        httpRequest.headerFields[.contentType] = "text/xml"
         httpRequest.headerFields[.init(DeviceInfo.clientInfoKey)!] = anisetteData.deviceInfo.clientInfo
         let body: Data? = switch content {
         case .get:
