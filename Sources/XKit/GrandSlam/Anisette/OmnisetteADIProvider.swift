@@ -102,6 +102,7 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
 
     private func withFallback<T>(
         excludingOrigins: Set<String> = [],
+        beforeAttempt: @Sendable () throws -> Void = {},
         _ operation: (URL) async throws -> T
     ) async throws -> T {
         if let configurationError { throw configurationError }
@@ -119,6 +120,12 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
                hasAlternativeOrigin(afterFailing: excludingOrigins) {
                 continue
             }
+            // Before every attempt, not just the first: a caller
+            // stop (e.g. device forgotten during the previous
+            // issuer's exchange) must prevent material reaching
+            // the next issuer. Throwing here is not a server
+            // failure and never advances the loop.
+            try beforeAttempt()
             do {
                 let result = try await operation(urls[index])
                 currentIndex.setValue(index)
@@ -171,7 +178,24 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         userID: UUID,
         excludingOrigins: Set<String>
     ) async throws -> (RawADIProvisioningSession, Data) {
-        try await withFallback(excludingOrigins: excludingOrigins) { baseURL in
+        try await startProvisioning(
+            spim: spim,
+            userID: userID,
+            excludingOrigins: excludingOrigins,
+            beforeAttempt: {}
+        )
+    }
+
+    func startProvisioning(
+        spim: Data,
+        userID: UUID,
+        excludingOrigins: Set<String>,
+        beforeAttempt: @Sendable () throws -> Void
+    ) async throws -> (RawADIProvisioningSession, Data) {
+        try await withFallback(
+            excludingOrigins: excludingOrigins,
+            beforeAttempt: beforeAttempt
+        ) { baseURL in
             let url = baseURL.appendingPathComponent("v3/provisioning_session")
             var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
             components.scheme = components.scheme == "http" ? "ws" : "wss"

@@ -67,6 +67,18 @@ extension FileDescriptor {
         }
     }
 
+    /// Blocks until the lock is held. The lock is released when
+    /// the descriptor is closed, including on process exit, so a
+    /// crashed holder cannot wedge other processes.
+    public func lock(mode: LockMode) throws {
+        while flock(rawValue, mode.raw) != 0 {
+            let err = errno
+            if err != EINTR {
+                throw Errno(rawValue: err)
+            }
+        }
+    }
+
     public func tryLock(mode: LockMode) throws -> Bool {
         if flock(rawValue, mode.raw | LOCK_NB) == 0 {
             return true

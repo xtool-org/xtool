@@ -26,6 +26,16 @@ public protocol RawADIProvider: Sendable {
         excludingOrigins: Set<String>
     ) async throws -> (RawADIProvisioningSession, Data)
 
+    /// Like the above, but `beforeAttempt` runs before each
+    /// issuer attempt begins, so the caller can stop failover
+    /// (e.g. after a reset) before material reaches a new issuer.
+    func startProvisioning(
+        spim: Data,
+        userID: UUID,
+        excludingOrigins: Set<String>,
+        beforeAttempt: @Sendable () throws -> Void
+    ) async throws -> (RawADIProvisioningSession, Data)
+
     func requestOTP(
         userID: UUID,
         routingInfo: inout UInt64,
@@ -111,6 +121,20 @@ extension RawADIProvider {
         try await startProvisioning(spim: spim, userID: userID)
     }
 
+    public func startProvisioning(
+        spim: Data,
+        userID: UUID,
+        excludingOrigins: Set<String>,
+        beforeAttempt: @Sendable () throws -> Void
+    ) async throws -> (RawADIProvisioningSession, Data) {
+        try beforeAttempt()
+        return try await startProvisioning(
+            spim: spim,
+            userID: userID,
+            excludingOrigins: excludingOrigins
+        )
+    }
+
     public func requestOTP(
         userID: UUID,
         routingInfo: inout UInt64,
@@ -151,9 +175,9 @@ public struct ADIDataProvider: AnisetteDataProvider {
 
     // Serializes reset against record load/save within this
     // process, so a replacement cannot be republished after a
-    // reset that completed here. Cross-process races are closed
-    // by the generation ordering in resetProvisioning() and the
-    // recheck-and-rollback in saveRecord(_:ifGenerationUnchanged:).
+    // reset that completed here. Cross-process, the storage's
+    // exclusive access serializes the commit where supported,
+    // with generation ordering as the fallback elsewhere.
     private static let stateLock = LockIsolated(())
 
     public init() {
@@ -336,7 +360,8 @@ public struct ADIDataProvider: AnisetteDataProvider {
 
     private func endProvisioning(
         session: RawADIProvisioningSession,
-        cpim: Data
+        cpim: Data,
+        generation startGeneration: String
     ) async throws -> (routingInfo: UInt64, provisioningInfo: Data) {
         // The CPIM is single-use session material: never replay
         // this POST after an ambiguous 502/503/504. The caller
@@ -356,6 +381,11 @@ public struct ADIDataProvider: AnisetteDataProvider {
               let ptm = Data(base64Encoded: resp.ptm),
               let tk = Data(base64Encoded: resp.tk)
             else { throw ADIError.badEndResponse }
+
+        // The Apple finish POST may have been pending while the
+        // user forgot this device. PTM/TK are provisioning
+        // material for the issuer: do not send them after a reset.
+        try guardGenerationUnchanged(startGeneration)
 
         let provisioningInfo: Data
         do {
@@ -398,14 +428,23 @@ public struct ADIDataProvider: AnisetteDataProvider {
                     throw ADIError.badStartResponse
                 }
                 try guardGenerationUnchanged(startGeneration)
+                let storage = self.storage
                 let (session, cpim) = try await rawProvider.startProvisioning(
                     spim: spim,
                     userID: localUserUID,
-                    excludingOrigins: excludingOrigins
+                    excludingOrigins: excludingOrigins,
+                    beforeAttempt: {
+                        // Checked before every issuer attempt, so
+                        // a reset during one issuer's exchange
+                        // stops failover before the next issuer
+                        // receives the device identifier and SPIM.
+                        guard Self.generation(in: storage) == startGeneration
+                        else { throw CancellationError() }
+                    }
                 )
                 try guardGenerationUnchanged(startGeneration)
                 let (rinfo, data) = try await endProvisioning(
-                    session: session, cpim: cpim
+                    session: session, cpim: cpim, generation: startGeneration
                 )
                 return ProvisioningRecord(
                     routingInfo: rinfo,
@@ -454,7 +493,11 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     private func generation() -> String {
-        (try? storage.string(forKey: Self.generationKey)) ?? "0"
+        Self.generation(in: storage)
+    }
+
+    private static func generation(in storage: KeyValueStorage) -> String {
+        (try? storage.string(forKey: generationKey)) ?? "0"
     }
 
     /// A reset since `startGeneration` means the user forgot
@@ -551,61 +594,101 @@ public struct ADIDataProvider: AnisetteDataProvider {
         let isMirrored = !rawProvider.tracksProvisioningOrigin
             || (record.origin != nil
                 && record.origin == rawProvider.legacyProvisioningOrigin)
-        if isMirrored {
-            // Invalidate the old pair before replacing the record,
-            // so no reader can pair the new blob with old routing.
-            // If this removal fails, the old state is intact.
-            try removeIfPresent(Self.routingInfoKey, string: true)
-            // If the record write fails, the old record and its
-            // blob still agree and remain usable.
+        let routingValue = isMirrored
+            ? "\(record.routingInfo)"
+            : Self.legacySentinel(for: record)
+        // Snapshot the previous state before mutating, so a
+        // failed replacement restores the previous record —
+        // including an old nondefault sentinel — instead of
+        // destroying it. A snapshot read failure mutates nothing.
+        let previous: [(key: String, value: Data?)] = [
+            (Self.recordKey, try storage.data(forKey: Self.recordKey)),
+            (Self.provisioningKey, try storage.data(forKey: Self.provisioningKey)),
+            (Self.routingInfoKey, try storage.data(forKey: Self.routingInfoKey)),
+        ]
+        // Values this save writes, per key, so restoration only
+        // undoes our own writes and never clobbers a newer state
+        // another process committed meanwhile.
+        let written: [String: Set<Data?>] = [
+            Self.recordKey: [encoded],
+            Self.provisioningKey: [
+                isMirrored ? record.provisioningInfo : nil
+            ],
+            Self.routingInfoKey: [Data(routingValue.utf8), nil],
+        ]
+        do {
+            // Commit the complete record first. Until the legacy
+            // keys below move, readers still see the previous
+            // consistent state and prefer it over this record.
             try storage.setData(encoded, forKey: Self.recordKey)
-            do {
-                try storage.setData(record.provisioningInfo, forKey: Self.provisioningKey)
-                try storage.setString("\(record.routingInfo)", forKey: Self.routingInfoKey)
-            } catch {
-                // Remove the partial mirror so neither reader can
-                // treat a mixed pair as authoritative; without
-                // the legacy keys the new record is invalid too
-                // and the next fetch reprovisions cleanly.
-                try? removeIfPresent(Self.provisioningKey)
-                try? removeIfPresent(Self.routingInfoKey, string: true)
-                throw error
-            }
-        } else {
-            try storage.setData(encoded, forKey: Self.recordKey)
-            do {
-                // No rollback-readable pair, but leave the sentinel
-                // an older binary's reset would remove (see
-                // loadRecord).
-                try removeIfPresent(Self.provisioningKey)
-                try storage.setString(
-                    Self.legacySentinel(for: record),
-                    forKey: Self.routingInfoKey
+            if isMirrored {
+                // Invalidate the old routing before replacing the
+                // blob, so no reader can pair the new blob with
+                // old numeric routing.
+                try removeIfPresent(Self.routingInfoKey, string: true)
+                try storage.setData(
+                    record.provisioningInfo, forKey: Self.provisioningKey
                 )
-            } catch {
-                try? removeIfPresent(Self.provisioningKey)
-                try? removeIfPresent(Self.routingInfoKey, string: true)
-                throw error
+            } else {
+                // No rollback-readable pair for a nondefault
+                // record: remove the blob, then leave the
+                // sentinel an older binary's reset would remove
+                // (see loadRecord). The old sentinel stays in
+                // place until this point, so a failure above
+                // preserves the previous record.
+                try removeIfPresent(Self.provisioningKey)
             }
+            try storage.setString(routingValue, forKey: Self.routingInfoKey)
+        } catch {
+            restorePrevious(previous, writtenByThisSave: written)
+            throw error
+        }
+    }
+
+    /// Best-effort restoration of the pre-save state after a
+    /// failed replacement. A key is restored only while it still
+    /// holds a value this save wrote (or the invalidated routing
+    /// slot); a different value means another process committed
+    /// meanwhile and wins. If restoration itself fails, the
+    /// partial state is still never a mixed authoritative pair:
+    /// loadRecord then prefers the previous pair, the complete
+    /// new record, or nothing (forced re-provision).
+    private func restorePrevious(
+        _ previous: [(key: String, value: Data?)],
+        writtenByThisSave written: [String: Set<Data?>]
+    ) {
+        for (key, value) in previous.reversed() {
+            guard let ours = written[key],
+                  let current = try? storage.data(forKey: key),
+                  current != value,
+                  ours.contains(current)
+            else { continue }
+            try? storage.setData(value, forKey: key)
         }
     }
 
     /// Saves only if no reset happened since `startGeneration`.
-    /// The lock makes check-and-write atomic against a reset in
-    /// this process. Against another process, reset bumps the
+    /// The in-process lock plus the storage's cross-process
+    /// exclusive access serialize the whole commit against a
+    /// reset or another commit, in this or another process.
+    /// Where the backing store cannot exclude other processes,
+    /// the generation ordering still applies: reset bumps the
     /// generation before deleting, so either the recheck below
     /// sees the bump and rolls back, or the reset's deletions
-    /// land after these writes and remove them.
+    /// land after these writes and remove them — a forced
+    /// re-provision, never a mixed record.
     private func saveRecord(
         _ record: ProvisioningRecord,
         ifGenerationUnchanged startGeneration: String
     ) throws {
         try Self.stateLock.withValue { _ in
-            try guardGenerationUnchanged(startGeneration)
-            try saveRecord(record)
-            guard generation() == startGeneration else {
-                rollbackSavedRecord(record)
-                throw CancellationError()
+            try storage.withExclusiveAccess {
+                try guardGenerationUnchanged(startGeneration)
+                try saveRecord(record)
+                guard generation() == startGeneration else {
+                    rollbackSavedRecord(record)
+                    throw CancellationError()
+                }
             }
         }
     }
@@ -636,6 +719,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
 
     public func resetProvisioning() throws {
         try Self.stateLock.withValue { _ in
+          try storage.withExclusiveAccess {
             var firstError: Error?
             func attempt(_ operation: () throws -> Void) {
                 do { try operation() } catch {
@@ -658,6 +742,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
             attempt { try removeIfPresent(Self.provisioningKey) }
             attempt { try removeIfPresent(Self.recordKey) }
             if let firstError { throw firstError }
+          }
         }
     }
 
@@ -669,7 +754,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
 
     public func provisioningData() -> ProvisioningData? {
         guard let record = try? Self.stateLock.withValue({ _ in
-            try loadRecord()
+            try storage.withExclusiveAccess { try loadRecord() }
         }) else { return nil }
         return ProvisioningData(
             localUserUID: localUserUID,
@@ -683,10 +768,11 @@ public struct ADIDataProvider: AnisetteDataProvider {
         var failedOrigins: Set<String> = []
 
         let savedRecord = try Self.stateLock.withValue { _ in
-            try loadRecord()
+            try storage.withExclusiveAccess { try loadRecord() }
         }
         if let record = savedRecord {
             do {
+                try guardGenerationUnchanged(startGeneration)
                 let data = try await fetchAnisetteData(record: record)
                 // Do not hand out anisette data for a device the
                 // user forgot while the request was in flight.

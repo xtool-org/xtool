@@ -69,16 +69,21 @@ private struct Client: HTTPClientProtocol {
             // not only on redirect-restricted clients.
             let restricted = restrictRedirectsToOrigin
                 || task is URLSessionWebSocketTask
-            guard restricted,
-                  let original = task.originalRequest?.url,
-                  let target = request.url
-            else {
+            guard restricted else {
                 completionHandler(request)
                 return
             }
-            completionHandler(
-                Self.isSameAuthority(original, target) ? request : nil
-            )
+            // Fail closed: a restricted redirect whose origin or
+            // target cannot be established is refused, never
+            // followed on the assumption it stayed on-authority.
+            guard let original = task.originalRequest?.url,
+                  let target = request.url,
+                  Self.isSameAuthority(original, target)
+            else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
         }
 
         enum WebSocketOpenOutcome: Sendable {
@@ -198,14 +203,15 @@ private struct Client: HTTPClientProtocol {
         }
         switch outcome {
         case .opened:
-            // If the upgrade was redirected, the response names
-            // the authority actually reached. Provisioning
-            // material must stay with the configured server, so
-            // refuse a socket that landed elsewhere. A missing
-            // response URL is not positive evidence of a
-            // redirect and does not reject the socket.
-            if let reached = task.response?.url,
-               !ClientDelegate.isSameAuthority(url, reached) {
+            // The response names the authority actually reached
+            // for the upgrade. Provisioning material must stay
+            // with the configured server, so refuse a socket
+            // that landed elsewhere — and refuse one whose
+            // reached authority cannot be established at all,
+            // rather than assuming no redirect happened.
+            guard let reached = task.response?.url,
+                  ClientDelegate.isSameAuthority(url, reached)
+            else {
                 task.cancel(with: .normalClosure, reason: nil)
                 throw URLError(.cannotConnectToHost)
             }

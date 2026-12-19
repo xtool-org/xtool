@@ -21,6 +21,11 @@ public protocol KeyValueStorage: Sendable {
     // default implementations provided
     func string(forKey key: String) throws -> String?
     func setString(_ string: String?, forKey key: String) throws
+    /// Runs `body` while excluding other processes using the
+    /// same storage, when the backing store supports it, so a
+    /// multi-key commit cannot interleave with another process.
+    /// Not reentrant. Default: no cross-process exclusion.
+    func withExclusiveAccess<T>(_ body: () throws -> T) throws -> T
 }
 
 private enum KeyValueStorageDependencyKey: DependencyKey {
@@ -36,6 +41,10 @@ extension DependencyValues {
 }
 
 extension KeyValueStorage {
+    public func withExclusiveAccess<T>(_ body: () throws -> T) throws -> T {
+        try body()
+    }
+
     public func string(forKey key: String) throws -> String? {
         try data(forKey: key).map {
             try String(data: $0, encoding: .utf8).orThrow(KeyValueStorageError.stringConversionFailure)
@@ -94,6 +103,32 @@ public struct DirectoryStorage: KeyValueStorage {
 
     private func url(for key: String) -> URL {
         base.appendingPathComponent(key)
+    }
+
+    public func withExclusiveAccess<T>(_ body: () throws -> T) throws -> T {
+        let base = base
+        if !FileManager.default.fileExists(atPath: base.path) {
+            try FileManager.default.createDirectory(
+                at: base,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+        try Self.secure(base)
+        // Advisory lock file beside the values it serializes.
+        // Failing to lock fails the whole operation rather than
+        // committing without exclusion.
+        let lockURL = base.appendingPathComponent(".storage-lock")
+        let fd = try FileDescriptor.open(
+            FilePath(lockURL.path),
+            .readWrite,
+            options: [.create, .noFollow],
+            permissions: [.ownerReadWrite]
+        )
+        return try fd.closeAfter {
+            try fd.lock(mode: .exclusive)
+            return try body()
+        }
     }
 
     public func data(forKey key: String) throws -> Data? {
