@@ -25,6 +25,18 @@ public protocol AnisetteDataProvider: Sendable {
     func deviceInfo() async throws -> DeviceInfo
 
     func fetchAnisetteData() async throws -> AnisetteData
+
+    /// Opaque token naming the current reset epoch, if this
+    /// provider supports forgetting the device. Capturing it
+    /// when an operation begins and passing it back to
+    /// `fetchAnisetteData(boundToResetAuthority:)` binds every
+    /// preparation of that operation — including retries — to
+    /// the epoch it started in, so a reset during the operation
+    /// cannot be adopted by a later attempt.
+    var resetAuthority: String? { get }
+    func fetchAnisetteData(
+        boundToResetAuthority authority: String?
+    ) async throws -> AnisetteData
 }
 
 public struct ProvisioningData: Hashable, Codable, Sendable {
@@ -37,6 +49,12 @@ extension AnisetteDataProvider {
     public var providerID: String? { nil }
     public func provisioningData() -> ProvisioningData? { nil }
     public func resetProvisioning() async throws {}
+    public var resetAuthority: String? { nil }
+    public func fetchAnisetteData(
+        boundToResetAuthority authority: String?
+    ) async throws -> AnisetteData {
+        try await fetchAnisetteData()
+    }
 }
 
 extension DependencyValues {

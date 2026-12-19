@@ -33,6 +33,18 @@ public protocol KeyValueStorage: Sendable {
     func withExclusiveAccessAsync<T>(
         _ body: () async throws -> T
     ) async throws -> T
+    /// Runs `body` for reading, excluding concurrent writers
+    /// where the backing store supports it. A read-only
+    /// deployment whose store cannot be locked for writing
+    /// must still be able to use cached values, so failure to
+    /// acquire the lock degrades to an unlocked read instead
+    /// of failing; mutation paths keep failing closed through
+    /// the exclusive variants above. Not reentrant.
+    /// Default: the exclusive variant.
+    func withSharedAccess<T>(_ body: () throws -> T) throws -> T
+    func withSharedAccessAsync<T>(
+        _ body: () async throws -> T
+    ) async throws -> T
 }
 
 private enum KeyValueStorageDependencyKey: DependencyKey {
@@ -56,6 +68,16 @@ extension KeyValueStorage {
         _ body: () async throws -> T
     ) async throws -> T {
         try await body()
+    }
+
+    public func withSharedAccess<T>(_ body: () throws -> T) throws -> T {
+        try withExclusiveAccess(body)
+    }
+
+    public func withSharedAccessAsync<T>(
+        _ body: () async throws -> T
+    ) async throws -> T {
+        try await withExclusiveAccessAsync(body)
     }
 
     public func string(forKey key: String) throws -> String? {
@@ -105,6 +127,108 @@ public struct MemoryKeyValueStorage: KeyValueStorage {
 
 }
 
+
+/// Advisory file lock serializing multi-key commits across
+/// processes. The lock is released when the descriptor closes,
+/// including on process exit, so a crashed holder cannot wedge
+/// other processes. Exclusive acquisition fails closed: a
+/// commit that cannot exclude other processes must not run.
+/// Shared (read) acquisition degrades to an unlocked read when
+/// the lock file cannot be opened, so a read-only deployment
+/// can still use cached values; readers tolerate the mixed
+/// states an unlocked read may observe.
+private struct StorageFileLock {
+    let url: URL
+    /// Creates the containing directory (writable paths only).
+    let prepareDirectory: () throws -> Void
+
+    private func openWritable() throws -> FileDescriptor {
+        try prepareDirectory()
+        return try FileDescriptor.open(
+            FilePath(url.path),
+            .readWrite,
+            options: [.create, .noFollow],
+            permissions: [.ownerReadWrite]
+        )
+    }
+
+    private func openForShared() -> FileDescriptor? {
+        // Prefer an existing lock file opened read-only, so a
+        // read-only store needs no write permission. Fall back
+        // to creating it when the store is writable.
+        if let fd = try? FileDescriptor.open(
+            FilePath(url.path), .readOnly, options: [.noFollow]
+        ) {
+            return fd
+        }
+        return try? openWritable()
+    }
+
+    func withExclusive<T>(_ body: () throws -> T) throws -> T {
+        let fd = try openWritable()
+        return try fd.closeAfter {
+            try fd.lock(mode: .exclusive)
+            return try body()
+        }
+    }
+
+    func withExclusiveAsync<T>(
+        _ body: () async throws -> T
+    ) async throws -> T {
+        let fd = try openWritable()
+        defer { try? fd.close() }
+        try await acquire(fd, mode: .exclusive)
+        return try await body()
+    }
+
+    func withShared<T>(_ body: () throws -> T) throws -> T {
+        guard let fd = openForShared() else { return try body() }
+        return try fd.closeAfter {
+            // A lock that cannot be taken degrades to the
+            // unlocked read rather than failing it.
+            try? fd.lock(mode: .shared)
+            return try body()
+        }
+    }
+
+    func withSharedAsync<T>(
+        _ body: () async throws -> T
+    ) async throws -> T {
+        guard let fd = openForShared() else { return try await body() }
+        defer { try? fd.close() }
+        // As in the synchronous variant, a lock that cannot
+        // be taken degrades to the unlocked read; only
+        // cancellation of the wait itself propagates.
+        do {
+            try await acquire(fd, mode: .shared)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+        }
+        return try await body()
+    }
+
+    /// Nonblocking attempts with a cancellable wait, so a
+    /// cancelled caller stops waiting (and stops retrying
+    /// after EINTR) instead of blocking in flock while
+    /// another process holds the exclusion.
+    private func acquire(
+        _ fd: FileDescriptor, mode: FileDescriptor.LockMode
+    ) async throws {
+        while true {
+            try Task.checkCancellation()
+            do {
+                if try fd.tryLock(mode: mode) { break }
+            } catch let error as Errno where error == .interrupted {
+                continue
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try Task.checkCancellation()
+    }
+}
+
 public struct DirectoryStorage: KeyValueStorage {
     @Dependency(\.persistentDirectory) var directory
 
@@ -118,61 +242,43 @@ public struct DirectoryStorage: KeyValueStorage {
         base.appendingPathComponent(key)
     }
 
-    /// Creates the base directory if needed and opens the
-    /// advisory lock file beside the values it serializes.
-    /// Securing permissions is best-effort here so a cached
-    /// read does not fail when the directory cannot be
-    /// secured; writes still secure strictly in `setData`.
-    private func openLockFile() throws -> FileDescriptor {
-        let base = base
-        if !FileManager.default.fileExists(atPath: base.path) {
-            try FileManager.default.createDirectory(
-                at: base,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
+    private var fileLock: StorageFileLock {
+        StorageFileLock(
+            url: base.appendingPathComponent(".storage-lock")
+        ) {
+            let base = base
+            if !FileManager.default.fileExists(atPath: base.path) {
+                try FileManager.default.createDirectory(
+                    at: base,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+            }
+            // Securing permissions is best-effort here so a
+            // cached read does not fail when the directory
+            // cannot be secured; writes secure strictly.
+            try? Self.secure(base)
         }
-        try? Self.secure(base)
-        return try FileDescriptor.open(
-            FilePath(base.appendingPathComponent(".storage-lock").path),
-            .readWrite,
-            options: [.create, .noFollow],
-            permissions: [.ownerReadWrite]
-        )
     }
 
     public func withExclusiveAccess<T>(_ body: () throws -> T) throws -> T {
-        // Failing to lock fails the whole operation rather than
-        // committing without exclusion.
-        let fd = try openLockFile()
-        return try fd.closeAfter {
-            try fd.lock(mode: .exclusive)
-            return try body()
-        }
+        try fileLock.withExclusive(body)
     }
 
     public func withExclusiveAccessAsync<T>(
         _ body: () async throws -> T
     ) async throws -> T {
-        let fd = try openLockFile()
-        // Closing the descriptor releases the lock, including
-        // when the wait below is cancelled before acquiring it.
-        defer { try? fd.close() }
-        // Nonblocking attempts with a cancellable wait, so a
-        // cancelled caller stops waiting (and stops retrying
-        // after EINTR) instead of blocking in flock while
-        // another process holds the exclusion.
-        while true {
-            try Task.checkCancellation()
-            do {
-                if try fd.tryLock(mode: .exclusive) { break }
-            } catch let error as Errno where error == .interrupted {
-                continue
-            }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        try Task.checkCancellation()
-        return try await body()
+        try await fileLock.withExclusiveAsync(body)
+    }
+
+    public func withSharedAccess<T>(_ body: () throws -> T) throws -> T {
+        try fileLock.withShared(body)
+    }
+
+    public func withSharedAccessAsync<T>(
+        _ body: () async throws -> T
+    ) async throws -> T {
+        try await fileLock.withSharedAsync(body)
     }
 
     public func data(forKey key: String) throws -> Data? {
@@ -280,7 +386,71 @@ public struct KeychainStorage: KeyValueStorage {
         self.service = service
     }
 
-    private let lock = NSLock()
+    @Dependency(\.persistentDirectory) var directory
+
+    // One lock for every instance in this process, so record
+    // reads serialize with saves here as well as across
+    // processes. Recursive because the exclusive/shared
+    // wrappers below hold it while the body reads and writes
+    // through data(forKey:)/setData.
+    private static let lock = NSRecursiveLock()
+
+    /// Keychain items have no compare-and-swap, so multi-key
+    /// commits, reset-counter advances and conditional
+    /// cleanup serialize on the same advisory file lock the
+    /// directory store uses, in the app's persistent
+    /// directory. The lock file holds no values. If it cannot
+    /// be opened, mutation fails closed and reads degrade to
+    /// unlocked, exactly as in DirectoryStorage.
+    private var fileLock: StorageFileLock {
+        let suffix = service.map {
+            "-" + $0.addingPercentEncoding(
+                withAllowedCharacters: .alphanumerics
+            )!
+        } ?? ""
+        let directory = directory
+        return StorageFileLock(
+            url: directory.appendingPathComponent(
+                ".keychain-storage-lock" + suffix
+            )
+        ) {
+            if !FileManager.default.fileExists(atPath: directory.path) {
+                try FileManager.default.createDirectory(
+                    at: directory,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+            }
+        }
+    }
+
+    public func withExclusiveAccess<T>(_ body: () throws -> T) throws -> T {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        return try fileLock.withExclusive(body)
+    }
+
+    public func withExclusiveAccessAsync<T>(
+        _ body: () async throws -> T
+    ) async throws -> T {
+        // No in-process lock across the suspension point: the
+        // file lock itself conflicts between separate opens
+        // even within one process, so it serializes against
+        // synchronous saves here too.
+        try await fileLock.withExclusiveAsync(body)
+    }
+
+    public func withSharedAccess<T>(_ body: () throws -> T) throws -> T {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        return try fileLock.withShared(body)
+    }
+
+    public func withSharedAccessAsync<T>(
+        _ body: () async throws -> T
+    ) async throws -> T {
+        try await fileLock.withSharedAsync(body)
+    }
 
     private static func check(_ result: OSStatus, ignoreNotFound: Bool = false) throws {
         if result != errSecSuccess {
@@ -307,8 +477,8 @@ public struct KeychainStorage: KeyValueStorage {
     }
 
     public func data(forKey key: String) throws -> Data? {
-        lock.lock()
-        defer { lock.unlock() }
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
 
         let query = makeQuery(forKey: key, [
             kSecReturnData: true
@@ -321,8 +491,8 @@ public struct KeychainStorage: KeyValueStorage {
     }
 
     public func setData(_ data: Data?, forKey key: String) throws {
-        lock.lock()
-        defer { lock.unlock() }
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
 
         // remove old before setting new value
         try Self.check(SecItemDelete(makeQuery(forKey: key, [:])), ignoreNotFound: true)

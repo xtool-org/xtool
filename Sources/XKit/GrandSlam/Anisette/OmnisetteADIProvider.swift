@@ -102,7 +102,7 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
 
     private func withFallback<T>(
         excludingOrigins: Set<String> = [],
-        beforeAttempt: @Sendable () throws -> Void = {},
+        beforeAttempt: @escaping @Sendable () throws -> Void = {},
         _ operation: (URL) async throws -> T
     ) async throws -> T {
         if let configurationError { throw configurationError }
@@ -190,7 +190,7 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         spim: Data,
         userID: UUID,
         excludingOrigins: Set<String>,
-        beforeAttempt: @Sendable () throws -> Void
+        beforeAttempt: @escaping @Sendable () throws -> Void
     ) async throws -> (RawADIProvisioningSession, Data) {
         try await withFallback(
             excludingOrigins: excludingOrigins,
@@ -203,7 +203,8 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
             let task = try await client.makeWebSocket(url: socketURL)
             let connection = OmnisetteProvisioningSession(
                 task: task,
-                provisioningOrigin: baseURL.absoluteString
+                provisioningOrigin: baseURL.absoluteString,
+                beforeDisclosure: beforeAttempt
             )
             do {
                 let cpim = try await connection.startProvisioning(
@@ -283,10 +284,21 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
 private final class OmnisetteProvisioningSession: RawADIProvisioningSession {
     let task: WebSocketSession
     let provisioningOrigin: String?
+    /// Checked immediately before provisioning material is
+    /// sent, not only when the issuer was admitted: the
+    /// socket handshake or a prompt may have been pending
+    /// while the device was forgotten, and stopping admission
+    /// does not stop disclosure by an admitted session.
+    let beforeDisclosure: @Sendable () throws -> Void
 
-    init(task: WebSocketSession, provisioningOrigin: String?) {
+    init(
+        task: WebSocketSession,
+        provisioningOrigin: String?,
+        beforeDisclosure: @escaping @Sendable () throws -> Void = {}
+    ) {
         self.task = task
         self.provisioningOrigin = provisioningOrigin
+        self.beforeDisclosure = beforeDisclosure
     }
 
     deinit {
@@ -365,6 +377,7 @@ private final class OmnisetteProvisioningSession: RawADIProvisioningSession {
     }
 
     private func send<T: Encodable>(_ message: T) async throws {
+        try beforeDisclosure()
         let encoded = try OmnisetteADIProvider.encoder.encode(message)
         try await task.send(.text(String(decoding: encoded, as: UTF8.self)))
     }

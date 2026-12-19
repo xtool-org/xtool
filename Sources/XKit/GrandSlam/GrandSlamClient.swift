@@ -26,9 +26,18 @@ struct GrandSlamClient: Sendable {
         // wrapping them here would restart those budgets when they
         // are exhausted. Fresh anisette data is still fetched for
         // each actual attempt.
+        // Bind every attempt, including retries after a
+        // transient failure, to the reset epoch this operation
+        // began in. If the device is forgotten while a request
+        // is in flight, the next preparation must abort rather
+        // than adopt the post-reset epoch and recreate the
+        // forgotten device on behalf of this older login.
+        let resetAuthority = anisetteDataProvider.resetAuthority
         var attempt = 0
         while true {
-            let prepared = try await prepare(request)
+            let prepared = try await prepare(
+                request, resetAuthority: resetAuthority
+            )
             do {
                 return try await perform(prepared, request: request)
             } catch let error where R.isReplaySafe
@@ -47,8 +56,12 @@ struct GrandSlamClient: Sendable {
         let body: Data?
     }
 
-    private func prepare<R: GrandSlamRequest>(_ request: R) async throws -> PreparedRequest {
-        let anisetteData = try await anisetteDataProvider.fetchAnisetteData()
+    private func prepare<R: GrandSlamRequest>(
+        _ request: R,
+        resetAuthority: String?
+    ) async throws -> PreparedRequest {
+        let anisetteData = try await anisetteDataProvider
+            .fetchAnisetteData(boundToResetAuthority: resetAuthority)
         let url = try await lookupManager.fetchURL(forEndpoint: R.endpoint)
 
         let content = request.content(anisetteData: anisetteData)

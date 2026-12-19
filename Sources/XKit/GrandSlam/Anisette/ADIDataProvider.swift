@@ -39,7 +39,7 @@ public protocol RawADIProvider: Sendable {
         spim: Data,
         userID: UUID,
         excludingOrigins: Set<String>,
-        beforeAttempt: @Sendable () throws -> Void
+        beforeAttempt: @escaping @Sendable () throws -> Void
     ) async throws -> (RawADIProvisioningSession, Data)
 
     func requestOTP(
@@ -79,7 +79,7 @@ private struct UnimplementedRawADIProvider: RawADIProvider {
         spim: Data,
         userID: UUID,
         excludingOrigins: Set<String>,
-        beforeAttempt: @Sendable () throws -> Void
+        beforeAttempt: @escaping @Sendable () throws -> Void
     ) async throws -> (any RawADIProvisioningSession, Data) {
         let closure: (Data, UUID) async throws -> (any RawADIProvisioningSession, Data) = unimplemented()
         return try await closure(spim, userID)
@@ -219,6 +219,16 @@ public struct ADIDataProvider: AnisetteDataProvider {
         var routingInfo: UInt64
         var provisioningInfo: Data
         var origin: String?
+        /// Reset epoch this record was published in. Reset
+        /// advances the epoch before deleting anything, so a
+        /// record stamped with an older epoch was forgotten
+        /// even if the reset was interrupted before its
+        /// deletions landed, while a record stamped with the
+        /// current epoch whose legacy keys are mid-handoff is
+        /// a publish interrupted by process exit and may be
+        /// recovered. Nil for records written before stamping
+        /// existed: those keep the previous, stricter rules.
+        var generation: String?
     }
 
     private struct CandidateFailure: Error {
@@ -530,6 +540,18 @@ public struct ADIDataProvider: AnisetteDataProvider {
            // it as absent and fall through to the legacy pair or
            // fresh provisioning. Storage read errors still throw.
            let record = try? JSONDecoder().decode(ProvisioningRecord.self, from: data) {
+            // A record from an older reset epoch was forgotten,
+            // even if that reset stopped before deleting it.
+            // Only a legacy pair holding a different blob — a
+            // newer state an older binary wrote after the
+            // reset, which does not advance the epoch — may
+            // still be adopted.
+            if let stamped = record.generation,
+               stamped != generation() {
+                return legacyInfo != record.provisioningInfo
+                    ? adoptableLegacy(legacyPair)
+                    : nil
+            }
             // Mirrored records are those from the historical
             // default server, or from a provider that does not
             // track origins; they are mirrored into the legacy
@@ -543,27 +565,44 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 // either a complete mirror or a handoff interrupted
                 // before routing was written. The complete V3
                 // record wins over that mixed pair; a reset deletes
-                // the blob, so this cannot resurrect a forgotten
-                // device. A different blob is an older binary's
-                // state and wins instead.
+                // the blob and advances the epoch first, so this
+                // cannot resurrect a forgotten device.
                 if legacyInfo == record.provisioningInfo {
+                    return record
+                }
+                // Publish interrupted after routing was
+                // invalidated but before the replacement blob
+                // landed: the old blob remains, routing is gone,
+                // and the stamp proves no reset intervened, so
+                // the validated replacement is recovered instead
+                // of discarded. An older binary's reset deletes
+                // the blob as well, so its completed state never
+                // looks like this.
+                if legacyRouting == nil, legacyInfo != nil,
+                   record.generation != nil {
                     return record
                 }
                 return adoptableLegacy(legacyPair)
             }
             // Nondefault record: valid while its sentinel is
             // untouched, or while a handoff interrupted before
-            // the sentinel left the blob removed and the previous
-            // numeric routing behind. An older binary's reset
-            // deletes routing too, and its reprovisioning writes
-            // a complete pair, which wins below; neither can be
-            // mistaken for the interrupted handoff.
+            // the sentinel left the blob removed and the
+            // previous routing value — numeric, or the previous
+            // record's sentinel — behind. The epoch stamp
+            // distinguishes that interruption from a reset,
+            // which advances the epoch before deleting routing;
+            // an older binary's reset deletes routing too, and
+            // its reprovisioning writes a complete pair, which
+            // wins below. Neither can be mistaken for the
+            // interrupted handoff.
             if legacyPair != nil {
                 return adoptableLegacy(legacyPair)
             }
             guard legacyInfo == nil, let legacyRouting,
                   legacyRouting == Self.legacySentinel(for: record)
                     || UInt64(legacyRouting) != nil
+                    || (record.generation != nil
+                        && legacyRouting.hasPrefix("v3:"))
             else { return nil }
             return record
         }
@@ -586,6 +625,11 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     private func saveRecord(_ record: ProvisioningRecord) throws {
+        // Stamp the reset epoch this publish belongs to, so a
+        // later reader can tell an interrupted publish from an
+        // interrupted reset (see loadRecord).
+        var record = record
+        record.generation = generation()
         // Encode before mutating anything, so an encoding
         // failure leaves the previous state intact.
         let encoded = try JSONEncoder().encode(record)
@@ -626,7 +670,17 @@ public struct ADIDataProvider: AnisetteDataProvider {
             if isMirrored {
                 // Invalidate the old routing before replacing the
                 // blob, so no reader can pair the new blob with
-                // old numeric routing.
+                // old numeric routing. A legacy reader that read
+                // the old blob before this invalidation and the
+                // new routing after the publish can still straddle
+                // the commit: no write order closes that window
+                // for a reader taking neither the lock nor a
+                // snapshot, so concurrent use of one profile by
+                // two versions is unsupported. Sequential use —
+                // rollback to an older binary and back — is the
+                // supported handoff, and this order keeps every
+                // state it can observe consistent or incomplete,
+                // never a usable mixed pair.
                 try removeIfPresent(Self.routingInfoKey, string: true)
                 try storage.setData(
                     record.provisioningInfo, forKey: Self.provisioningKey
@@ -677,6 +731,25 @@ public struct ADIDataProvider: AnisetteDataProvider {
         }
     }
 
+    /// Stored state a fetch based its decisions on. A save
+    /// that finds different state under the commit lock —
+    /// another process committed, or an older binary forgot
+    /// the device without advancing the epoch — must not
+    /// publish over it.
+    private struct StoredState: Equatable {
+        var record: Data?
+        var blob: Data?
+        var routing: Data?
+    }
+
+    private func storedState() throws -> StoredState {
+        StoredState(
+            record: try storage.data(forKey: Self.recordKey),
+            blob: try storage.data(forKey: Self.provisioningKey),
+            routing: try storage.data(forKey: Self.routingInfoKey)
+        )
+    }
+
     /// Saves only if no reset happened since `startGeneration`.
     /// The in-process lock plus the storage's cross-process
     /// exclusive access serialize the whole commit against a
@@ -689,11 +762,23 @@ public struct ADIDataProvider: AnisetteDataProvider {
     /// re-provision, never a mixed record.
     private func saveRecord(
         _ record: ProvisioningRecord,
-        ifGenerationUnchanged startGeneration: String
+        ifGenerationUnchanged startGeneration: String,
+        expecting expectedState: StoredState
     ) throws {
         try Self.stateLock.withValue { _ in
             try storage.withExclusiveAccess {
                 try guardGenerationUnchanged(startGeneration)
+                // Conditional publish, checked at the point of
+                // mutation under the same exclusion reset and
+                // other commits take: state that moved since
+                // this fetch loaded it — a successor record, or
+                // legacy keys cleared by an older binary's
+                // reset, which never advances the epoch — wins,
+                // and this save aborts instead of overwriting
+                // or resurrecting it.
+                guard try storedState() == expectedState else {
+                    throw CancellationError()
+                }
                 try saveRecord(record)
                 guard generation() == startGeneration else {
                     rollbackSavedRecord(record)
@@ -769,7 +854,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
         // authoritative if one is read anyway. Holding
         // stateLock across a blocking lock wait would stall
         // unrelated provisioning operations behind it.
-        guard let record = try? storage.withExclusiveAccess({
+        guard let record = try? storage.withSharedAccess({
             try loadRecord()
         }) else { return nil }
         return ProvisioningData(
@@ -779,8 +864,22 @@ public struct ADIDataProvider: AnisetteDataProvider {
         )
     }
 
+    public var resetAuthority: String? { generation() }
+
     public func fetchAnisetteData() async throws -> AnisetteData {
-        let startGeneration = generation()
+        try await fetchAnisetteData(
+            boundToResetAuthority: generation()
+        )
+    }
+
+    public func fetchAnisetteData(
+        boundToResetAuthority authority: String?
+    ) async throws -> AnisetteData {
+        // Bound to the epoch the caller's operation began in:
+        // a reset since then aborts this fetch instead of
+        // letting it adopt the post-reset epoch and recreate
+        // the forgotten device.
+        let startGeneration = authority ?? generation()
         var failedOrigins: Set<String> = []
 
         // Cancellable lock acquisition without holding
@@ -790,9 +889,13 @@ public struct ADIDataProvider: AnisetteDataProvider {
         // other local provisioning operation behind stateLock.
         // State is revalidated by the generation guard below
         // before any material is sent.
-        let savedRecord = try await storage.withExclusiveAccessAsync {
-            try loadRecord()
-        }
+        // Shared access: a read-only store that cannot be
+        // locked for writing still serves its cached record;
+        // only the save below fails closed there.
+        let (savedRecord, loadedState) =
+            try await storage.withSharedAccessAsync {
+                (try loadRecord(), try storedState())
+            }
         try guardGenerationUnchanged(startGeneration)
         if let record = savedRecord {
             do {
@@ -838,7 +941,8 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 let data = try await fetchAnisetteData(record: candidate)
                 try saveRecord(
                     candidate,
-                    ifGenerationUnchanged: startGeneration
+                    ifGenerationUnchanged: startGeneration,
+                    expecting: loadedState
                 )
                 return data
             } catch let error where Self.isCancellation(error) {

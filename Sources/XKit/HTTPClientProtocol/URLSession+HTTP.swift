@@ -223,7 +223,14 @@ private struct Client: HTTPClientProtocol {
         switch outcome {
         case .opened:
             // Provisioning material must stay with the
-            // configured server. If the response names the
+            // configured server. This file is Darwin-only
+            // (`#if !os(Linux)` above); on Apple platforms
+            // URLSession calls the redirection delegate before
+            // a WebSocket handshake completes, so a redirect
+            // that was not recorded here did not happen. The
+            // Linux transport is AsyncHTTPClient, whose
+            // upgrader does not follow redirects at all. If the
+            // response names the
             // authority actually reached, it must match. A
             // direct upgrade may open without a response URL;
             // that is accepted only when the delegate saw no
