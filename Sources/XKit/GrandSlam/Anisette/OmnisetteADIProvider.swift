@@ -7,10 +7,18 @@ struct OmnisetteADIProvider: RawADIProvider {
     // should implement v3 of https://github.com/SideStore/omnisette-server
     // list: https://servers.sidestore.io/servers.json
     private let url: URL
-    init(
-        url: URL = URL(string: "https://mac-ani.jkcoxson.com")!
-    ) {
-        self.url = url
+    init(url: URL? = nil) {
+        self.url = url ?? Self.defaultURL
+    }
+
+    /// XTL_ANISETTE_URL picks another v3 server from the list above (the default one sometimes answers 502).
+    /// The provider ID stays "mac-omnisette", so the saved provisioning is kept.
+    static var defaultURL: URL {
+        if let value = ProcessInfo.processInfo.environment["XTL_ANISETTE_URL"], !value.isEmpty,
+           let url = URL(string: value) {
+            return url
+        }
+        return URL(string: "https://mac-ani.jkcoxson.com")!
     }
 
     static let decoder: JSONDecoder = {
