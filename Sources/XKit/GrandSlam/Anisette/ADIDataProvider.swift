@@ -4,31 +4,30 @@ import ConcurrencyExtras
 import Dependencies
 
 public protocol RawADIProvider: Sendable {
-    /// Identifier of the server/operator that created the current
-    /// provisioning data, if the provider tracks it. Stored
-    /// provisioning data is only ever sent back to its origin.
-    var provisioningOrigin: String? { get }
-
-    /// Restrict OTP requests to provisioning data's origin server.
-    func restrictProvisioning(toOrigin origin: String?)
+    /// Whether this provider can choose between multiple
+    /// servers/operators and therefore tracks which one created
+    /// each provisioning blob. Single-server providers return
+    /// false and keep the original reuse behavior.
+    var tracksProvisioningOrigin: Bool { get }
 
     func clientInfo() async throws -> ClientInfoWithUserAgent
 
     func startProvisioning(
         spim: Data,
-        userID: UUID
+        userID: UUID,
+        excludingOrigin: String?
     ) async throws -> (RawADIProvisioningSession, Data)
 
     func requestOTP(
         userID: UUID,
         routingInfo: inout UInt64,
-        provisioningInfo: Data
+        provisioningInfo: Data,
+        origin: String?
     ) async throws -> (machineID: Data, otp: Data)
 }
 
 extension RawADIProvider {
-    public var provisioningOrigin: String? { nil }
-    public func restrictProvisioning(toOrigin origin: String?) {}
+    public var tracksProvisioningOrigin: Bool { false }
 }
 
 public struct ClientInfoWithUserAgent: Sendable {
@@ -39,19 +38,21 @@ public struct ClientInfoWithUserAgent: Sendable {
 private struct UnimplementedRawADIProvider: RawADIProvider {
     func startProvisioning(
         spim: Data,
-        userID: UUID
+        userID: UUID,
+        excludingOrigin: String?
     ) async throws -> (any RawADIProvisioningSession, Data) {
-        let closure: (Data, UUID) async throws -> (any RawADIProvisioningSession, Data) = unimplemented()
-        return try await closure(spim, userID)
+        let closure: (Data, UUID, String?) async throws -> (any RawADIProvisioningSession, Data) = unimplemented()
+        return try await closure(spim, userID, excludingOrigin)
     }
 
     func requestOTP(
         userID: UUID,
         routingInfo: inout UInt64,
-        provisioningInfo: Data
+        provisioningInfo: Data,
+        origin: String?
     ) async throws -> (machineID: Data, otp: Data) {
-        let closure: (UUID, inout UInt64, Data) async throws -> (Data, Data) = unimplemented()
-        return try await closure(userID, &routingInfo, provisioningInfo)
+        let closure: (UUID, inout UInt64, Data, String?) async throws -> (Data, Data) = unimplemented()
+        return try await closure(userID, &routingInfo, provisioningInfo, origin)
     }
 
     func clientInfo() async throws -> ClientInfoWithUserAgent {
@@ -73,6 +74,10 @@ extension DependencyValues {
 }
 
 public protocol RawADIProvisioningSession: Sendable {
+    /// Server/operator that created this session's provisioning
+    /// data, paired with the blob it returns.
+    var provisioningOrigin: String? { get }
+
     func endProvisioning(
         routingInfo: UInt64,
         ptm: Data,
@@ -80,8 +85,48 @@ public protocol RawADIProvisioningSession: Sendable {
     ) async throws -> Data
 }
 
+extension RawADIProvisioningSession {
+    public var provisioningOrigin: String? { nil }
+}
+
+/// Serializes provisioning/OTP work across all ADIDataProvider
+/// instances so overlapping requests cannot interleave stored
+/// provisioning records.
+private final class ProvisioningGate: @unchecked Sendable {
+    private let state = LockIsolated(
+        (available: true, waiters: [CheckedContinuation<Void, Never>]())
+    )
+
+    func acquire() async {
+        await withCheckedContinuation { continuation in
+            let resumeNow = state.withValue { state in
+                if state.available {
+                    state.available = false
+                    return true
+                }
+                state.waiters.append(continuation)
+                return false
+            }
+            if resumeNow { continuation.resume() }
+        }
+    }
+
+    func release() {
+        let next = state.withValue { state -> CheckedContinuation<Void, Never>? in
+            if state.waiters.isEmpty {
+                state.available = true
+                return nil
+            }
+            return state.waiters.removeFirst()
+        }
+        next?.resume()
+    }
+}
+
 // uses CoreADI APIs
 public struct ADIDataProvider: AnisetteDataProvider {
+
+    private static let gate = ProvisioningGate()
 
     public enum ADIError: Error {
         case hashingFailed
@@ -117,16 +162,21 @@ public struct ADIDataProvider: AnisetteDataProvider {
             .joined()
 
         if (try? storage.string(forKey: Self.providerIDKey)) != Self.providerID {
-            self.resetProvisioning()
+            self.clearProvisioning()
             try? storage.setString(Self.providerID, forKey: Self.providerIDKey)
         }
     }
 
     private static let localUserUIDKey = "XTLLocalUserUID"
     private static let providerIDKey = "XTLADIProviderID"
-    private static let provisioningKey = "XTLProvisioningInfo"
-    private static let routingInfoKey = "XTLRoutingInfo"
-    private static let provisioningOriginKey = "XTLProvisioningOrigin"
+    // V2 keys keep origin-paired records separate from the legacy
+    // store, so an older binary sharing this store provisions its
+    // own data instead of sending a V2 blob to its fixed server.
+    private static let provisioningKey = "XTLProvisioningInfoV2"
+    private static let routingInfoKey = "XTLRoutingInfoV2"
+    private static let provisioningOriginKey = "XTLProvisioningOriginV2"
+    private static let legacyProvisioningKey = "XTLProvisioningInfo"
+    private static let legacyRoutingInfoKey = "XTLRoutingInfo"
 
     private struct GSARequest<T: Encodable>: Encodable {
         let header: [String: String] = [:]
@@ -237,42 +287,49 @@ public struct ADIDataProvider: AnisetteDataProvider {
         return (rinfo, provisioningInfo)
     }
 
-    private func provision() async throws -> (routingInfo: UInt64, provisioningInfo: Data) {
+    private func provision(
+        excludingOrigin: String? = nil
+    ) async throws -> (routingInfo: UInt64, provisioningInfo: Data, origin: String?) {
         let resp: StartProvisioningResponse = try await sendRequest(
             endpoint: .lookup(\.midStartProvisioning),
             request: StartProvisioningRequest()
         )
         guard let spim = Data(base64Encoded: resp.spim) else { throw ADIError.badStartResponse }
-        let (session, cpim) = try await rawProvider.startProvisioning(spim: spim, userID: localUserUID)
-        return try await endProvisioning(session: session, cpim: cpim)
+        let (session, cpim) = try await rawProvider.startProvisioning(
+            spim: spim, userID: localUserUID, excludingOrigin: excludingOrigin
+        )
+        let (rinfo, data) = try await endProvisioning(session: session, cpim: cpim)
+        return (rinfo, data, session.provisioningOrigin)
     }
 
-    private func fetchAnisetteData(
+    private func makeAnisetteData(
+        machineID: Data,
+        otp: Data,
         routingInfo: UInt64,
-        provisioningInfo: Data
+        requestTime: Date
     ) async throws -> AnisetteData {
-        let requestTime = Date()
-        var routingInfo = routingInfo
-        let (mid, otp) = try await rawProvider.requestOTP(
-            userID: localUserUID,
-            routingInfo: &routingInfo,
-            provisioningInfo: provisioningInfo
-        )
-        return AnisetteData(
+        AnisetteData(
             clientTime: requestTime,
             routingInfo: routingInfo,
-            machineID: mid.base64EncodedString(),
+            machineID: machineID.base64EncodedString(),
             localUserID: self.localUserID,
             oneTimePassword: otp.base64EncodedString(),
             deviceInfo: try await deviceInfo(),
         )
     }
 
-    public func resetProvisioning() {
+    private func clearProvisioning() {
         try? storage.setData(nil, forKey: Self.provisioningKey)
         try? storage.setString(nil, forKey: Self.routingInfoKey)
         try? storage.setString(nil, forKey: Self.provisioningOriginKey)
-        rawProvider.restrictProvisioning(toOrigin: nil)
+        try? storage.setData(nil, forKey: Self.legacyProvisioningKey)
+        try? storage.setString(nil, forKey: Self.legacyRoutingInfoKey)
+    }
+
+    public func resetProvisioning() async {
+        await Self.gate.acquire()
+        defer { Self.gate.release() }
+        clearProvisioning()
     }
 
     private static var providerID: String? {
@@ -294,40 +351,71 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     public func fetchAnisetteData() async throws -> AnisetteData {
+        await Self.gate.acquire()
+        defer { Self.gate.release() }
+        return try await fetchAnisetteDataLocked()
+    }
+
+    private func fetchAnisetteDataLocked() async throws -> AnisetteData {
+        // Legacy records have no origin; never send them anywhere.
+        try? storage.setData(nil, forKey: Self.legacyProvisioningKey)
+        try? storage.setString(nil, forKey: Self.legacyRoutingInfoKey)
+
         if let provisioningInfo = try storage.data(forKey: Self.provisioningKey),
-                  let routingInfoString = try storage.string(forKey: Self.routingInfoKey),
-                  let routingInfo = UInt64(routingInfoString),
-                  let origin = try storage.string(forKey: Self.provisioningOriginKey) {
-            // Stored provisioning data only goes back to the server
-            // that created it. If that server is unavailable,
-            // re-provision with another server instead of sending
-            // the existing blob to a different operator.
-            rawProvider.restrictProvisioning(toOrigin: origin)
-            do {
-                return try await fetchAnisetteData(
-                    routingInfo: routingInfo,
-                    provisioningInfo: provisioningInfo
+           let routingInfoString = try storage.string(forKey: Self.routingInfoKey),
+           let routingInfo = UInt64(routingInfoString) {
+            let origin = try storage.string(forKey: Self.provisioningOriginKey)
+            // Origin-tracking providers require a recorded origin;
+            // single-server providers keep the original behavior.
+            if origin != nil || !rawProvider.tracksProvisioningOrigin {
+                let requestTime = Date()
+                var updatedRoutingInfo = routingInfo
+                let otpResult: (machineID: Data, otp: Data)
+                do {
+                    otpResult = try await rawProvider.requestOTP(
+                        userID: localUserUID,
+                        routingInfo: &updatedRoutingInfo,
+                        provisioningInfo: provisioningInfo,
+                        origin: origin
+                    )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let error as OmnisetteADIProvider.OmnisetteError {
+                    // Configuration errors are not a reason to delete
+                    // the saved record; origin-unavailable falls
+                    // through to re-provisioning below.
+                    if case .invalidServerOverride = error { throw error }
+                    return try await reprovision(excludingOrigin: origin)
+                } catch {
+                    // Keep the saved record until a replacement is
+                    // ready; reprovision overwrites it on success.
+                    return try await reprovision(excludingOrigin: origin)
+                }
+                return try await makeAnisetteData(
+                    machineID: otpResult.machineID, otp: otpResult.otp,
+                    routingInfo: updatedRoutingInfo, requestTime: requestTime
                 )
-            } catch {
-                await resetProvisioning()
             }
         }
-        // Provisioning data with no recorded origin (stored by an
-        // older version) is discarded rather than sent to an
-        // unknown operator.
+        return try await reprovision(excludingOrigin: nil)
+    }
 
-        let (rinfo, data) = try await provision()
-
-        try self.storage.setData(data, forKey: Self.provisioningKey)
-        try self.storage.setString("\(rinfo)", forKey: Self.routingInfoKey)
-        try self.storage.setString(
-            rawProvider.provisioningOrigin, forKey: Self.provisioningOriginKey
+    private func reprovision(excludingOrigin: String?) async throws -> AnisetteData {
+        let (rinfo, data, origin) = try await provision(excludingOrigin: excludingOrigin)
+        try storage.setData(data, forKey: Self.provisioningKey)
+        try storage.setString("\(rinfo)", forKey: Self.routingInfoKey)
+        try storage.setString(origin, forKey: Self.provisioningOriginKey)
+        var routingInfo = rinfo
+        let requestTime = Date()
+        let (mid, otp) = try await rawProvider.requestOTP(
+            userID: localUserUID,
+            routingInfo: &routingInfo,
+            provisioningInfo: data,
+            origin: origin
         )
-        rawProvider.restrictProvisioning(toOrigin: rawProvider.provisioningOrigin)
-
-        return try await fetchAnisetteData(
-            routingInfo: rinfo,
-            provisioningInfo: data
+        return try await makeAnisetteData(
+            machineID: mid, otp: otp,
+            routingInfo: routingInfo, requestTime: requestTime
         )
     }
 

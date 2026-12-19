@@ -36,17 +36,8 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
     private let urls: [URL]
     private let configurationError: OmnisetteError?
     private let currentIndex = LockIsolated(0)
-    private let origin = LockIsolated<String?>(nil)
-    private let restrictedOrigin = LockIsolated<String?>(nil)
 
-    var provisioningOrigin: String? { origin.value }
-
-    func restrictProvisioning(toOrigin origin: String?) {
-        restrictedOrigin.setValue(origin)
-        if let origin {
-            self.origin.setValue(origin)
-        }
-    }
+    var tracksProvisioningOrigin: Bool { true }
 
     init() {
         if let override = ProcessInfo.processInfo.environment["XTL_ANISETTE_URL"] {
@@ -84,6 +75,7 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
     // Run `operation` against the current server; on failure move to
     // the next server and try again, once per server.
     private func withFallback<T>(
+        excludingOrigin: String? = nil,
         _ operation: (URL) async throws -> T
     ) async throws -> (T, URL) {
         if let configurationError { throw configurationError }
@@ -95,6 +87,11 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         for offset in 0..<urls.count {
             let index = (startIndex + offset) % urls.count
             let url = urls[index]
+            // Skip a failed origin when alternatives exist; an
+            // explicit single-server pin is always preserved.
+            if urls.count > 1, url.absoluteString == excludingOrigin {
+                continue
+            }
             do {
                 let result = try await operation(url)
                 currentIndex.setValue(index)
@@ -127,27 +124,32 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         )
     }
 
-    func startProvisioning(spim: Data, userID: UUID) async throws -> (RawADIProvisioningSession, Data) {
-        let (result, server) = try await withFallback { baseURL in
+    func startProvisioning(
+        spim: Data,
+        userID: UUID,
+        excludingOrigin: String?
+    ) async throws -> (RawADIProvisioningSession, Data) {
+        let (result, _) = try await withFallback(excludingOrigin: excludingOrigin) { baseURL in
             var url = baseURL.appendingPathComponent("v3/provisioning_session")
             var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
             components.scheme = components.scheme == "http" ? "ws" : "wss"
             url = components.url!
 
             let task = try await client.makeWebSocket(url: url)
-            let connection = OmnisetteProvisioningSession(task: task)
+            let connection = OmnisetteProvisioningSession(
+                task: task, provisioningOrigin: baseURL.absoluteString
+            )
             let cpim = try await connection.startProvisioning(spim: spim, userID: userID)
             return (connection, cpim)
         }
-        origin.setValue(server.absoluteString)
-        restrictedOrigin.setValue(server.absoluteString)
         return result
     }
 
     func requestOTP(
         userID: UUID,
         routingInfo: inout UInt64,
-        provisioningInfo: Data
+        provisioningInfo: Data,
+        origin: String?
     ) async throws -> (machineID: Data, otp: Data) {
         struct Request: Encodable {
             let identifier: Data
@@ -175,9 +177,9 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         // caller re-provisions if the origin server is unavailable.
         if let configurationError { throw configurationError }
         let server: URL
-        if let restricted = restrictedOrigin.value {
-            guard let match = urls.first(where: { $0.absoluteString == restricted }) else {
-                throw OmnisetteError.provisioningOriginUnavailable(restricted)
+        if let origin {
+            guard let match = urls.first(where: { $0.absoluteString == origin }) else {
+                throw OmnisetteError.provisioningOriginUnavailable(origin)
             }
             server = match
         } else if let first = urls.first {
@@ -201,9 +203,11 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
 
 private final class OmnisetteProvisioningSession: RawADIProvisioningSession {
     let task: WebSocketSession
+    let provisioningOrigin: String?
 
-    init(task: WebSocketSession) {
+    init(task: WebSocketSession, provisioningOrigin: String?) {
         self.task = task
+        self.provisioningOrigin = provisioningOrigin
     }
 
     deinit {
