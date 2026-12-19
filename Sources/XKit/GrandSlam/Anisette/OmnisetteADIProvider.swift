@@ -19,16 +19,51 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         "https://ani3.stikstore.app",
     ]
 
+    enum OmnisetteError: Error, LocalizedError {
+        case invalidServerOverride(String)
+        case provisioningOriginUnavailable(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidServerOverride:
+                "XTL_ANISETTE_URL is set but is not a valid HTTPS URL. Refusing to fall back to the public anisette servers."
+            case .provisioningOriginUnavailable(let origin):
+                "Provisioning data was created by \(origin), which is not in the configured anisette server list."
+            }
+        }
+    }
+
     private let urls: [URL]
+    private let configurationError: OmnisetteError?
     private let currentIndex = LockIsolated(0)
+    private let origin = LockIsolated<String?>(nil)
+    private let restrictedOrigin = LockIsolated<String?>(nil)
+
+    var provisioningOrigin: String? { origin.value }
+
+    func restrictProvisioning(toOrigin origin: String?) {
+        restrictedOrigin.setValue(origin)
+        if let origin {
+            self.origin.setValue(origin)
+        }
+    }
 
     init() {
-        if let override = ProcessInfo.processInfo.environment["XTL_ANISETTE_URL"],
-           let overrideURL = URL(string: override),
-           overrideURL.scheme == "https" {
-            urls = [overrideURL]
+        if let override = ProcessInfo.processInfo.environment["XTL_ANISETTE_URL"] {
+            // A supplied pin that is invalid must fail closed, not
+            // silently widen to the public server pool.
+            if let overrideURL = URL(string: override),
+               overrideURL.scheme == "https",
+               overrideURL.host != nil {
+                urls = [overrideURL]
+                configurationError = nil
+            } else {
+                urls = []
+                configurationError = .invalidServerOverride(override)
+            }
         } else {
             urls = Self.macServers.compactMap { URL(string: $0) }
+            configurationError = nil
         }
     }
 
@@ -50,7 +85,8 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
     // the next server and try again, once per server.
     private func withFallback<T>(
         _ operation: (URL) async throws -> T
-    ) async throws -> T {
+    ) async throws -> (T, URL) {
+        if let configurationError { throw configurationError }
         var lastError: Error?
         // Snapshot the starting index so concurrent calls updating
         // currentIndex cannot change this call's server sequence
@@ -62,7 +98,7 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
             do {
                 let result = try await operation(url)
                 currentIndex.setValue(index)
-                return result
+                return (result, url)
             } catch {
                 lastError = error
             }
@@ -77,7 +113,7 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         }
         // Decode inside the fallback closure so a server answering
         // 200 with an invalid body also triggers fallback.
-        let clientInfo = try await withFallback { url in
+        let (clientInfo, _) = try await withFallback { url in
             let body = try await GrandSlamRetry.run(maxAttempts: 3) {
                 try await client.makeRequest(
                     HTTPRequest(url: url.appendingPathComponent("v3/client_info"))
@@ -92,7 +128,7 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
     }
 
     func startProvisioning(spim: Data, userID: UUID) async throws -> (RawADIProvisioningSession, Data) {
-        try await withFallback { baseURL in
+        let (result, server) = try await withFallback { baseURL in
             var url = baseURL.appendingPathComponent("v3/provisioning_session")
             var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
             components.scheme = components.scheme == "http" ? "ws" : "wss"
@@ -103,6 +139,9 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
             let cpim = try await connection.startProvisioning(spim: spim, userID: userID)
             return (connection, cpim)
         }
+        origin.setValue(server.absoluteString)
+        restrictedOrigin.setValue(server.absoluteString)
+        return result
     }
 
     func requestOTP(
@@ -131,15 +170,28 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
             identifier: userID.rawBytes,
             adiPb: provisioningInfo
         ))
-        let decoded = try await withFallback { url in
-            var request = HTTPRequest(url: url.appendingPathComponent("v3/get_headers"))
-            request.method = .post
-            request.headerFields[.contentType] = "application/json"
-            let response = try await GrandSlamRetry.run(maxAttempts: 3) {
-                try await client.makeRequest(request, body: body).body
+        // Provisioning data is only sent to the server that created
+        // it; there is no fallback to another operator here. The
+        // caller re-provisions if the origin server is unavailable.
+        if let configurationError { throw configurationError }
+        let server: URL
+        if let restricted = restrictedOrigin.value {
+            guard let match = urls.first(where: { $0.absoluteString == restricted }) else {
+                throw OmnisetteError.provisioningOriginUnavailable(restricted)
             }
-            return try Self.decoder.decode(Response.self, from: response)
+            server = match
+        } else if let first = urls.first {
+            server = first
+        } else {
+            throw URLError(.cannotConnectToHost)
         }
+        var request = HTTPRequest(url: server.appendingPathComponent("v3/get_headers"))
+        request.method = .post
+        request.headerFields[.contentType] = "application/json"
+        let response = try await GrandSlamRetry.run(maxAttempts: 3) {
+            try await client.makeRequest(request, body: body).body
+        }
+        let decoded = try Self.decoder.decode(Response.self, from: response)
         if let rinfo = UInt64(decoded.rinfo) {
             routingInfo = rinfo
         }

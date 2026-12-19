@@ -43,7 +43,7 @@ actor GrandSlamLookupManager {
         }
 
         let client = httpClient
-        let (_, body) = try await GrandSlamRetry.run {
+        let (_, body) = try await GrandSlamRetry.run(maxAttempts: 6) {
             try await client.makeRequest(request, ephemeral: true)
         }
 

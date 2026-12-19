@@ -4,6 +4,14 @@ import ConcurrencyExtras
 import Dependencies
 
 public protocol RawADIProvider: Sendable {
+    /// Identifier of the server/operator that created the current
+    /// provisioning data, if the provider tracks it. Stored
+    /// provisioning data is only ever sent back to its origin.
+    var provisioningOrigin: String? { get }
+
+    /// Restrict OTP requests to provisioning data's origin server.
+    func restrictProvisioning(toOrigin origin: String?)
+
     func clientInfo() async throws -> ClientInfoWithUserAgent
 
     func startProvisioning(
@@ -16,6 +24,11 @@ public protocol RawADIProvider: Sendable {
         routingInfo: inout UInt64,
         provisioningInfo: Data
     ) async throws -> (machineID: Data, otp: Data)
+}
+
+extension RawADIProvider {
+    public var provisioningOrigin: String? { nil }
+    public func restrictProvisioning(toOrigin origin: String?) {}
 }
 
 public struct ClientInfoWithUserAgent: Sendable {
@@ -113,6 +126,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
     private static let providerIDKey = "XTLADIProviderID"
     private static let provisioningKey = "XTLProvisioningInfo"
     private static let routingInfoKey = "XTLRoutingInfo"
+    private static let provisioningOriginKey = "XTLProvisioningOrigin"
 
     private struct GSARequest<T: Encodable>: Encodable {
         let header: [String: String] = [:]
@@ -166,15 +180,9 @@ public struct ADIDataProvider: AnisetteDataProvider {
             with: "com.apple.akd/1.0",
             options: .regularExpression
         )
-        // Allow overriding the reported identity for diagnosis, e.g.
-        // XTL_CLIENT_INFO='<Mac15,7> <Mac OS X;15.8.1;24H32> <com.apple.AuthKit/1 (com.apple.akd/1.0)>'
-        let env = ProcessInfo.processInfo.environment
-        if let override = env["XTL_CLIENT_INFO"], !override.isEmpty {
-            sanitized = override
-        }
         let clientInfo = ClientInfoWithUserAgent(
             clientInfo: sanitized,
-            akdUserAgent: env["XTL_USER_AGENT"] ?? raw.akdUserAgent
+            akdUserAgent: raw.akdUserAgent
         )
         _clientInfo.setValue(clientInfo)
         return clientInfo
@@ -201,7 +209,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
             request.headerFields[.init(key)!] = value
         }
 
-        let (_, response) = try await GrandSlamRetry.run {
+        let (_, response) = try await GrandSlamRetry.run(maxAttempts: 6) {
             try await self.httpClient.makeRequest(request, body: body, ephemeral: true)
         }
 
@@ -263,6 +271,8 @@ public struct ADIDataProvider: AnisetteDataProvider {
     public func resetProvisioning() {
         try? storage.setData(nil, forKey: Self.provisioningKey)
         try? storage.setString(nil, forKey: Self.routingInfoKey)
+        try? storage.setString(nil, forKey: Self.provisioningOriginKey)
+        rawProvider.restrictProvisioning(toOrigin: nil)
     }
 
     private static var providerID: String? {
@@ -286,17 +296,34 @@ public struct ADIDataProvider: AnisetteDataProvider {
     public func fetchAnisetteData() async throws -> AnisetteData {
         if let provisioningInfo = try storage.data(forKey: Self.provisioningKey),
                   let routingInfoString = try storage.string(forKey: Self.routingInfoKey),
-                  let routingInfo = UInt64(routingInfoString) {
-            return try await fetchAnisetteData(
-                routingInfo: routingInfo,
-                provisioningInfo: provisioningInfo
-            )
+                  let routingInfo = UInt64(routingInfoString),
+                  let origin = try storage.string(forKey: Self.provisioningOriginKey) {
+            // Stored provisioning data only goes back to the server
+            // that created it. If that server is unavailable,
+            // re-provision with another server instead of sending
+            // the existing blob to a different operator.
+            rawProvider.restrictProvisioning(toOrigin: origin)
+            do {
+                return try await fetchAnisetteData(
+                    routingInfo: routingInfo,
+                    provisioningInfo: provisioningInfo
+                )
+            } catch {
+                await resetProvisioning()
+            }
         }
+        // Provisioning data with no recorded origin (stored by an
+        // older version) is discarded rather than sent to an
+        // unknown operator.
 
         let (rinfo, data) = try await provision()
 
         try self.storage.setData(data, forKey: Self.provisioningKey)
         try self.storage.setString("\(rinfo)", forKey: Self.routingInfoKey)
+        try self.storage.setString(
+            rawProvider.provisioningOrigin, forKey: Self.provisioningOriginKey
+        )
+        rawProvider.restrictProvisioning(toOrigin: rawProvider.provisioningOrigin)
 
         return try await fetchAnisetteData(
             routingInfo: rinfo,

@@ -1,10 +1,10 @@
 import Foundation
 
 /// Retries an operation when Apple's GrandSlam edge answers with a
-/// transient 502/503/504 (see xtool#523). Those responses are an HTML
-/// error page sent before the request is processed, so replaying the
-/// request is safe for the idempotent lookup/init/provisioning calls
-/// this is used for.
+/// transient 502/503/504 (see xtool#523). Callers must only wrap
+/// replay-safe requests: GrandSlamClient checks
+/// `GrandSlamRequest.isReplaySafe` so 2FA delivery/verification is
+/// never replayed.
 enum GrandSlamRetry {
     static func isTransient(_ error: Error) -> Bool {
         guard let error = error as? HTTPResponseError else { return false }
@@ -17,7 +17,7 @@ enum GrandSlamRetry {
     }
 
     static func run<T>(
-        maxAttempts: Int = 10,
+        maxAttempts: Int = 6,
         _ operation: sending () async throws -> T
     ) async throws -> T {
         var attempt = 0

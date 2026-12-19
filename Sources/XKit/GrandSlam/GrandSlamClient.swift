@@ -31,7 +31,8 @@ struct GrandSlamClient: Sendable {
             let prepared = try await prepare(request)
             do {
                 return try await perform(prepared, request: request)
-            } catch let error where GrandSlamRetry.isTransient(error)
+            } catch let error where R.isReplaySafe
+                && GrandSlamRetry.isTransient(error)
                 && attempt < 5 {
                 attempt += 1
                 try await Task.sleep(

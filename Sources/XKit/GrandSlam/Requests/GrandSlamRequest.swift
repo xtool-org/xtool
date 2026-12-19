@@ -44,6 +44,16 @@ protocol GrandSlamRequest: Sendable {
 
     static var endpoint: GrandSlamEndpoint { get }
 
+    /// Whether replaying this request after an ambiguous transient
+    /// failure (502/503/504) is safe. 2FA delivery/verification
+    /// requests are not: Apple may already have sent a prompt or
+    /// consumed the code before the failure was returned.
+    static var isReplaySafe: Bool { get }
+
     func configure(request: inout HTTPRequest, anisetteData: AnisetteData)
     func content(anisetteData: AnisetteData) -> GrandSlamRequestContent
+}
+
+extension GrandSlamRequest {
+    static var isReplaySafe: Bool { false }
 }
