@@ -23,7 +23,8 @@ struct OmnisetteADIProvider: RawADIProvider {
         case .success(let url):
             return url
         case .failure(let reason):
-            stderrPrint("warning: ignoring XTL_ANISETTE_URL=\(value): \(reason); using \(fallback.absoluteString)")
+            // The value itself is not repeated: it may carry credentials (http://user:pass@host).
+            stderrPrint("warning: ignoring XTL_ANISETTE_URL (\(reason)); using \(fallback.absoluteString)")
             return fallback
         }
     }
@@ -41,13 +42,21 @@ struct OmnisetteADIProvider: RawADIProvider {
         return .success(url)
     }
 
+    /// The URL without user and password, for messages.
+    static func redacted(_ url: URL) -> String {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return "<anisette server>" }
+        components.user = nil
+        components.password = nil
+        return components.string ?? "<anisette server>"
+    }
+
     enum Errors: Error, CustomStringConvertible {
         case serverError(url: URL, result: String, message: String?)
 
         var description: String {
             switch self {
             case let .serverError(url, result, message):
-                "Anisette server \(url.absoluteString) answered \(result)\(message.map { ": \($0)" } ?? "")"
+                "Anisette server \(OmnisetteADIProvider.redacted(url)) answered \(result)\(message.map { ": \($0)" } ?? "")"
             }
         }
     }
