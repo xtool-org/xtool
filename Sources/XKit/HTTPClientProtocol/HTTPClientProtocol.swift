@@ -17,6 +17,11 @@ public typealias HTTPBody = OpenAPIRuntime.HTTPBody
 public protocol HTTPClientProtocol: Sendable {
     var asOpenAPITransport: ClientTransport { get }
 
+    /// Transport that never follows redirects, so a request body
+    /// (credentials, provisioning data) can never be resent to a
+    /// different origin by a 3xx response.
+    var noRedirectTransport: ClientTransport { get }
+
     func makeWebSocket(url: URL) async throws -> WebSocketSession
 
     func withEphemeralClient<T>(
@@ -25,11 +30,14 @@ public protocol HTTPClientProtocol: Sendable {
 }
 
 extension HTTPClientProtocol {
+    public var noRedirectTransport: ClientTransport { asOpenAPITransport }
+
     public func send(
         _ request: HTTPRequest,
-        body: HTTPBody? = nil
+        body: HTTPBody? = nil,
+        followRedirects: Bool = true
     ) async throws -> (response: HTTPResponse, body: HTTPBody?) {
-        let transport = asOpenAPITransport
+        let transport = followRedirects ? asOpenAPITransport : noRedirectTransport
         let request = request
         var baseComponents = URLComponents()
         baseComponents.scheme = request.scheme
@@ -47,6 +55,7 @@ extension HTTPClientProtocol {
         body: Data? = nil,
         requireHTTPSuccess: Bool = true,
         ephemeral: Bool = false,
+        followRedirects: Bool = true,
         onProgress: @isolated(any) (Double?) -> Void = { _ in }
     ) async throws -> (response: HTTPResponse, body: Data) {
         if ephemeral {
@@ -56,13 +65,14 @@ extension HTTPClientProtocol {
                     body: body,
                     requireHTTPSuccess: requireHTTPSuccess,
                     ephemeral: false,
+                    followRedirects: followRedirects,
                     onProgress: onProgress
                 )
             }
         }
 
         await onProgress(0)
-        let (response, responseBody) = try await send(request, body: body.map { HTTPBody($0) })
+        let (response, responseBody) = try await send(request, body: body.map { HTTPBody($0) }, followRedirects: followRedirects)
         guard !requireHTTPSuccess || ![.clientError, .serverError].contains(response.status.kind) else {
             let errorBody = (try? await responseBody.collect()) ?? Data()
             throw HTTPResponseError(

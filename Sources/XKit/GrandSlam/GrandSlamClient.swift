@@ -76,7 +76,7 @@ struct GrandSlamClient: Sendable {
         // GrandSlam doesn't seem to like reused (keep-alive) connections so create a
         // new one for each request. cf https://github.com/rileytestut/AltSign/pull/52
         let resp = try await httpClient.makeRequest(
-            prepared.httpRequest, body: prepared.body, ephemeral: true
+            prepared.httpRequest, body: prepared.body, ephemeral: true, followRedirects: false
         )
         return try R.Decoder.decode(data: resp.body)
     }

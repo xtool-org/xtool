@@ -10,6 +10,12 @@ public protocol RawADIProvider: Sendable {
     /// false and keep the original reuse behavior.
     var tracksProvisioningOrigin: Bool { get }
 
+    /// Origin a pre-origin-tracking (legacy) record was created
+    /// by, when that is deterministic (the old binary's fixed
+    /// default server, or an explicit pin). Nil when unknown:
+    /// legacy data must then never be sent to a guessed server.
+    var legacyProvisioningOrigin: String? { get }
+
     func clientInfo() async throws -> ClientInfoWithUserAgent
 
     // Original requirements, kept so existing conformers compile
@@ -56,6 +62,7 @@ public protocol RawADIProvider: Sendable {
 
 extension RawADIProvider {
     public var tracksProvisioningOrigin: Bool { false }
+    public var legacyProvisioningOrigin: String? { nil }
 
     public func startProvisioning(
         spim: Data,
@@ -169,15 +176,24 @@ private final class ProvisioningGate: @unchecked Sendable {
         let id = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                let resumeNow = state.withValue { state in
+                // Check cancellation under the same lock that
+                // registers the waiter, so a fetch cancelled
+                // before queuing never enters the queue at all.
+                enum Decision { case run, queued, cancelled }
+                let decision = state.withValue { state -> Decision in
+                    if Task.isCancelled { return .cancelled }
                     if state.available {
                         state.available = false
-                        return true
+                        return .run
                     }
                     state.waiters.append(Waiter(id: id, continuation: continuation))
-                    return false
+                    return .queued
                 }
-                if resumeNow { continuation.resume() }
+                switch decision {
+                case .run: continuation.resume()
+                case .cancelled: continuation.resume(throwing: CancellationError())
+                case .queued: break
+                }
             }
         } onCancel: {
             // Remove and fail the queued waiter so a cancelled
@@ -246,7 +262,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
             .joined()
 
         if (try? storage.string(forKey: Self.providerIDKey)) != Self.providerID {
-            self.clearProvisioning()
+            self.forgetDevice()
             try? storage.setString(Self.providerID, forKey: Self.providerIDKey)
         }
     }
@@ -263,6 +279,16 @@ public struct ADIDataProvider: AnisetteDataProvider {
     private static let v2ProvisioningKey = "XTLProvisioningInfoV2"
     private static let v2RoutingInfoKey = "XTLRoutingInfoV2"
     private static let v2OriginKey = "XTLProvisioningOriginV2"
+    // Pre-upgrade layout written by older binaries.
+    private static let legacyProvisioningKey = "XTLProvisioningInfo"
+    private static let legacyRoutingInfoKey = "XTLRoutingInfo"
+    // Cross-process reset guard: reset replaces this generation;
+    // a fetch that started before a reset in another process
+    // refuses to save a replacement record afterwards, so an
+    // in-flight fetch cannot resurrect a forgotten device.
+    // Best-effort (check-then-save is not one atomic step), but
+    // it closes the practical race without a file lock.
+    private static let generationKey = "XTLProvisioningGenerationV3"
 
     private struct ProvisioningRecord: Codable {
         var provisioningInfo: Data
@@ -270,29 +296,56 @@ public struct ADIDataProvider: AnisetteDataProvider {
         var origin: String?
     }
 
+    private func currentGeneration() -> String? {
+        try? storage.string(forKey: Self.generationKey) ?? nil
+    }
+
+    private func loadV2Record() -> ProvisioningRecord? {
+        guard let info = try? storage.data(forKey: Self.v2ProvisioningKey),
+              let routingString = try? storage.string(forKey: Self.v2RoutingInfoKey),
+              let routing = UInt64(routingString)
+        else { return nil }
+        // Distinguish a missing origin (nil, genuinely
+        // originless) from a read error (throw): on error do
+        // not adopt or delete V2, or the blob/origin binding
+        // would be lost.
+        let origin: String?
+        do {
+            origin = try storage.string(forKey: Self.v2OriginKey)
+        } catch {
+            return nil
+        }
+        return ProvisioningRecord(
+            provisioningInfo: info, routingInfo: routing, origin: origin
+        )
+    }
+
+    private func loadLegacyRecord() -> ProvisioningRecord? {
+        guard let info = try? storage.data(forKey: Self.legacyProvisioningKey),
+              let routingString = try? storage.string(forKey: Self.legacyRoutingInfoKey),
+              let routing = UInt64(routingString)
+        else { return nil }
+        // Only adopt when the creating operator is deterministic
+        // (old binary's fixed default, or an explicit pin).
+        // Unknown origin: never send the blob to a guessed server.
+        if rawProvider.tracksProvisioningOrigin,
+           rawProvider.legacyProvisioningOrigin == nil {
+            return nil
+        }
+        return ProvisioningRecord(
+            provisioningInfo: info, routingInfo: routing,
+            origin: rawProvider.legacyProvisioningOrigin
+        )
+    }
+
     private func loadRecord(migrating: Bool) -> ProvisioningRecord? {
         if let data = try? storage.data(forKey: Self.recordKey),
            let record = try? JSONDecoder().decode(ProvisioningRecord.self, from: data) {
             return record
         }
-        guard migrating else { return nil }
-        // One-time migration from the separately-keyed V2 layout:
-        // only a complete V2 record is adopted, and it is rewritten
-        // as a single unit before the V2 keys are cleared.
-        if let info = try? storage.data(forKey: Self.v2ProvisioningKey),
-           let routingString = try? storage.string(forKey: Self.v2RoutingInfoKey),
-           let routing = UInt64(routingString) {
-            // A throwing read means the origin exists but could
-            // not be read; do not migrate or delete V2 then, or
-            // the blob/origin binding would be lost. Absent
-            // (nil) is a genuinely originless record.
-            guard let origin = try? storage.string(forKey: Self.v2OriginKey)
-            else { return nil }
-            let record = ProvisioningRecord(
-                provisioningInfo: info,
-                routingInfo: routing,
-                origin: origin
-            )
+        if let record = loadV2Record() {
+            guard migrating else { return record }
+            // Rewrite as a single unit before clearing V2 keys.
             if (try? saveRecord(record)) != nil {
                 try? storage.setData(nil, forKey: Self.v2ProvisioningKey)
                 try? storage.setString(nil, forKey: Self.v2RoutingInfoKey)
@@ -300,7 +353,11 @@ public struct ADIDataProvider: AnisetteDataProvider {
             }
             return record
         }
-        return nil
+        // Pre-upgrade record usable at the same operator: reuse
+        // it instead of requiring a fresh Apple provisioning
+        // exchange. It is adopted into V3 only after a
+        // successful OTP request (see fetch path).
+        return loadLegacyRecord()
     }
 
     private func saveRecord(_ record: ProvisioningRecord) throws {
@@ -392,31 +449,26 @@ public struct ADIDataProvider: AnisetteDataProvider {
         }
 
         let (_, response) = try await GrandSlamRetry.run(maxAttempts: 6) {
-            try await self.httpClient.makeRequest(request, body: body, ephemeral: true)
+            try await self.httpClient.makeRequest(request, body: body, ephemeral: true, followRedirects: false)
         }
 
         return try GrandSlamOperationDecoder<Response>.decode(data: response)
     }
 
-    private func endProvisioning(
-        session: RawADIProvisioningSession,
+    /// Apple finish exchange. Its errors are common to every
+    /// candidate and propagate without candidate fallback.
+    private func finishWithApple(
         cpim: Data
-    ) async throws -> (routingInfo: UInt64, provisioningInfo: Data) {
+    ) async throws -> (routingInfo: UInt64, ptm: Data, tk: Data) {
         let resp: EndProvisioningResponse = try await sendRequest(
             endpoint: .lookup(\.midFinishProvisioning),
             request: EndProvisioningRequest(cpim: cpim.base64EncodedString())
         )
-
         guard let rinfo = UInt64(resp.rinfo),
               let ptm = Data(base64Encoded: resp.ptm),
               let tk = Data(base64Encoded: resp.tk)
             else { throw ADIError.badEndResponse }
-
-        let provisioningInfo = try await session.endProvisioning(
-            routingInfo: rinfo, ptm: ptm, tk: tk
-        )
-
-        return (rinfo, provisioningInfo)
+        return (rinfo, ptm, tk)
     }
 
     /// A failure in the final exchange with one candidate server,
@@ -440,8 +492,13 @@ public struct ADIDataProvider: AnisetteDataProvider {
         let (session, cpim) = try await rawProvider.startProvisioning(
             spim: spim, userID: localUserUID, excludingOrigins: excludingOrigins
         )
+        // Only the anisette finish exchange is candidate-specific;
+        // Apple finish errors and reply validation propagate.
+        let (rinfo, ptm, tk) = try await finishWithApple(cpim: cpim)
         do {
-            let (rinfo, data) = try await endProvisioning(session: session, cpim: cpim)
+            let data = try await session.endProvisioning(
+                routingInfo: rinfo, ptm: ptm, tk: tk
+            )
             return (rinfo, data, session.provisioningOrigin)
         } catch is CancellationError {
             throw CancellationError()
@@ -469,18 +526,36 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     private func clearProvisioning() {
-        // Only this format's record is cleared. The legacy record
-        // belongs to older binaries and is never deleted here.
         try? storage.setData(nil, forKey: Self.recordKey)
         try? storage.setData(nil, forKey: Self.v2ProvisioningKey)
         try? storage.setString(nil, forKey: Self.v2RoutingInfoKey)
         try? storage.setString(nil, forKey: Self.v2OriginKey)
     }
 
-    public func resetProvisioning() async {
-        guard (try? await Self.gate.acquire()) != nil else { return }
-        defer { Self.gate.release() }
+    /// Full device forget: every provisioning copy (including
+    /// the legacy rollback pair), a fresh generation so
+    /// in-flight fetches in other processes cannot resurrect a
+    /// record, and a rotated pseudo-device identifier.
+    private func forgetDevice() {
+        try? storage.setString(UUID().uuidString, forKey: Self.generationKey)
         clearProvisioning()
+        try? storage.setData(nil, forKey: Self.legacyProvisioningKey)
+        try? storage.setString(nil, forKey: Self.legacyRoutingInfoKey)
+        try? storage.setString(UUID().uuidString, forKey: Self.localUserUIDKey)
+    }
+
+    public func resetProvisioning() async {
+        do {
+            try await Self.gate.acquire()
+        } catch {
+            // Even if waiting for the gate is cancelled, the
+            // forget must still happen; the generation bump
+            // stops any in-flight fetch from saving afterwards.
+            forgetDevice()
+            return
+        }
+        defer { Self.gate.release() }
+        forgetDevice()
     }
 
     private static var providerID: String? {
@@ -505,6 +580,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     private func fetchAnisetteDataLocked() async throws -> AnisetteData {
+        let generation = currentGeneration()
         if let record = loadRecord(migrating: true),
            record.origin != nil || !rawProvider.tracksProvisioningOrigin {
             let requestTime = Date()
@@ -524,11 +600,19 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 // the saved record; an unavailable origin falls
                 // through to re-provisioning below.
                 if case .invalidServerOverride = error { throw error }
-                return try await reprovision(excludingOrigin: record.origin)
+                return try await reprovision(excludingOrigin: record.origin, generation: generation)
             } catch {
                 // The saved record stays until a replacement has
                 // proven itself with a successful OTP request.
-                return try await reprovision(excludingOrigin: record.origin)
+                return try await reprovision(excludingOrigin: record.origin, generation: generation)
+            }
+            // Adopt a legacy/V2 record into the single-unit V3
+            // layout only after OTP proved it usable, and only
+            // if no reset happened meanwhile. Best-effort: a
+            // failed adoption write does not fail this fetch.
+            if currentGeneration() == generation,
+               (try? storage.data(forKey: Self.recordKey)) == nil {
+                try? saveRecord(record)
             }
             // Assembling the result is outside the OTP handler:
             // its failures propagate instead of excluding an origin.
@@ -537,10 +621,10 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 routingInfo: updatedRoutingInfo, requestTime: requestTime
             )
         }
-        return try await reprovision(excludingOrigin: nil)
+        return try await reprovision(excludingOrigin: nil, generation: generation)
     }
 
-    private func reprovision(excludingOrigin: String?) async throws -> AnisetteData {
+    private func reprovision(excludingOrigin: String?, generation: String?) async throws -> AnisetteData {
         // Provisioning, the final exchange, and the first OTP
         // request form one bounded fallback loop. Every failed
         // origin stays excluded for the rest of the round. A
@@ -553,7 +637,9 @@ public struct ADIDataProvider: AnisetteDataProvider {
             // Stop before starting another exchange when no
             // eligible replacement remains (e.g. a failed pin).
             if !triedOrigins.isEmpty,
-               !rawProvider.hasAlternativeOrigin(afterFailing: triedOrigins) {
+               !rawProvider.hasAlternativeOrigin(
+                   afterFailing: excluded.union(triedOrigins)
+               ) {
                 break
             }
             let candidate: (routingInfo: UInt64, provisioningInfo: Data, origin: String?)
@@ -602,6 +688,11 @@ public struct ADIDataProvider: AnisetteDataProvider {
             // Saving and assembling are outside the OTP handler:
             // their failures propagate with the real error instead
             // of trying another origin.
+            // A reset in another process during this fetch wins:
+            // never resurrect provisioning after a device forget.
+            guard currentGeneration() == generation else {
+                throw CancellationError()
+            }
             try saveRecord(ProvisioningRecord(
                 provisioningInfo: data,
                 routingInfo: rinfo,

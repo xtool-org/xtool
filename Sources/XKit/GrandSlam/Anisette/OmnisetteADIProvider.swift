@@ -27,8 +27,8 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
             switch self {
             case .invalidServerOverride:
                 "XTL_ANISETTE_URL is set but is not a valid HTTPS URL. Refusing to fall back to the public anisette servers."
-            case .provisioningOriginUnavailable(let origin):
-                "Provisioning data was created by \(origin), which is not in the configured anisette server list."
+            case .provisioningOriginUnavailable:
+                "Provisioning data was created by a server that is not in the configured anisette server list."
             }
         }
     }
@@ -39,13 +39,26 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
 
     var tracksProvisioningOrigin: Bool { true }
 
+    /// The pre-upgrade binary used exactly one server: the
+    /// pinned URL when set, otherwise the first Mac server.
+    /// Legacy records are therefore deterministically bound to
+    /// that operator. An invalid pin yields nil (fail closed).
+    var legacyProvisioningOrigin: String? {
+        guard configurationError == nil else { return nil }
+        return urls.first?.absoluteString
+    }
+
     init() {
         if let override = ProcessInfo.processInfo.environment["XTL_ANISETTE_URL"] {
             // A supplied pin that is invalid must fail closed, not
             // silently widen to the public server pool.
             if let overrideURL = URL(string: override),
                overrideURL.scheme == "https",
-               overrideURL.host != nil {
+               overrideURL.host != nil,
+               overrideURL.user == nil,
+               overrideURL.password == nil,
+               overrideURL.query == nil,
+               overrideURL.fragment == nil {
                 urls = [overrideURL]
                 configurationError = nil
             } else {
@@ -117,7 +130,8 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         let (clientInfo, _) = try await withFallback { url in
             let body = try await GrandSlamRetry.run(maxAttempts: 3) {
                 try await client.makeRequest(
-                    HTTPRequest(url: url.appendingPathComponent("v3/client_info"))
+                    HTTPRequest(url: url.appendingPathComponent("v3/client_info")),
+                    followRedirects: false
                 ).body
             }
             return try Self.decoder.decode(ClientInfo.self, from: body)
@@ -162,8 +176,10 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
     }
 
     func hasAlternativeOrigin(afterFailing triedOrigins: Set<String>) -> Bool {
-        // A pin may replace an old record once; after it fails,
-        // no alternative remains.
+        // Same eligibility as selection: a server counts only
+        // if it is not in the full failed/excluded set. (A pin
+        // gets its one replacement attempt because the caller
+        // only preflights after a candidate has failed.)
         urls.contains { !triedOrigins.contains($0.absoluteString) }
     }
 
@@ -172,7 +188,7 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         spim: Data,
         userID: UUID
     ) async throws -> (RawADIProvisioningSession, Data) {
-        var url = baseURL.appendingPathComponent("v3/provisioning_session")
+        let url = baseURL.appendingPathComponent("v3/provisioning_session")
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
         components.scheme = components.scheme == "http" ? "ws" : "wss"
         let socketURL = components.url!
@@ -253,7 +269,7 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         request.method = .post
         request.headerFields[.contentType] = "application/json"
         let response = try await GrandSlamRetry.run(maxAttempts: 3) {
-            try await client.makeRequest(request, body: body).body
+            try await client.makeRequest(request, body: body, followRedirects: false).body
         }
         let decoded = try Self.decoder.decode(Response.self, from: response)
         if let rinfo = UInt64(decoded.rinfo) {
@@ -314,7 +330,10 @@ private final class OmnisetteProvisioningSession: RawADIProvisioningSession {
         seconds: UInt64,
         _ operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
-        try await Self.withDeadline(seconds: seconds) {
+        // Close the socket when the deadline expires: cancelling
+        // the operation alone does not settle a pending WebSocket
+        // send/receive, which would hold the gate indefinitely.
+        try await Self.withDeadline(seconds: seconds, onTimeout: { self.close() }) {
             do {
                 return try await operation()
             } catch {
@@ -326,12 +345,14 @@ private final class OmnisetteProvisioningSession: RawADIProvisioningSession {
 
     static func withDeadline<T: Sendable>(
         seconds: UInt64,
+        onTimeout: @escaping @Sendable () -> Void = {},
         _ operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
         try await withThrowingTaskGroup(of: T.self) { group in
             group.addTask { try await operation() }
             group.addTask {
                 try await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+                onTimeout()
                 throw URLError(.timedOut)
             }
             do {

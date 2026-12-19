@@ -19,7 +19,20 @@ extension HTTPClientDependencyKey: DependencyKey {
 }
 
 private struct Client: HTTPClientProtocol {
-    final class ClientDelegate: NSObject, URLSessionWebSocketDelegate {
+    final class ClientDelegate: NSObject, URLSessionWebSocketDelegate, URLSessionTaskDelegate {
+        let followRedirects: Bool
+        init(followRedirects: Bool = true) { self.followRedirects = followRedirects }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest
+        ) async -> URLRequest? {
+            // Never resend a body to a redirect target.
+            followRedirects ? request : nil
+        }
+
         let webSocketCallbacks = LockIsolated<[
             URLSessionWebSocketTask: @Sendable (URLSessionWebSocketTask.CloseCode?) -> Void
         ]>([:])
@@ -55,17 +68,24 @@ private struct Client: HTTPClientProtocol {
     }
 
     private let clientDelegate = ClientDelegate()
+    private let noRedirectDelegate = ClientDelegate(followRedirects: false)
     private let session: URLSession
+    private let noRedirectSession: URLSession
 
     init() {
         // no need for cert handling since the Apple Root CA is already
         // installed on any devices which support the Security APIs which
         // would have been required to add the custom root anyway
         self.session = URLSession(configuration: .ephemeral, delegate: clientDelegate, delegateQueue: .main)
+        self.noRedirectSession = URLSession(configuration: .ephemeral, delegate: noRedirectDelegate, delegateQueue: .main)
     }
 
     var asOpenAPITransport: any ClientTransport {
         URLSessionTransport(configuration: .init(session: session))
+    }
+
+    var noRedirectTransport: any ClientTransport {
+        URLSessionTransport(configuration: .init(session: noRedirectSession))
     }
 
     func withEphemeralClient<T>(
@@ -74,6 +94,7 @@ private struct Client: HTTPClientProtocol {
         let ephemeralClient = Client()
         let result = await Result { try await perform(ephemeralClient) }
         ephemeralClient.session.finishTasksAndInvalidate()
+        ephemeralClient.noRedirectSession.finishTasksAndInvalidate()
         return try result.get()
     }
 
@@ -87,7 +108,13 @@ private struct Client: HTTPClientProtocol {
             }
         }
         task.resume()
-        let code = await event.first { _ in true } ?? nil
+        let code = await withTaskCancellationHandler {
+            await event.first { _ in true } ?? nil
+        } onCancel: {
+            // Close the pending channel so the upgrade wait
+            // settles instead of hanging past the deadline.
+            task.cancel(with: .goingAway, reason: nil)
+        }
         if let code { throw Errors.webSocketClosed(code) }
         return WebSocketSessionWrapper(task: task)
     }
