@@ -48,8 +48,14 @@ private struct Client: HTTPClientProtocol {
             completionHandler(sameAuthority ? request : nil)
         }
 
+        enum WebSocketOpenOutcome: Sendable {
+            case opened
+            case closed(URLSessionWebSocketTask.CloseCode)
+            case failed(URLError.Code)
+        }
+
         let webSocketCallbacks = LockIsolated<[
-            URLSessionWebSocketTask: @Sendable (URLSessionWebSocketTask.CloseCode?) -> Void
+            URLSessionWebSocketTask: @Sendable (WebSocketOpenOutcome) -> Void
         ]>([:])
 
         func urlSession(
@@ -57,7 +63,7 @@ private struct Client: HTTPClientProtocol {
             webSocketTask: URLSessionWebSocketTask,
             didOpenWithProtocol protocol: String?
         ) {
-            webSocketCallbacks.withValue { $0.removeValue(forKey: webSocketTask) }?(nil)
+            webSocketCallbacks.withValue { $0.removeValue(forKey: webSocketTask) }?(.opened)
         }
 
         func urlSession(
@@ -66,7 +72,26 @@ private struct Client: HTTPClientProtocol {
             didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
             reason: Data?
         ) {
-            webSocketCallbacks.withValue { $0.removeValue(forKey: webSocketTask) }?(closeCode)
+            webSocketCallbacks.withValue { $0.removeValue(forKey: webSocketTask) }?(.closed(closeCode))
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didCompleteWithError error: Error?
+        ) {
+            // A rejected upgrade (e.g. HTTP 503) may be reported
+            // only here, with no open/close callback. Settle the
+            // pending wait so retry/fallback can proceed. After a
+            // successful open or a close, the callback is already
+            // removed and this is a no-op.
+            guard let webSocketTask = task as? URLSessionWebSocketTask else {
+                return
+            }
+            let code = (error as? URLError)?.code ?? .unknown
+            webSocketCallbacks.withValue {
+                $0.removeValue(forKey: webSocketTask)
+            }?(.failed(code))
         }
 
         func urlSession(
@@ -119,7 +144,9 @@ private struct Client: HTTPClientProtocol {
 
     public func makeWebSocket(url: URL) async throws -> any WebSocketSession {
         let task = session.webSocketTask(with: url)
-        let (event, eventContinuation) = AsyncStream<URLSessionWebSocketTask.CloseCode?>.makeStream()
+        let (event, eventContinuation) = AsyncStream<
+            ClientDelegate.WebSocketOpenOutcome
+        >.makeStream()
         clientDelegate.webSocketCallbacks.withValue {
             $0[task] = {
                 eventContinuation.yield($0)
@@ -127,9 +154,28 @@ private struct Client: HTTPClientProtocol {
             }
         }
         task.resume()
-        let code = await event.first { _ in true } ?? nil
-        if let code { throw Errors.webSocketClosed(code) }
-        return WebSocketSessionWrapper(task: task)
+        let outcome = await withTaskCancellationHandler {
+            await event.first { _ in true }
+        } onCancel: {
+            task.cancel()
+        }
+        if Task.isCancelled {
+            task.cancel()
+            throw CancellationError()
+        }
+        switch outcome {
+        case .opened:
+            return WebSocketSessionWrapper(task: task)
+        case .closed(let code):
+            throw Errors.webSocketClosed(code)
+        case .failed(let code):
+            throw URLError(code)
+        case nil:
+            // Stream finished without an outcome: never treat an
+            // unopened socket as connected.
+            task.cancel()
+            throw URLError(.unknown)
+        }
     }
 
     enum Errors: Error {

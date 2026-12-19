@@ -193,6 +193,12 @@ public struct ADIDataProvider: AnisetteDataProvider {
         let underlying: Error
     }
 
+    /// Transient failure of the single-use finish POST: the
+    /// caller restarts provisioning instead of replaying it.
+    private struct TransientFinishFailure: Error {
+        let underlying: Error
+    }
+
     /// Transports surface cancellation differently (CancellationError,
     /// URLError.cancelled); both are the caller's decision, never a
     /// candidate-server failure.
@@ -291,7 +297,8 @@ public struct ADIDataProvider: AnisetteDataProvider {
 
     private func sendRequest<Request: Encodable, Response: Decodable>(
         endpoint: GrandSlamEndpoint,
-        request: Request
+        request: Request,
+        retryTransient: Bool = true
     ) async throws -> Response {
         let endpointURL = try await lookupManager.fetchURL(forEndpoint: endpoint)
 
@@ -311,7 +318,9 @@ public struct ADIDataProvider: AnisetteDataProvider {
         }
 
         let client = self.httpClient
-        let (_, response) = try await GrandSlamRetry.run {
+        let (_, response) = try await GrandSlamRetry.run(
+            maxAttempts: retryTransient ? 6 : 1
+        ) {
             try await client.makeRequest(request, body: body, ephemeral: true)
         }
 
@@ -322,10 +331,19 @@ public struct ADIDataProvider: AnisetteDataProvider {
         session: RawADIProvisioningSession,
         cpim: Data
     ) async throws -> (routingInfo: UInt64, provisioningInfo: Data) {
-        let resp: EndProvisioningResponse = try await sendRequest(
-            endpoint: .lookup(\.midFinishProvisioning),
-            request: EndProvisioningRequest(cpim: cpim.base64EncodedString())
-        )
+        // The CPIM is single-use session material: never replay
+        // this POST after an ambiguous 502/503/504. The caller
+        // restarts provisioning with a fresh session instead.
+        let resp: EndProvisioningResponse
+        do {
+            resp = try await sendRequest(
+                endpoint: .lookup(\.midFinishProvisioning),
+                request: EndProvisioningRequest(cpim: cpim.base64EncodedString()),
+                retryTransient: false
+            )
+        } catch let error where GrandSlamRetry.isTransient(error) {
+            throw TransientFinishFailure(underlying: error)
+        }
 
         guard let rinfo = UInt64(resp.rinfo),
               let ptm = Data(base64Encoded: resp.ptm),
@@ -355,22 +373,42 @@ public struct ADIDataProvider: AnisetteDataProvider {
     private func provision(
         excludingOrigins: Set<String>
     ) async throws -> ProvisioningRecord {
-        let resp: StartProvisioningResponse = try await sendRequest(
-            endpoint: .lookup(\.midStartProvisioning),
-            request: StartProvisioningRequest()
-        )
-        guard let spim = Data(base64Encoded: resp.spim) else { throw ADIError.badStartResponse }
-        let (session, cpim) = try await rawProvider.startProvisioning(
-            spim: spim,
-            userID: localUserUID,
-            excludingOrigins: excludingOrigins
-        )
-        let (rinfo, data) = try await endProvisioning(session: session, cpim: cpim)
-        return ProvisioningRecord(
-            routingInfo: rinfo,
-            provisioningInfo: data,
-            origin: session.provisioningOrigin
-        )
+        // A transient failure finishing provisioning restarts the
+        // whole exchange with a fresh session/CPIM (bounded),
+        // rather than replaying the single-use finish POST.
+        var attempt = 0
+        while true {
+            do {
+                let resp: StartProvisioningResponse = try await sendRequest(
+                    endpoint: .lookup(\.midStartProvisioning),
+                    request: StartProvisioningRequest()
+                )
+                guard let spim = Data(base64Encoded: resp.spim) else {
+                    throw ADIError.badStartResponse
+                }
+                let (session, cpim) = try await rawProvider.startProvisioning(
+                    spim: spim,
+                    userID: localUserUID,
+                    excludingOrigins: excludingOrigins
+                )
+                let (rinfo, data) = try await endProvisioning(
+                    session: session, cpim: cpim
+                )
+                return ProvisioningRecord(
+                    routingInfo: rinfo,
+                    provisioningInfo: data,
+                    origin: session.provisioningOrigin
+                )
+            } catch let failure as TransientFinishFailure where attempt < 2 {
+                attempt += 1
+                _ = failure
+                try await Task.sleep(
+                    for: .seconds(GrandSlamRetry.waitSeconds(attempt: attempt))
+                )
+            } catch let failure as TransientFinishFailure {
+                throw failure.underlying
+            }
+        }
     }
 
     private func fetchAnisetteData(
