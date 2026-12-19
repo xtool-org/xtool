@@ -75,7 +75,7 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
     // Run `operation` against the current server; on failure move to
     // the next server and try again, once per server.
     private func withFallback<T>(
-        excludingOrigin: String? = nil,
+        excludingOrigins: Set<String> = [],
         _ operation: (URL) async throws -> T
     ) async throws -> (T, URL) {
         if let configurationError { throw configurationError }
@@ -89,7 +89,7 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
             let url = urls[index]
             // Skip a failed origin when alternatives exist; an
             // explicit single-server pin is always preserved.
-            if urls.count > 1, url.absoluteString == excludingOrigin {
+            if urls.count > 1, excludingOrigins.contains(url.absoluteString) {
                 continue
             }
             do {
@@ -142,25 +142,56 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         userID: UUID,
         excludingOrigin: String?
     ) async throws -> (RawADIProvisioningSession, Data) {
-        let (result, _) = try await withFallback(excludingOrigin: excludingOrigin) { baseURL in
-            var url = baseURL.appendingPathComponent("v3/provisioning_session")
-            var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
-            components.scheme = components.scheme == "http" ? "ws" : "wss"
-            url = components.url!
+        let (result, _) = try await withFallback(
+            excludingOrigins: excludingOrigin.map { [$0] } ?? []
+        ) { baseURL in
+            try await self.openSession(baseURL: baseURL, spim: spim, userID: userID)
+        }
+        return result
+    }
 
-            let task = try await client.makeWebSocket(url: url)
+    func startProvisioning(
+        spim: Data,
+        userID: UUID,
+        excludingOrigins: Set<String>
+    ) async throws -> (RawADIProvisioningSession, Data) {
+        let (result, _) = try await withFallback(excludingOrigins: excludingOrigins) { baseURL in
+            try await self.openSession(baseURL: baseURL, spim: spim, userID: userID)
+        }
+        return result
+    }
+
+    func hasAlternativeOrigin(afterFailing triedOrigins: Set<String>) -> Bool {
+        // A pin may replace an old record once; after it fails,
+        // no alternative remains.
+        urls.contains { !triedOrigins.contains($0.absoluteString) }
+    }
+
+    private func openSession(
+        baseURL: URL,
+        spim: Data,
+        userID: UUID
+    ) async throws -> (RawADIProvisioningSession, Data) {
+        var url = baseURL.appendingPathComponent("v3/provisioning_session")
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+        components.scheme = components.scheme == "http" ? "ws" : "wss"
+        let socketURL = components.url!
+        // Bound the WebSocket upgrade and handshake together so a
+        // stalled server cannot hold the provisioning gate and
+        // block fallback to a healthy one.
+        return try await OmnisetteProvisioningSession.withDeadline(seconds: 30) {
+            let task = try await self.client.makeWebSocket(url: socketURL)
             let connection = OmnisetteProvisioningSession(
                 task: task, provisioningOrigin: baseURL.absoluteString
             )
-            // Bound the handshake so a stalled server cannot hold
-            // the provisioning gate and block fallback to a
-            // healthy one.
-            let cpim = try await connection.withDeadline(seconds: 30) {
-                try await connection.startProvisioning(spim: spim, userID: userID)
+            do {
+                let cpim = try await connection.startProvisioning(spim: spim, userID: userID)
+                return (connection as RawADIProvisioningSession, cpim)
+            } catch {
+                connection.close()
+                throw error
             }
-            return (connection, cpim)
         }
-        return result
     }
 
     func requestOTP(
@@ -213,10 +244,10 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
                 throw OmnisetteError.provisioningOriginUnavailable(origin)
             }
             server = match
-        } else if let first = urls.first {
-            server = first
         } else {
-            throw URLError(.cannotConnectToHost)
+            // Never send provisioning data to a guessed recipient:
+            // without a recorded origin there is no safe server.
+            throw OmnisetteError.provisioningOriginUnavailable("unknown")
         }
         var request = HTTPRequest(url: server.appendingPathComponent("v3/get_headers"))
         request.method = .post
@@ -245,7 +276,7 @@ private final class OmnisetteProvisioningSession: RawADIProvisioningSession {
         close()
     }
 
-    private func close() {
+    func close() {
         task.close()
     }
 
@@ -283,6 +314,20 @@ private final class OmnisetteProvisioningSession: RawADIProvisioningSession {
         seconds: UInt64,
         _ operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
+        try await Self.withDeadline(seconds: seconds) {
+            do {
+                return try await operation()
+            } catch {
+                if !(error is CancellationError) { self.close() }
+                throw error
+            }
+        }
+    }
+
+    static func withDeadline<T: Sendable>(
+        seconds: UInt64,
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
         try await withThrowingTaskGroup(of: T.self) { group in
             group.addTask { try await operation() }
             group.addTask {
@@ -297,7 +342,6 @@ private final class OmnisetteProvisioningSession: RawADIProvisioningSession {
                 return result
             } catch {
                 group.cancelAll()
-                if !(error is CancellationError) { close() }
                 throw error
             }
         }

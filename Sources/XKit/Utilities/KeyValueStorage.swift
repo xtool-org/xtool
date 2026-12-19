@@ -102,7 +102,13 @@ public struct DirectoryStorage: KeyValueStorage {
             // best-effort: a failure here shouldn't prevent reading.
             try? Self.secure(base)
         }
-        return try? Data(contentsOf: url(for: key))
+        // Absent is nil; an existing but unreadable file throws,
+        // so callers can tell the two apart.
+        let fileURL = url(for: key)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return nil
+        }
+        return try Data(contentsOf: fileURL)
     }
 
     public func setData(_ data: Data?, forKey key: String) throws {

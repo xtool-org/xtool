@@ -39,6 +39,19 @@ public protocol RawADIProvider: Sendable {
         provisioningInfo: Data,
         origin: String?
     ) async throws -> (machineID: Data, otp: Data)
+
+    /// Multi-origin variant: exclude every failed origin, not
+    /// just the latest. Default bridges to the single-exclusion
+    /// method for existing conformers.
+    func startProvisioning(
+        spim: Data,
+        userID: UUID,
+        excludingOrigins: Set<String>
+    ) async throws -> (RawADIProvisioningSession, Data)
+
+    /// Whether another candidate can be tried after the given
+    /// origins have already failed in this round.
+    func hasAlternativeOrigin(afterFailing triedOrigins: Set<String>) -> Bool
 }
 
 extension RawADIProvider {
@@ -63,6 +76,22 @@ extension RawADIProvider {
             routingInfo: &routingInfo,
             provisioningInfo: provisioningInfo
         )
+    }
+
+    public func startProvisioning(
+        spim: Data,
+        userID: UUID,
+        excludingOrigins: Set<String>
+    ) async throws -> (RawADIProvisioningSession, Data) {
+        try await startProvisioning(
+            spim: spim,
+            userID: userID,
+            excludingOrigin: excludingOrigins.first
+        )
+    }
+
+    public func hasAlternativeOrigin(afterFailing triedOrigins: Set<String>) -> Bool {
+        true
     }
 }
 
@@ -127,33 +156,54 @@ extension RawADIProvisioningSession {
 /// instances so overlapping requests cannot interleave stored
 /// provisioning records.
 private final class ProvisioningGate: @unchecked Sendable {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
     private let state = LockIsolated(
-        (available: true, waiters: [CheckedContinuation<Void, Never>]())
+        (available: true, waiters: [Waiter]())
     )
 
-    func acquire() async {
-        await withCheckedContinuation { continuation in
-            let resumeNow = state.withValue { state in
-                if state.available {
-                    state.available = false
-                    return true
+    func acquire() async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let resumeNow = state.withValue { state in
+                    if state.available {
+                        state.available = false
+                        return true
+                    }
+                    state.waiters.append(Waiter(id: id, continuation: continuation))
+                    return false
                 }
-                state.waiters.append(continuation)
-                return false
+                if resumeNow { continuation.resume() }
             }
-            if resumeNow { continuation.resume() }
+        } onCancel: {
+            // Remove and fail the queued waiter so a cancelled
+            // fetch never enters the critical section later.
+            let waiter = state.withValue { state -> Waiter? in
+                guard let index = state.waiters.firstIndex(where: { $0.id == id })
+                else { return nil }
+                return state.waiters.remove(at: index)
+            }
+            waiter?.continuation.resume(throwing: CancellationError())
+        }
+        if Task.isCancelled {
+            release()
+            throw CancellationError()
         }
     }
 
     func release() {
-        let next = state.withValue { state -> CheckedContinuation<Void, Never>? in
+        let next = state.withValue { state -> Waiter? in
             if state.waiters.isEmpty {
                 state.available = true
                 return nil
             }
             return state.waiters.removeFirst()
         }
-        next?.resume()
+        next?.continuation.resume()
     }
 }
 
@@ -220,21 +270,28 @@ public struct ADIDataProvider: AnisetteDataProvider {
         var origin: String?
     }
 
-    private func loadRecord() -> ProvisioningRecord? {
+    private func loadRecord(migrating: Bool) -> ProvisioningRecord? {
         if let data = try? storage.data(forKey: Self.recordKey),
            let record = try? JSONDecoder().decode(ProvisioningRecord.self, from: data) {
             return record
         }
+        guard migrating else { return nil }
         // One-time migration from the separately-keyed V2 layout:
         // only a complete V2 record is adopted, and it is rewritten
         // as a single unit before the V2 keys are cleared.
         if let info = try? storage.data(forKey: Self.v2ProvisioningKey),
            let routingString = try? storage.string(forKey: Self.v2RoutingInfoKey),
            let routing = UInt64(routingString) {
+            // A throwing read means the origin exists but could
+            // not be read; do not migrate or delete V2 then, or
+            // the blob/origin binding would be lost. Absent
+            // (nil) is a genuinely originless record.
+            guard let origin = try? storage.string(forKey: Self.v2OriginKey)
+            else { return nil }
             let record = ProvisioningRecord(
                 provisioningInfo: info,
                 routingInfo: routing,
-                origin: try? storage.string(forKey: Self.v2OriginKey)
+                origin: origin
             )
             if (try? saveRecord(record)) != nil {
                 try? storage.setData(nil, forKey: Self.v2ProvisioningKey)
@@ -362,8 +419,18 @@ public struct ADIDataProvider: AnisetteDataProvider {
         return (rinfo, provisioningInfo)
     }
 
+    /// A failure in the final exchange with one candidate server,
+    /// tagged with that server's origin so the caller can fall
+    /// back to an alternative. Errors common to all candidates
+    /// (Apple endpoints, cancellation, configuration) are not
+    /// wrapped in this type.
+    private struct CandidateFailure: Error {
+        let origin: String?
+        let underlying: Error
+    }
+
     private func provision(
-        excludingOrigin: String? = nil
+        excludingOrigins: Set<String>
     ) async throws -> (routingInfo: UInt64, provisioningInfo: Data, origin: String?) {
         let resp: StartProvisioningResponse = try await sendRequest(
             endpoint: .lookup(\.midStartProvisioning),
@@ -371,10 +438,18 @@ public struct ADIDataProvider: AnisetteDataProvider {
         )
         guard let spim = Data(base64Encoded: resp.spim) else { throw ADIError.badStartResponse }
         let (session, cpim) = try await rawProvider.startProvisioning(
-            spim: spim, userID: localUserUID, excludingOrigin: excludingOrigin
+            spim: spim, userID: localUserUID, excludingOrigins: excludingOrigins
         )
-        let (rinfo, data) = try await endProvisioning(session: session, cpim: cpim)
-        return (rinfo, data, session.provisioningOrigin)
+        do {
+            let (rinfo, data) = try await endProvisioning(session: session, cpim: cpim)
+            return (rinfo, data, session.provisioningOrigin)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as OmnisetteADIProvider.OmnisetteError {
+            throw error
+        } catch {
+            throw CandidateFailure(origin: session.provisioningOrigin, underlying: error)
+        }
     }
 
     private func makeAnisetteData(
@@ -403,7 +478,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     public func resetProvisioning() async {
-        await Self.gate.acquire()
+        guard (try? await Self.gate.acquire()) != nil else { return }
         defer { Self.gate.release() }
         clearProvisioning()
     }
@@ -415,7 +490,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
     public var providerID: String? { Self.providerID }
 
     public func provisioningData() -> ProvisioningData? {
-        guard let record = loadRecord() else { return nil }
+        guard let record = loadRecord(migrating: false) else { return nil }
         return ProvisioningData(
             localUserUID: localUserUID,
             routingInfo: record.routingInfo,
@@ -424,26 +499,23 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     public func fetchAnisetteData() async throws -> AnisetteData {
-        await Self.gate.acquire()
+        try await Self.gate.acquire()
         defer { Self.gate.release() }
         return try await fetchAnisetteDataLocked()
     }
 
     private func fetchAnisetteDataLocked() async throws -> AnisetteData {
-        if let record = loadRecord(),
+        if let record = loadRecord(migrating: true),
            record.origin != nil || !rawProvider.tracksProvisioningOrigin {
             let requestTime = Date()
             var updatedRoutingInfo = record.routingInfo
+            let otpResult: (machineID: Data, otp: Data)
             do {
-                let otpResult = try await rawProvider.requestOTP(
+                otpResult = try await rawProvider.requestOTP(
                     userID: localUserUID,
                     routingInfo: &updatedRoutingInfo,
                     provisioningInfo: record.provisioningInfo,
                     origin: record.origin
-                )
-                return try await makeAnisetteData(
-                    machineID: otpResult.machineID, otp: otpResult.otp,
-                    routingInfo: updatedRoutingInfo, requestTime: requestTime
                 )
             } catch is CancellationError {
                 throw CancellationError()
@@ -458,23 +530,45 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 // proven itself with a successful OTP request.
                 return try await reprovision(excludingOrigin: record.origin)
             }
+            // Assembling the result is outside the OTP handler:
+            // its failures propagate instead of excluding an origin.
+            return try await makeAnisetteData(
+                machineID: otpResult.machineID, otp: otpResult.otp,
+                routingInfo: updatedRoutingInfo, requestTime: requestTime
+            )
         }
         return try await reprovision(excludingOrigin: nil)
     }
 
     private func reprovision(excludingOrigin: String?) async throws -> AnisetteData {
-        // Provisioning and the first OTP request form one bounded
-        // fallback loop: if a candidate's first OTP fails, try an
-        // unfailed alternative origin. A candidate is persisted
-        // only after its OTP succeeds, so the previous record
-        // remains the last-known-usable one throughout. An explicit
-        // single-server pin keeps returning the same origin, which
-        // ends the loop after one attempt.
-        var excluded = excludingOrigin
+        // Provisioning, the final exchange, and the first OTP
+        // request form one bounded fallback loop. Every failed
+        // origin stays excluded for the rest of the round. A
+        // candidate is persisted only after its OTP succeeds, so
+        // the previous record remains last-known-usable throughout.
+        var excluded: Set<String> = excludingOrigin.map { [$0] } ?? []
         var triedOrigins: Set<String> = []
         var lastError: Error?
         for _ in 0..<3 {
-            let (rinfo, data, origin) = try await provision(excludingOrigin: excluded)
+            // Stop before starting another exchange when no
+            // eligible replacement remains (e.g. a failed pin).
+            if !triedOrigins.isEmpty,
+               !rawProvider.hasAlternativeOrigin(afterFailing: triedOrigins) {
+                break
+            }
+            let candidate: (routingInfo: UInt64, provisioningInfo: Data, origin: String?)
+            do {
+                candidate = try await provision(excludingOrigins: excluded)
+            } catch let failure as CandidateFailure {
+                lastError = failure.underlying
+                if let origin = failure.origin {
+                    excluded.insert(origin)
+                    triedOrigins.insert(origin)
+                    continue
+                }
+                throw failure.underlying
+            }
+            let (rinfo, data, origin) = candidate
             if let origin {
                 if triedOrigins.contains(origin) {
                     throw lastError ?? ADIError.noResponse
@@ -483,33 +577,40 @@ public struct ADIDataProvider: AnisetteDataProvider {
             }
             var routingInfo = rinfo
             let requestTime = Date()
+            let otpResult: (machineID: Data, otp: Data)
             do {
-                let (mid, otp) = try await rawProvider.requestOTP(
+                otpResult = try await rawProvider.requestOTP(
                     userID: localUserUID,
                     routingInfo: &routingInfo,
                     provisioningInfo: data,
                     origin: origin
-                )
-                try saveRecord(ProvisioningRecord(
-                    provisioningInfo: data,
-                    routingInfo: rinfo,
-                    origin: origin
-                ))
-                return try await makeAnisetteData(
-                    machineID: mid, otp: otp,
-                    routingInfo: routingInfo, requestTime: requestTime
                 )
             } catch is CancellationError {
                 throw CancellationError()
             } catch let error as OmnisetteADIProvider.OmnisetteError {
                 if case .invalidServerOverride = error { throw error }
                 lastError = error
-                excluded = origin
+                if let origin { excluded.insert(origin) }
+                if origin == nil { break }
+                continue
             } catch {
                 lastError = error
-                excluded = origin
+                if let origin { excluded.insert(origin) }
+                if origin == nil { break }
+                continue
             }
-            if origin == nil { break }
+            // Saving and assembling are outside the OTP handler:
+            // their failures propagate with the real error instead
+            // of trying another origin.
+            try saveRecord(ProvisioningRecord(
+                provisioningInfo: data,
+                routingInfo: rinfo,
+                origin: origin
+            ))
+            return try await makeAnisetteData(
+                machineID: otpResult.machineID, otp: otpResult.otp,
+                routingInfo: routingInfo, requestTime: requestTime
+            )
         }
         throw lastError ?? ADIError.noResponse
     }
