@@ -20,10 +20,17 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
 
     enum OmnisetteError: Error, LocalizedError {
         case invalidServerOverride
+        case provisioningOriginUnavailable
 
         var errorDescription: String? {
-            "XTL_ANISETTE_URL is set but is not a valid HTTPS URL. "
-                + "Refusing to fall back to the public anisette servers."
+            switch self {
+            case .invalidServerOverride:
+                "XTL_ANISETTE_URL is set but is not a valid HTTPS URL. "
+                    + "Refusing to fall back to the public anisette servers."
+            case .provisioningOriginUnavailable:
+                "Provisioning data has no recorded origin server; "
+                    + "refusing to send it to a guessed server."
+            }
         }
     }
 
@@ -70,7 +77,23 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
 
     // Run `operation` against the current server; on failure move to
     // the next server and try again, once per server.
+    var tracksProvisioningOrigin: Bool { true }
+
+    /// Older binaries only ever used the first Mac server, so a
+    /// legacy record's origin is that server — but only while it
+    /// remains configured. Never derive it from a changed pin.
+    var legacyProvisioningOrigin: String? {
+        urls.contains { $0.absoluteString == Self.macServers[0] }
+            ? Self.macServers[0]
+            : nil
+    }
+
+    func hasAlternativeOrigin(afterFailing failed: Set<String>) -> Bool {
+        urls.contains { !failed.contains($0.absoluteString) }
+    }
+
     private func withFallback<T>(
+        excludingOrigins: Set<String> = [],
         _ operation: (URL) async throws -> T
     ) async throws -> T {
         if let configurationError { throw configurationError }
@@ -81,6 +104,13 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         let startIndex = currentIndex.value
         for offset in 0..<urls.count {
             let index = (startIndex + offset) % urls.count
+            // Skip failed origins while an alternative remains. A
+            // single pinned server may still replace its own
+            // record once, so it is not skipped when it is alone.
+            if excludingOrigins.contains(urls[index].absoluteString),
+               hasAlternativeOrigin(afterFailing: excludingOrigins) {
+                continue
+            }
             do {
                 let result = try await operation(urls[index])
                 currentIndex.setValue(index)
@@ -121,13 +151,28 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         spim: Data,
         userID: UUID
     ) async throws -> (RawADIProvisioningSession, Data) {
-        try await withFallback { baseURL in
+        try await startProvisioning(
+            spim: spim,
+            userID: userID,
+            excludingOrigins: []
+        )
+    }
+
+    func startProvisioning(
+        spim: Data,
+        userID: UUID,
+        excludingOrigins: Set<String>
+    ) async throws -> (RawADIProvisioningSession, Data) {
+        try await withFallback(excludingOrigins: excludingOrigins) { baseURL in
             let url = baseURL.appendingPathComponent("v3/provisioning_session")
             var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
             components.scheme = components.scheme == "http" ? "ws" : "wss"
             let socketURL = components.url!
             let task = try await client.makeWebSocket(url: socketURL)
-            let connection = OmnisetteProvisioningSession(task: task)
+            let connection = OmnisetteProvisioningSession(
+                task: task,
+                provisioningOrigin: baseURL.absoluteString
+            )
             do {
                 let cpim = try await connection.startProvisioning(
                     spim: spim, userID: userID
@@ -145,6 +190,22 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         routingInfo: inout UInt64,
         provisioningInfo: Data
     ) async throws -> (machineID: Data, otp: Data) {
+        // No origin recorded: never guess a recipient for a blob.
+        throw OmnisetteError.provisioningOriginUnavailable
+    }
+
+    func requestOTP(
+        userID: UUID,
+        routingInfo: inout UInt64,
+        provisioningInfo: Data,
+        origin: String?
+    ) async throws -> (machineID: Data, otp: Data) {
+        if let configurationError { throw configurationError }
+        // The blob goes only to the server that created it, and
+        // only while that server is still configured.
+        guard let origin,
+              let url = urls.first(where: { $0.absoluteString == origin })
+        else { throw OmnisetteError.provisioningOriginUnavailable }
         struct Request: Encodable {
             let identifier: Data
             let adiPb: Data
@@ -166,17 +227,13 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
             identifier: userID.rawBytes,
             adiPb: provisioningInfo
         ))
-        // Decode inside the fallback closure so a server answering
-        // 200 with an invalid body also triggers fallback.
-        let decoded = try await withFallback { url in
-            var request = HTTPRequest(url: url.appendingPathComponent("v3/get_headers"))
-            request.method = .post
-            request.headerFields[.contentType] = "application/json"
-            let response = try await GrandSlamRetry.run(maxAttempts: 3) {
-                try await client.makeRequest(request, body: body).body
-            }
-            return try Self.decoder.decode(Response.self, from: response)
+        var request = HTTPRequest(url: url.appendingPathComponent("v3/get_headers"))
+        request.method = .post
+        request.headerFields[.contentType] = "application/json"
+        let response = try await GrandSlamRetry.run(maxAttempts: 3) {
+            try await client.makeRequest(request, body: body).body
         }
+        let decoded = try Self.decoder.decode(Response.self, from: response)
         if let rinfo = UInt64(decoded.rinfo) {
             routingInfo = rinfo
         }
@@ -186,9 +243,11 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
 
 private final class OmnisetteProvisioningSession: RawADIProvisioningSession {
     let task: WebSocketSession
+    let provisioningOrigin: String?
 
-    init(task: WebSocketSession) {
+    init(task: WebSocketSession, provisioningOrigin: String?) {
         self.task = task
+        self.provisioningOrigin = provisioningOrigin
     }
 
     deinit {
