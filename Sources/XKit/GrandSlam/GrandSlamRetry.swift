@@ -6,6 +6,16 @@ import Foundation
 /// request is safe for the idempotent lookup/init/provisioning calls
 /// this is used for.
 enum GrandSlamRetry {
+    static func isTransient(_ error: Error) -> Bool {
+        guard let error = error as? HTTPResponseError else { return false }
+        return [502, 503, 504].contains(error.status.code)
+    }
+
+    /// Backoff before retry number `attempt` (1-based).
+    static func waitSeconds(attempt: Int) -> Int {
+        min(attempt * 3, 15)
+    }
+
     static func run<T>(
         maxAttempts: Int = 10,
         _ operation: sending () async throws -> T
@@ -14,12 +24,10 @@ enum GrandSlamRetry {
         while true {
             do {
                 return try await operation()
-            } catch let error as HTTPResponseError
-                where [502, 503, 504].contains(error.status.code)
-                    && attempt < maxAttempts - 1 {
+            } catch let error where isTransient(error)
+                && attempt < maxAttempts - 1 {
                 attempt += 1
-                let wait = min(attempt * 3, 15)
-                try await Task.sleep(for: .seconds(wait))
+                try await Task.sleep(for: .seconds(waitSeconds(attempt: attempt)))
             }
         }
     }

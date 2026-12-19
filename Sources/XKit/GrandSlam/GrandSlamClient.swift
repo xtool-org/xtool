@@ -21,11 +21,32 @@ struct GrandSlamClient: Sendable {
     init() {}
 
     func send<R: GrandSlamRequest>(_ request: R) async throws -> R.Decoder.Value {
-        // Fresh anisette data is fetched for each attempt.
-        try await GrandSlamRetry.run(maxAttempts: 6) { try await sendOnce(request) }
+        // Retry only the GrandSlam request itself. Anisette fetching
+        // and endpoint lookup have their own retry/fallback budgets;
+        // wrapping them here would restart those budgets when they
+        // are exhausted. Fresh anisette data is still fetched for
+        // each actual attempt.
+        var attempt = 0
+        while true {
+            let prepared = try await prepare(request)
+            do {
+                return try await perform(prepared, request: request)
+            } catch let error where GrandSlamRetry.isTransient(error)
+                && attempt < 5 {
+                attempt += 1
+                try await Task.sleep(
+                    for: .seconds(GrandSlamRetry.waitSeconds(attempt: attempt))
+                )
+            }
+        }
     }
 
-    private func sendOnce<R: GrandSlamRequest>(_ request: R) async throws -> R.Decoder.Value {
+    private struct PreparedRequest {
+        let httpRequest: HTTPRequest
+        let body: Data?
+    }
+
+    private func prepare<R: GrandSlamRequest>(_ request: R) async throws -> PreparedRequest {
         let anisetteData = try await anisetteDataProvider.fetchAnisetteData()
         let url = try await lookupManager.fetchURL(forEndpoint: R.endpoint)
 
@@ -44,10 +65,18 @@ struct GrandSlamClient: Sendable {
             try JSONSerialization.data(withJSONObject: body)
         }
         request.configure(request: &httpRequest, anisetteData: anisetteData)
+        return PreparedRequest(httpRequest: httpRequest, body: body)
+    }
 
+    private func perform<R: GrandSlamRequest>(
+        _ prepared: PreparedRequest,
+        request: R
+    ) async throws -> R.Decoder.Value {
         // GrandSlam doesn't seem to like reused (keep-alive) connections so create a
         // new one for each request. cf https://github.com/rileytestut/AltSign/pull/52
-        let resp = try await httpClient.makeRequest(httpRequest, body: body, ephemeral: true)
+        let resp = try await httpClient.makeRequest(
+            prepared.httpRequest, body: prepared.body, ephemeral: true
+        )
         return try R.Decoder.decode(data: resp.body)
     }
 

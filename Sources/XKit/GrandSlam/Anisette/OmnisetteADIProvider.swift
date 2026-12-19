@@ -52,8 +52,12 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         _ operation: (URL) async throws -> T
     ) async throws -> T {
         var lastError: Error?
+        // Snapshot the starting index so concurrent calls updating
+        // currentIndex cannot change this call's server sequence
+        // mid-loop and skip a healthy server.
+        let startIndex = currentIndex.value
         for offset in 0..<urls.count {
-            let index = (currentIndex.value + offset) % urls.count
+            let index = (startIndex + offset) % urls.count
             let url = urls[index]
             do {
                 let result = try await operation(url)
@@ -71,14 +75,16 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
             let clientInfo: String
             let userAgent: String
         }
-        let body = try await withFallback { url in
-            try await GrandSlamRetry.run(maxAttempts: 3) {
+        // Decode inside the fallback closure so a server answering
+        // 200 with an invalid body also triggers fallback.
+        let clientInfo = try await withFallback { url in
+            let body = try await GrandSlamRetry.run(maxAttempts: 3) {
                 try await client.makeRequest(
                     HTTPRequest(url: url.appendingPathComponent("v3/client_info"))
                 ).body
             }
+            return try Self.decoder.decode(ClientInfo.self, from: body)
         }
-        let clientInfo = try Self.decoder.decode(ClientInfo.self, from: body)
         return ClientInfoWithUserAgent(
             clientInfo: clientInfo.clientInfo,
             akdUserAgent: clientInfo.userAgent,
@@ -125,15 +131,15 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
             identifier: userID.rawBytes,
             adiPb: provisioningInfo
         ))
-        let response = try await withFallback { url in
+        let decoded = try await withFallback { url in
             var request = HTTPRequest(url: url.appendingPathComponent("v3/get_headers"))
             request.method = .post
             request.headerFields[.contentType] = "application/json"
-            return try await GrandSlamRetry.run(maxAttempts: 3) {
+            let response = try await GrandSlamRetry.run(maxAttempts: 3) {
                 try await client.makeRequest(request, body: body).body
             }
+            return try Self.decoder.decode(Response.self, from: response)
         }
-        let decoded = try Self.decoder.decode(Response.self, from: response)
         if let rinfo = UInt64(decoded.rinfo) {
             routingInfo = rinfo
         }
