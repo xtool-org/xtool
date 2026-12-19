@@ -12,6 +12,21 @@ public protocol RawADIProvider: Sendable {
 
     func clientInfo() async throws -> ClientInfoWithUserAgent
 
+    // Original requirements, kept so existing conformers compile
+    // unchanged.
+    func startProvisioning(
+        spim: Data,
+        userID: UUID
+    ) async throws -> (RawADIProvisioningSession, Data)
+
+    func requestOTP(
+        userID: UUID,
+        routingInfo: inout UInt64,
+        provisioningInfo: Data
+    ) async throws -> (machineID: Data, otp: Data)
+
+    // Origin-aware variants. Default implementations bridge to the
+    // original methods; multi-server providers override these.
     func startProvisioning(
         spim: Data,
         userID: UUID,
@@ -28,6 +43,27 @@ public protocol RawADIProvider: Sendable {
 
 extension RawADIProvider {
     public var tracksProvisioningOrigin: Bool { false }
+
+    public func startProvisioning(
+        spim: Data,
+        userID: UUID,
+        excludingOrigin: String?
+    ) async throws -> (RawADIProvisioningSession, Data) {
+        try await startProvisioning(spim: spim, userID: userID)
+    }
+
+    public func requestOTP(
+        userID: UUID,
+        routingInfo: inout UInt64,
+        provisioningInfo: Data,
+        origin: String?
+    ) async throws -> (machineID: Data, otp: Data) {
+        try await requestOTP(
+            userID: userID,
+            routingInfo: &routingInfo,
+            provisioningInfo: provisioningInfo
+        )
+    }
 }
 
 public struct ClientInfoWithUserAgent: Sendable {
@@ -38,21 +74,19 @@ public struct ClientInfoWithUserAgent: Sendable {
 private struct UnimplementedRawADIProvider: RawADIProvider {
     func startProvisioning(
         spim: Data,
-        userID: UUID,
-        excludingOrigin: String?
+        userID: UUID
     ) async throws -> (any RawADIProvisioningSession, Data) {
-        let closure: (Data, UUID, String?) async throws -> (any RawADIProvisioningSession, Data) = unimplemented()
-        return try await closure(spim, userID, excludingOrigin)
+        let closure: (Data, UUID) async throws -> (any RawADIProvisioningSession, Data) = unimplemented()
+        return try await closure(spim, userID)
     }
 
     func requestOTP(
         userID: UUID,
         routingInfo: inout UInt64,
-        provisioningInfo: Data,
-        origin: String?
+        provisioningInfo: Data
     ) async throws -> (machineID: Data, otp: Data) {
-        let closure: (UUID, inout UInt64, Data, String?) async throws -> (Data, Data) = unimplemented()
-        return try await closure(userID, &routingInfo, provisioningInfo, origin)
+        let closure: (UUID, inout UInt64, Data) async throws -> (Data, Data) = unimplemented()
+        return try await closure(userID, &routingInfo, provisioningInfo)
     }
 
     func clientInfo() async throws -> ClientInfoWithUserAgent {
@@ -169,14 +203,55 @@ public struct ADIDataProvider: AnisetteDataProvider {
 
     private static let localUserUIDKey = "XTLLocalUserUID"
     private static let providerIDKey = "XTLADIProviderID"
-    // V2 keys keep origin-paired records separate from the legacy
-    // store, so an older binary sharing this store provisions its
-    // own data instead of sending a V2 blob to its fixed server.
-    private static let provisioningKey = "XTLProvisioningInfoV2"
-    private static let routingInfoKey = "XTLRoutingInfoV2"
-    private static let provisioningOriginKey = "XTLProvisioningOriginV2"
-    private static let legacyProvisioningKey = "XTLProvisioningInfo"
-    private static let legacyRoutingInfoKey = "XTLRoutingInfo"
+    // The whole origin-paired record (blob, routing info, origin)
+    // is persisted as one value under one key, so an interrupted
+    // write can never pair a blob with another server's origin.
+    // It lives apart from the legacy keys, which are left untouched
+    // so an older binary sharing this store keeps its own usable
+    // record for rollback.
+    private static let recordKey = "XTLProvisioningRecordV3"
+    private static let v2ProvisioningKey = "XTLProvisioningInfoV2"
+    private static let v2RoutingInfoKey = "XTLRoutingInfoV2"
+    private static let v2OriginKey = "XTLProvisioningOriginV2"
+
+    private struct ProvisioningRecord: Codable {
+        var provisioningInfo: Data
+        var routingInfo: UInt64
+        var origin: String?
+    }
+
+    private func loadRecord() -> ProvisioningRecord? {
+        if let data = try? storage.data(forKey: Self.recordKey),
+           let record = try? JSONDecoder().decode(ProvisioningRecord.self, from: data) {
+            return record
+        }
+        // One-time migration from the separately-keyed V2 layout:
+        // only a complete V2 record is adopted, and it is rewritten
+        // as a single unit before the V2 keys are cleared.
+        if let info = try? storage.data(forKey: Self.v2ProvisioningKey),
+           let routingString = try? storage.string(forKey: Self.v2RoutingInfoKey),
+           let routing = UInt64(routingString) {
+            let record = ProvisioningRecord(
+                provisioningInfo: info,
+                routingInfo: routing,
+                origin: try? storage.string(forKey: Self.v2OriginKey)
+            )
+            if (try? saveRecord(record)) != nil {
+                try? storage.setData(nil, forKey: Self.v2ProvisioningKey)
+                try? storage.setString(nil, forKey: Self.v2RoutingInfoKey)
+                try? storage.setString(nil, forKey: Self.v2OriginKey)
+            }
+            return record
+        }
+        return nil
+    }
+
+    private func saveRecord(_ record: ProvisioningRecord) throws {
+        try storage.setData(
+            JSONEncoder().encode(record),
+            forKey: Self.recordKey
+        )
+    }
 
     private struct GSARequest<T: Encodable>: Encodable {
         let header: [String: String] = [:]
@@ -319,11 +394,12 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     private func clearProvisioning() {
-        try? storage.setData(nil, forKey: Self.provisioningKey)
-        try? storage.setString(nil, forKey: Self.routingInfoKey)
-        try? storage.setString(nil, forKey: Self.provisioningOriginKey)
-        try? storage.setData(nil, forKey: Self.legacyProvisioningKey)
-        try? storage.setString(nil, forKey: Self.legacyRoutingInfoKey)
+        // Only this format's record is cleared. The legacy record
+        // belongs to older binaries and is never deleted here.
+        try? storage.setData(nil, forKey: Self.recordKey)
+        try? storage.setData(nil, forKey: Self.v2ProvisioningKey)
+        try? storage.setString(nil, forKey: Self.v2RoutingInfoKey)
+        try? storage.setString(nil, forKey: Self.v2OriginKey)
     }
 
     public func resetProvisioning() async {
@@ -339,14 +415,11 @@ public struct ADIDataProvider: AnisetteDataProvider {
     public var providerID: String? { Self.providerID }
 
     public func provisioningData() -> ProvisioningData? {
-        guard let provisioningInfo = try? storage.data(forKey: Self.provisioningKey),
-              let routingInfoString = try? storage.string(forKey: Self.routingInfoKey),
-              let routingInfo = UInt64(routingInfoString)
-        else { return nil }
+        guard let record = loadRecord() else { return nil }
         return ProvisioningData(
             localUserUID: localUserUID,
-            routingInfo: routingInfo,
-            adiPb: provisioningInfo
+            routingInfo: record.routingInfo,
+            adiPb: record.provisioningInfo
         )
     }
 
@@ -357,66 +430,88 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     private func fetchAnisetteDataLocked() async throws -> AnisetteData {
-        // Legacy records have no origin; never send them anywhere.
-        try? storage.setData(nil, forKey: Self.legacyProvisioningKey)
-        try? storage.setString(nil, forKey: Self.legacyRoutingInfoKey)
-
-        if let provisioningInfo = try storage.data(forKey: Self.provisioningKey),
-           let routingInfoString = try storage.string(forKey: Self.routingInfoKey),
-           let routingInfo = UInt64(routingInfoString) {
-            let origin = try storage.string(forKey: Self.provisioningOriginKey)
-            // Origin-tracking providers require a recorded origin;
-            // single-server providers keep the original behavior.
-            if origin != nil || !rawProvider.tracksProvisioningOrigin {
-                let requestTime = Date()
-                var updatedRoutingInfo = routingInfo
-                let otpResult: (machineID: Data, otp: Data)
-                do {
-                    otpResult = try await rawProvider.requestOTP(
-                        userID: localUserUID,
-                        routingInfo: &updatedRoutingInfo,
-                        provisioningInfo: provisioningInfo,
-                        origin: origin
-                    )
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch let error as OmnisetteADIProvider.OmnisetteError {
-                    // Configuration errors are not a reason to delete
-                    // the saved record; origin-unavailable falls
-                    // through to re-provisioning below.
-                    if case .invalidServerOverride = error { throw error }
-                    return try await reprovision(excludingOrigin: origin)
-                } catch {
-                    // Keep the saved record until a replacement is
-                    // ready; reprovision overwrites it on success.
-                    return try await reprovision(excludingOrigin: origin)
-                }
+        if let record = loadRecord(),
+           record.origin != nil || !rawProvider.tracksProvisioningOrigin {
+            let requestTime = Date()
+            var updatedRoutingInfo = record.routingInfo
+            do {
+                let otpResult = try await rawProvider.requestOTP(
+                    userID: localUserUID,
+                    routingInfo: &updatedRoutingInfo,
+                    provisioningInfo: record.provisioningInfo,
+                    origin: record.origin
+                )
                 return try await makeAnisetteData(
                     machineID: otpResult.machineID, otp: otpResult.otp,
                     routingInfo: updatedRoutingInfo, requestTime: requestTime
                 )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as OmnisetteADIProvider.OmnisetteError {
+                // Configuration errors are not a reason to replace
+                // the saved record; an unavailable origin falls
+                // through to re-provisioning below.
+                if case .invalidServerOverride = error { throw error }
+                return try await reprovision(excludingOrigin: record.origin)
+            } catch {
+                // The saved record stays until a replacement has
+                // proven itself with a successful OTP request.
+                return try await reprovision(excludingOrigin: record.origin)
             }
         }
         return try await reprovision(excludingOrigin: nil)
     }
 
     private func reprovision(excludingOrigin: String?) async throws -> AnisetteData {
-        let (rinfo, data, origin) = try await provision(excludingOrigin: excludingOrigin)
-        try storage.setData(data, forKey: Self.provisioningKey)
-        try storage.setString("\(rinfo)", forKey: Self.routingInfoKey)
-        try storage.setString(origin, forKey: Self.provisioningOriginKey)
-        var routingInfo = rinfo
-        let requestTime = Date()
-        let (mid, otp) = try await rawProvider.requestOTP(
-            userID: localUserUID,
-            routingInfo: &routingInfo,
-            provisioningInfo: data,
-            origin: origin
-        )
-        return try await makeAnisetteData(
-            machineID: mid, otp: otp,
-            routingInfo: routingInfo, requestTime: requestTime
-        )
+        // Provisioning and the first OTP request form one bounded
+        // fallback loop: if a candidate's first OTP fails, try an
+        // unfailed alternative origin. A candidate is persisted
+        // only after its OTP succeeds, so the previous record
+        // remains the last-known-usable one throughout. An explicit
+        // single-server pin keeps returning the same origin, which
+        // ends the loop after one attempt.
+        var excluded = excludingOrigin
+        var triedOrigins: Set<String> = []
+        var lastError: Error?
+        for _ in 0..<3 {
+            let (rinfo, data, origin) = try await provision(excludingOrigin: excluded)
+            if let origin {
+                if triedOrigins.contains(origin) {
+                    throw lastError ?? ADIError.noResponse
+                }
+                triedOrigins.insert(origin)
+            }
+            var routingInfo = rinfo
+            let requestTime = Date()
+            do {
+                let (mid, otp) = try await rawProvider.requestOTP(
+                    userID: localUserUID,
+                    routingInfo: &routingInfo,
+                    provisioningInfo: data,
+                    origin: origin
+                )
+                try saveRecord(ProvisioningRecord(
+                    provisioningInfo: data,
+                    routingInfo: rinfo,
+                    origin: origin
+                ))
+                return try await makeAnisetteData(
+                    machineID: mid, otp: otp,
+                    routingInfo: routingInfo, requestTime: requestTime
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as OmnisetteADIProvider.OmnisetteError {
+                if case .invalidServerOverride = error { throw error }
+                lastError = error
+                excluded = origin
+            } catch {
+                lastError = error
+                excluded = origin
+            }
+            if origin == nil { break }
+        }
+        throw lastError ?? ADIError.noResponse
     }
 
     public func deviceInfo() async throws -> DeviceInfo {

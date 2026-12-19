@@ -96,6 +96,10 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
                 let result = try await operation(url)
                 currentIndex.setValue(index)
                 return (result, url)
+            } catch is CancellationError {
+                // Cancellation is the caller's decision, not a
+                // server failure; never advance to the next server.
+                throw CancellationError()
             } catch {
                 lastError = error
             }
@@ -126,6 +130,15 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
 
     func startProvisioning(
         spim: Data,
+        userID: UUID
+    ) async throws -> (RawADIProvisioningSession, Data) {
+        try await startProvisioning(
+            spim: spim, userID: userID, excludingOrigin: nil
+        )
+    }
+
+    func startProvisioning(
+        spim: Data,
         userID: UUID,
         excludingOrigin: String?
     ) async throws -> (RawADIProvisioningSession, Data) {
@@ -139,10 +152,28 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
             let connection = OmnisetteProvisioningSession(
                 task: task, provisioningOrigin: baseURL.absoluteString
             )
-            let cpim = try await connection.startProvisioning(spim: spim, userID: userID)
+            // Bound the handshake so a stalled server cannot hold
+            // the provisioning gate and block fallback to a
+            // healthy one.
+            let cpim = try await connection.withDeadline(seconds: 30) {
+                try await connection.startProvisioning(spim: spim, userID: userID)
+            }
             return (connection, cpim)
         }
         return result
+    }
+
+    func requestOTP(
+        userID: UUID,
+        routingInfo: inout UInt64,
+        provisioningInfo: Data
+    ) async throws -> (machineID: Data, otp: Data) {
+        try await requestOTP(
+            userID: userID,
+            routingInfo: &routingInfo,
+            provisioningInfo: provisioningInfo,
+            origin: nil
+        )
     }
 
     func requestOTP(
@@ -246,7 +277,41 @@ private final class OmnisetteProvisioningSession: RawADIProvisioningSession {
         }
     }
 
+    /// Runs `operation` with a deadline; on expiry the socket is
+    /// closed so a pending receive cannot outlive the attempt.
+    func withDeadline<T: Sendable>(
+        seconds: UInt64,
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+                throw URLError(.timedOut)
+            }
+            do {
+                guard let result = try await group.next() else {
+                    throw URLError(.timedOut)
+                }
+                group.cancelAll()
+                return result
+            } catch {
+                group.cancelAll()
+                if !(error is CancellationError) { close() }
+                throw error
+            }
+        }
+    }
+
     func endProvisioning(routingInfo: UInt64, ptm: Data, tk: Data) async throws -> Data {
+        try await withDeadline(seconds: 30) {
+            try await self.endProvisioningExchange(
+                routingInfo: routingInfo, ptm: ptm, tk: tk
+            )
+        }
+    }
+
+    private func endProvisioningExchange(routingInfo: UInt64, ptm: Data, tk: Data) async throws -> Data {
         defer { close() }
         do {
             struct Response: Encodable {
