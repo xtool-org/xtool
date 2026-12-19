@@ -126,6 +126,14 @@ private final class WebSocketSessionWrapper: WebSocketSession {
         webSocket.onBinary { _, data in
             continuation.yield(.data(Data(data.readableBytesView)))
         }
+        // Peer closure must settle pending receives: without
+        // this, a server that closes mid-provisioning leaves
+        // the receive waiting until the deadline below, and
+        // issuer fallback cannot proceed promptly. Buffered
+        // messages are still delivered before the stream ends.
+        webSocket.onClose.whenComplete { _ in
+            continuation.finish()
+        }
     }
 
     deinit {
@@ -147,7 +155,26 @@ private final class WebSocketSessionWrapper: WebSocketSession {
     }
 
     func receive() async throws -> WebSocketMessage {
-        await stream.first(where: { _ in true }) ?? .data(Data())
+        // A closed connection surfaces as a transport error
+        // as soon as the stream ends; the deadline only
+        // bounds a connected-but-silent peer, and is not
+        // relied on to detect closure.
+        let stream = stream
+        return try await withThrowingTaskGroup(
+            of: WebSocketMessage.self
+        ) { group in
+            group.addTask {
+                guard let message = await stream.first(where: { _ in true })
+                else { throw URLError(.networkConnectionLost) }
+                return message
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(30))
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
     }
 }
 

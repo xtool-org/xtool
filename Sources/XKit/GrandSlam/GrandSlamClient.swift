@@ -32,7 +32,7 @@ struct GrandSlamClient: Sendable {
         // is in flight, the next preparation must abort rather
         // than adopt the post-reset epoch and recreate the
         // forgotten device on behalf of this older login.
-        let resetAuthority = anisetteDataProvider.resetAuthority
+        let resetAuthority = try anisetteDataProvider.resetAuthority
         var attempt = 0
         while true {
             let prepared = try await prepare(

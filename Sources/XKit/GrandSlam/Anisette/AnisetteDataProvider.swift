@@ -32,8 +32,10 @@ public protocol AnisetteDataProvider: Sendable {
     /// `fetchAnisetteData(boundToResetAuthority:)` binds every
     /// preparation of that operation — including retries — to
     /// the epoch it started in, so a reset during the operation
-    /// cannot be adopted by a later attempt.
-    var resetAuthority: String? { get }
+    /// cannot be adopted by a later attempt. Throws when the
+    /// epoch cannot be read: a failed read must not be turned
+    /// into a valid authority.
+    var resetAuthority: String? { get throws }
     func fetchAnisetteData(
         boundToResetAuthority authority: String?
     ) async throws -> AnisetteData

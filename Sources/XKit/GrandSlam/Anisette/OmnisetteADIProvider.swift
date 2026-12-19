@@ -135,6 +135,11 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
                 // server failure; never advance to the next server.
                 throw CancellationError()
             } catch {
+                // A caller stop that landed during this attempt
+                // — reset, or a failed epoch read in the
+                // session's disclosure check — must not advance
+                // failover to the next issuer either.
+                try beforeAttempt()
                 lastError = error
             }
         }
@@ -233,6 +238,22 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         provisioningInfo: Data,
         origin: String?
     ) async throws -> (machineID: Data, otp: Data) {
+        try await requestOTP(
+            userID: userID,
+            routingInfo: &routingInfo,
+            provisioningInfo: provisioningInfo,
+            origin: origin,
+            beforeAttempt: {}
+        )
+    }
+
+    func requestOTP(
+        userID: UUID,
+        routingInfo: inout UInt64,
+        provisioningInfo: Data,
+        origin: String?,
+        beforeAttempt: @escaping @Sendable () throws -> Void
+    ) async throws -> (machineID: Data, otp: Data) {
         if let configurationError { throw configurationError }
         // The blob goes only to the server that created it, and
         // only while that server is still configured.
@@ -266,7 +287,10 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         // The blob is bound to its creating origin: a redirect
         // must not resend it to a different authority.
         let (httpResponse, response) = try await GrandSlamRetry.run(maxAttempts: 3) {
-            try await client.makeRequest(
+            // Before every attempt, including retries: the
+            // blob must not be resent after a reset.
+            try beforeAttempt()
+            return try await client.makeRequest(
                 request, body: body, restrictRedirectsToOrigin: true
             )
         }

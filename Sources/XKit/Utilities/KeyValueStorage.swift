@@ -425,9 +425,18 @@ public struct KeychainStorage: KeyValueStorage {
     }
 
     public func withExclusiveAccess<T>(_ body: () throws -> T) throws -> T {
-        Self.lock.lock()
-        defer { Self.lock.unlock() }
-        return try fileLock.withExclusive(body)
+        // File lock before the process lock, matching the
+        // async wrappers, where the file lock is taken first
+        // and the process lock only briefly inside data/setData.
+        // The reverse order here could deadlock against an
+        // async fetch holding the file lock while waiting for
+        // the process lock this wrapper held while waiting
+        // for the file lock.
+        try fileLock.withExclusive {
+            Self.lock.lock()
+            defer { Self.lock.unlock() }
+            return try body()
+        }
     }
 
     public func withExclusiveAccessAsync<T>(
@@ -441,9 +450,12 @@ public struct KeychainStorage: KeyValueStorage {
     }
 
     public func withSharedAccess<T>(_ body: () throws -> T) throws -> T {
-        Self.lock.lock()
-        defer { Self.lock.unlock() }
-        return try fileLock.withShared(body)
+        // File lock before the process lock, as above.
+        try fileLock.withShared {
+            Self.lock.lock()
+            defer { Self.lock.unlock() }
+            return try body()
+        }
     }
 
     public func withSharedAccessAsync<T>(
