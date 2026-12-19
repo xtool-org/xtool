@@ -46,6 +46,10 @@ struct GrandSlamAuthenticateOperation {
     private let decoder = PropertyListDecoder()
 
     let client: GrandSlamClient
+    /// Reset authority captured when the login began; the
+    /// re-authentication after 2FA reuses it rather than
+    /// recapturing whatever epoch is current then.
+    let resetAuthority: String?
     let username: String
     let password: String
     unowned let twoFactorDelegate: TwoFactorAuthDelegate
@@ -56,6 +60,7 @@ struct GrandSlamAuthenticateOperation {
     ) async throws -> GrandSlamLoginData {
         let operation = GrandSlamTwoFactorAuthenticateOperation(
             client: client,
+            resetAuthority: resetAuthority,
             mode: mode,
             loginData: loginData,
             delegate: twoFactorDelegate
@@ -72,7 +77,9 @@ struct GrandSlamAuthenticateOperation {
 
         let publicKey = srpClient.publicKey()
         let initRequest = GrandSlamAuthInitRequest(username: username, publicKey: publicKey)
-        let initResponse = try await client.send(initRequest)
+        let initResponse = try await client.send(
+            initRequest, resetAuthority: resetAuthority
+        )
 
         srpClient.add(string: "|")
         srpClient.add(string: initResponse.selectedProtocol.rawValue)
@@ -89,7 +96,9 @@ struct GrandSlamAuthenticateOperation {
         let completeRequest = GrandSlamAuthCompleteRequest(
             username: username, cookie: initResponse.cookie, m1Data: m1Data
         )
-        let completeResponse = try await client.send(completeRequest)
+        let completeResponse = try await client.send(
+            completeRequest, resetAuthority: resetAuthority
+        )
 
         srpClient.add(string: "|")
         srpClient.add(data: completeResponse.encryptedResponse)

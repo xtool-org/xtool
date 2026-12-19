@@ -3,6 +3,15 @@ import Crypto
 import ConcurrencyExtras
 import Dependencies
 
+/// The reset epoch could not be read during a disclosure
+/// check. Distinct from a server/candidate failure: it must
+/// propagate to the caller unwrapped and must never advance
+/// issuer failover or authorize replacement provisioning,
+/// because whether the device was forgotten is unknown.
+struct ResetAuthorityUnavailableError: Error {
+    let underlying: Error
+}
+
 public protocol RawADIProvider: Sendable {
     func clientInfo() async throws -> ClientInfoWithUserAgent
 
@@ -239,6 +248,24 @@ public struct ADIDataProvider: AnisetteDataProvider {
     // Bumped on reset so an in-flight fetch in another process
     // cannot recreate provisioning after the device was forgotten.
     private static let generationKey = "XTLProvisioningGeneration"
+    // Digests of the blobs a reset is forgetting, written
+    // before the epoch advances and removed only after the
+    // reset's deletions land. A legacy pair carries no epoch
+    // of its own, so without this record an interrupted
+    // reset — epoch advanced, legacy keys not yet deleted —
+    // is indistinguishable from a pair an older binary wrote
+    // after a downgrade, and adopting it would undo the
+    // recorded reset. The tombstone binds ownership to the
+    // reset ordering: a pair whose blob it names is never
+    // adopted, while a different blob written later (after
+    // a downgrade) still is.
+    private static let resetTombstoneKey = "XTLProvisioningResetTombstone"
+    // Recoverable copy of a complete legacy pair, written
+    // before a publish stages its marker over the routing
+    // key, so a publish interrupted before the V3 record
+    // lands does not destroy the only record. Cleared when
+    // the publish completes; reset deletes it too.
+    private static let legacyBackupKey = "XTLProvisioningLegacyBackup"
 
     private struct ProvisioningRecord: Codable {
         var routingInfo: UInt64
@@ -264,6 +291,16 @@ public struct ADIDataProvider: AnisetteDataProvider {
         /// records published before staging markers existed,
         /// where that inference is not available.
         var stagedPublish: Bool?
+    }
+
+    /// A legacy pair preserved across a staged publish,
+    /// stamped with the epoch the publish began in so a
+    /// reset since then — which advances the epoch before
+    /// deleting anything — invalidates it.
+    private struct LegacyBackup: Codable {
+        var routingInfo: UInt64
+        var provisioningInfo: Data
+        var generation: String
     }
 
     /// Another fetch committed a record while this one was
@@ -314,10 +351,13 @@ public struct ADIDataProvider: AnisetteDataProvider {
     /// a numeric routing value, not this sentinel. A V3 record is
     /// only valid while the legacy store still agrees with it, so
     /// forgetting the device on either version forgets it on both.
-    private static func legacySentinel(for record: ProvisioningRecord) -> String {
-        let digest = SHA256.hash(data: record.provisioningInfo)
+    private static func digest(of data: Data) -> String {
+        SHA256.hash(data: data)
             .map { String(format: "%02x", $0) }.joined()
-        return "v3:" + digest
+    }
+
+    private static func legacySentinel(for record: ProvisioningRecord) -> String {
+        "v3:" + digest(of: record.provisioningInfo)
     }
 
     /// Staging marker written to the routing key before a
@@ -332,9 +372,23 @@ public struct ADIDataProvider: AnisetteDataProvider {
     /// alone: that is also the state a completed reset
     /// leaves behind.
     private static func stagingMarker(for record: ProvisioningRecord) -> String {
-        let digest = SHA256.hash(data: record.provisioningInfo)
-            .map { String(format: "%02x", $0) }.joined()
-        return "v3-staging:" + digest
+        "v3-staging:" + digest(of: record.provisioningInfo)
+    }
+
+    /// Blob digests named by the reset tombstone, or nil
+    /// when a tombstone is present but unreadable as
+    /// digests — corrupt reset evidence fails closed
+    /// rather than being treated as no reset.
+    private func resetTombstoneDigests() throws -> Set<String>? {
+        guard let raw = try storage.string(
+            forKey: Self.resetTombstoneKey
+        ) else { return [] }
+        if raw.isEmpty { return [] }
+        let digests = raw.split(separator: ",").map(String.init)
+        guard digests.allSatisfy({
+            $0.count == 64 && $0.allSatisfy { $0.isHexDigit }
+        }) else { return nil }
+        return Set(digests)
     }
 
     private struct GSARequest<T: Encodable>: Encodable {
@@ -462,12 +516,16 @@ public struct ADIDataProvider: AnisetteDataProvider {
             provisioningInfo = try await session.endProvisioning(
                 routingInfo: rinfo, ptm: ptm, tk: tk
             )
+        } catch let error as ResetAuthorityUnavailableError {
+            // The session's disclosure check could not read
+            // the epoch: propagate unwrapped, never as a
+            // candidate failure that would advance failover.
+            throw error
         } catch let error where Self.isCancellation(error) {
             throw CancellationError()
         } catch {
-            // A reset, or a failed epoch read in the session's
-            // disclosure check, is not a candidate failure and
-            // must not advance failover.
+            // A reset during the exchange is not a candidate
+            // failure and must not advance failover.
             try guardGenerationUnchanged(startGeneration)
             // Only failures of the anisette finish exchange itself
             // may advance to another candidate server. Apple-side
@@ -512,8 +570,10 @@ public struct ADIDataProvider: AnisetteDataProvider {
                         // a reset during one issuer's exchange
                         // stops failover before the next issuer
                         // receives the device identifier and SPIM.
-                        guard try Self.generation(in: storage) == startGeneration
-                        else { throw CancellationError() }
+                        try Self.checkGeneration(
+                            in: storage,
+                            unchangedFrom: startGeneration
+                        )
                     }
                 )
                 try guardGenerationUnchanged(startGeneration)
@@ -557,16 +617,23 @@ public struct ADIDataProvider: AnisetteDataProvider {
                     // including provider retries, so the blob
                     // is not resent after the device was
                     // forgotten.
-                    guard try Self.generation(in: storage) == startGeneration
-                    else { throw CancellationError() }
+                    try Self.checkGeneration(
+                        in: storage,
+                        unchangedFrom: startGeneration
+                    )
                 }
             )
+        } catch let error as ResetAuthorityUnavailableError {
+            // The attempt check could not read the epoch:
+            // propagate unwrapped, never as an OTP failure
+            // that would authorize fresh provisioning.
+            throw error
         } catch let error where Self.isCancellation(error) {
             throw CancellationError()
         } catch {
-            // A reset, or a failed epoch read in the attempt
-            // check, is not an OTP failure at the origin and
-            // must not authorize fresh provisioning elsewhere.
+            // A reset during the attempt is not an OTP
+            // failure at the origin and must not authorize
+            // fresh provisioning elsewhere.
             try guardGenerationUnchanged(startGeneration)
             throw CandidateFailure(origin: record.origin, underlying: error)
         }
@@ -593,6 +660,29 @@ public struct ADIDataProvider: AnisetteDataProvider {
         try storage.string(forKey: generationKey) ?? "0"
     }
 
+    /// Disclosure check run inside provider callbacks,
+    /// immediately before provisioning material is sent. A
+    /// failed epoch read is wrapped distinctly so no layer
+    /// between the callback and the caller can mistake it
+    /// for a candidate-server failure and advance failover
+    /// or authorize replacement provisioning while whether
+    /// the device was forgotten is unknown. A changed epoch
+    /// is cancellation, as before.
+    private static func checkGeneration(
+        in storage: KeyValueStorage,
+        unchangedFrom startGeneration: String
+    ) throws {
+        let current: String
+        do {
+            current = try generation(in: storage)
+        } catch {
+            throw ResetAuthorityUnavailableError(underlying: error)
+        }
+        guard current == startGeneration else {
+            throw CancellationError()
+        }
+    }
+
     /// A reset since `startGeneration` means the user forgot
     /// this device: abort instead of advancing to another
     /// issuer or recreating provisioning material.
@@ -603,11 +693,20 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     private func loadRecord() throws -> ProvisioningRecord? {
+        // Reset evidence first: corrupt tombstone data
+        // fails closed, and a legacy blob a reset named is
+        // never adopted, however complete its pair looks —
+        // that is exactly the state an interrupted reset
+        // leaves behind. A different blob written after a
+        // downgrade is not named and remains adoptable.
+        guard let tombstoneDigests = try resetTombstoneDigests()
+        else { return nil }
         let legacyInfo = try storage.data(forKey: Self.provisioningKey)
         let legacyRouting = try storage.string(forKey: Self.routingInfoKey)
         let legacyPair: ProvisioningRecord? = {
             guard let legacyInfo, let legacyRouting,
-                  let routingInfo = UInt64(legacyRouting)
+                  let routingInfo = UInt64(legacyRouting),
+                  !tombstoneDigests.contains(Self.digest(of: legacyInfo))
             else { return nil }
             return ProvisioningRecord(
                 routingInfo: routingInfo,
@@ -616,11 +715,57 @@ public struct ADIDataProvider: AnisetteDataProvider {
             )
         }()
 
+        // A publish interrupted after staging its marker
+        // over the routing key but before the V3 record
+        // landed leaves the previous legacy pair recoverable
+        // only from its preserved copy. Restore it only on
+        // reset-aware evidence: the marker still in place
+        // (a reset deletes routing, so this is an
+        // interrupted publish, not a forgotten device), the
+        // copy stamped with the current epoch (a reset since
+        // the publish began advances the epoch and
+        // invalidates it) and its blob not named by a reset
+        // tombstone. The copy carries the blob itself, so
+        // recovery does not depend on the legacy blob key
+        // still holding it.
+        func recoveredLegacyBackup() throws -> ProvisioningRecord? {
+            guard let legacyRouting,
+                  legacyRouting.hasPrefix("v3-staging:"),
+                  let data = try storage.data(
+                      forKey: Self.legacyBackupKey
+                  ),
+                  let backup = try? JSONDecoder().decode(
+                      LegacyBackup.self, from: data
+                  ),
+                  backup.generation == (try generation()),
+                  !tombstoneDigests.contains(
+                      Self.digest(of: backup.provisioningInfo)
+                  )
+            else { return nil }
+            return adoptableLegacy(ProvisioningRecord(
+                routingInfo: backup.routingInfo,
+                provisioningInfo: backup.provisioningInfo,
+                origin: rawProvider.legacyProvisioningOrigin
+            ))
+        }
+
         if let data = try storage.data(forKey: Self.recordKey),
            // A corrupt record must not brick login forever: treat
            // it as absent and fall through to the legacy pair or
            // fresh provisioning. Storage read errors still throw.
            let record = try? JSONDecoder().decode(ProvisioningRecord.self, from: data) {
+            // A record a reset named was forgotten even if
+            // it carries no epoch stamp (written before
+            // stamping existed) and the reset stopped before
+            // deleting it. A differing legacy pair not named
+            // by the tombstone may still be downgrade state
+            // written after that reset.
+            if tombstoneDigests.contains(
+                Self.digest(of: record.provisioningInfo)
+            ) {
+                return try adoptableLegacy(legacyPair)
+                    ?? recoveredLegacyBackup()
+            }
             // A record from an older reset epoch was forgotten,
             // even if that reset stopped before deleting it,
             // and the epoch bump invalidates a legacy blob
@@ -640,8 +785,9 @@ public struct ADIDataProvider: AnisetteDataProvider {
                stamped != (try generation()) {
                 guard record.stagedPublish == true,
                       legacyInfo != record.provisioningInfo
-                else { return nil }
-                return adoptableLegacy(legacyPair)
+                else { return try recoveredLegacyBackup() }
+                return try adoptableLegacy(legacyPair)
+                    ?? recoveredLegacyBackup()
             }
             // A staging marker naming this record proves a
             // publish of it was interrupted after the marker
@@ -693,7 +839,8 @@ public struct ADIDataProvider: AnisetteDataProvider {
                    record.stagedPublish != true {
                     return record
                 }
-                return adoptableLegacy(legacyPair)
+                return try adoptableLegacy(legacyPair)
+                    ?? recoveredLegacyBackup()
             }
             // Nondefault record: valid while its sentinel is
             // untouched, or while a handoff interrupted before
@@ -721,10 +868,19 @@ public struct ADIDataProvider: AnisetteDataProvider {
                             // state, and the marker's presence
                             // proves no older reset completed.
                             || legacyRouting.hasPrefix("v3-staging:")))
-            else { return nil }
+            else {
+                // A legacy blob beside a nondefault record
+                // with a staging marker in routing is a
+                // publish interrupted before its V3 record
+                // landed; the pair that was authoritative
+                // before it is recoverable from its preserved
+                // copy.
+                return try recoveredLegacyBackup()
+            }
             return record
         }
-        return adoptableLegacy(legacyPair)
+        return try adoptableLegacy(legacyPair)
+            ?? recoveredLegacyBackup()
     }
 
     private func adoptableLegacy(
@@ -770,19 +926,51 @@ public struct ADIDataProvider: AnisetteDataProvider {
             (Self.recordKey, try storage.data(forKey: Self.recordKey)),
             (Self.provisioningKey, try storage.data(forKey: Self.provisioningKey)),
             (Self.routingInfoKey, try storage.data(forKey: Self.routingInfoKey)),
+            (Self.legacyBackupKey, try storage.data(forKey: Self.legacyBackupKey)),
         ]
+        // Preserve a recoverable copy of a complete legacy
+        // pair before the staging marker overwrites its
+        // routing: when that pair is the only record, a
+        // publish interrupted before the V3 record lands
+        // would otherwise destroy it. Encoded before
+        // mutating anything, like the record itself.
+        let legacyBackup: Data? = try {
+            guard let blob = previous[1].value,
+                  let routing = previous[2].value,
+                  let routingInfo = UInt64(
+                      String(decoding: routing, as: UTF8.self)
+                  ),
+                  let generation = record.generation
+            else { return nil }
+            return try JSONEncoder().encode(LegacyBackup(
+                routingInfo: routingInfo,
+                provisioningInfo: blob,
+                generation: generation
+            ))
+        }()
         // Values this save writes, per key, so restoration only
         // undoes our own writes and never clobbers a newer state
         // another process committed meanwhile.
         let marker = Self.stagingMarker(for: record)
-        let written: [String: Set<Data?>] = [
+        var written: [String: Set<Data?>] = [
             Self.recordKey: [encoded],
             Self.provisioningKey: [
                 isMirrored ? record.provisioningInfo : nil
             ],
             Self.routingInfoKey: [Data(marker.utf8), Data(routingValue.utf8)],
+            // The preserved copy, and its removal once the
+            // publish completes.
+            Self.legacyBackupKey: [nil],
         ]
+        if let legacyBackup {
+            written[Self.legacyBackupKey]?.insert(legacyBackup)
+        }
         do {
+            if let legacyBackup {
+                try storage.setData(
+                    legacyBackup, forKey: Self.legacyBackupKey
+                )
+            }
             // Stage the publish in the routing key first: the
             // nonnumeric marker invalidates the old routing —
             // no reader can pair a new blob with old numeric
@@ -817,8 +1005,13 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 try removeIfPresent(Self.provisioningKey)
             }
             try storage.setString(routingValue, forKey: Self.routingInfoKey)
+            // The V3 record is recoverable now; the preserved
+            // legacy copy must not outlive the publish.
+            try removeIfPresent(Self.legacyBackupKey)
         } catch {
-            restorePrevious(previous, writtenByThisSave: written)
+            restorePrevious(
+                previous, writtenByThisSave: written, marker: marker
+            )
             throw error
         }
     }
@@ -833,7 +1026,8 @@ public struct ADIDataProvider: AnisetteDataProvider {
     /// new record, or nothing (forced re-provision).
     private func restorePrevious(
         _ previous: [(key: String, value: Data?)],
-        writtenByThisSave written: [String: Set<Data?>]
+        writtenByThisSave written: [String: Set<Data?>],
+        marker: String
     ) {
         // Record first, in the order `previous` is built. If
         // the record cannot be put back — its restore failed,
@@ -843,6 +1037,19 @@ public struct ADIDataProvider: AnisetteDataProvider {
         // recoverable, while restoring the old pair beside it
         // would leave a state indistinguishable from legacy
         // state written after a downgrade.
+        //
+        // Numeric routing is restored only after the blob it
+        // belongs with is confirmed in place — already there,
+        // or restored successfully. Restoring it beside a
+        // blob that could not be put back would leave a
+        // complete-looking mixed pair loadRecord could adopt;
+        // leaving (or returning) routing to the nonnumeric
+        // marker keeps the state incomplete instead. The
+        // preserved legacy copy is likewise kept while
+        // routing was not restored, since it is then the
+        // only recovery path for the previous pair.
+        var blobConfirmed = false
+        var routingRestored = false
         for (key, value) in previous {
             guard let ours = written[key] else { continue }
             // Read without try?: a key this save deleted reads
@@ -856,15 +1063,37 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 if key == Self.recordKey { return }
                 continue
             }
-            if current == value { continue }
+            if current == value {
+                if key == Self.provisioningKey { blobConfirmed = true }
+                if key == Self.routingInfoKey { routingRestored = true }
+                continue
+            }
             guard ours.contains(current) else {
                 // A value this save did not write: another
                 // process committed meanwhile and wins whole.
                 if key == Self.recordKey { return }
                 continue
             }
+            if key == Self.routingInfoKey, let value,
+               UInt64(String(decoding: value, as: UTF8.self)) != nil,
+               !blobConfirmed {
+                // Do not pair restored numeric routing with
+                // an unconfirmed blob. If this save already
+                // wrote its numeric routing, return the key
+                // to the nonnumeric marker instead.
+                if let current,
+                   UInt64(String(decoding: current, as: UTF8.self)) != nil {
+                    try? storage.setString(marker, forKey: key)
+                }
+                continue
+            }
+            if key == Self.legacyBackupKey, !routingRestored {
+                continue
+            }
             do {
                 try storage.setData(value, forKey: key)
+                if key == Self.provisioningKey { blobConfirmed = true }
+                if key == Self.routingInfoKey { routingRestored = true }
             } catch {
                 if key == Self.recordKey { return }
             }
@@ -880,13 +1109,26 @@ public struct ADIDataProvider: AnisetteDataProvider {
         var record: Data?
         var blob: Data?
         var routing: Data?
+        // A reset that has written its tombstone but not yet
+        // advanced the epoch, or a competing publish that
+        // preserved a legacy copy, has moved the state this
+        // fetch based its decisions on even when the record
+        // keys above have not moved yet.
+        var resetTombstone: Data?
+        var legacyBackup: Data?
     }
 
     private func storedState() throws -> StoredState {
         StoredState(
             record: try storage.data(forKey: Self.recordKey),
             blob: try storage.data(forKey: Self.provisioningKey),
-            routing: try storage.data(forKey: Self.routingInfoKey)
+            routing: try storage.data(forKey: Self.routingInfoKey),
+            resetTombstone: try storage.data(
+                forKey: Self.resetTombstoneKey
+            ),
+            legacyBackup: try storage.data(
+                forKey: Self.legacyBackupKey
+            )
         )
     }
 
@@ -960,30 +1202,89 @@ public struct ADIDataProvider: AnisetteDataProvider {
         }
     }
 
+    public func preflightProvisioningMutation() throws {
+        // Acquiring the exclusive access a mutation needs —
+        // on macOS, the filesystem lock beside the Keychain
+        // items — proves the prerequisite without changing
+        // any provisioning state.
+        try storage.withExclusiveAccess {}
+    }
+
     public func resetProvisioning() throws {
         try Self.stateLock.withValue { _ in
           try storage.withExclusiveAccess {
+            // Record what is being forgotten before anything
+            // is deleted or the epoch moves: digests of every
+            // blob currently stored — legacy pair, V3 record
+            // and preserved legacy copy. If this write or the
+            // epoch advance below fails, the reset has not
+            // been recorded, so abort before deleting
+            // anything rather than leaving a state an
+            // in-flight older operation could still adopt or
+            // republish into; the caller can retry.
+            var digests: Set<String> = []
+            if let blob = try storage.data(
+                forKey: Self.provisioningKey
+            ) {
+                digests.insert(Self.digest(of: blob))
+            }
+            if let data = try storage.data(forKey: Self.recordKey),
+               let record = try? JSONDecoder().decode(
+                   ProvisioningRecord.self, from: data
+               ) {
+                digests.insert(Self.digest(of: record.provisioningInfo))
+            }
+            if let data = try storage.data(
+                   forKey: Self.legacyBackupKey
+               ),
+               let backup = try? JSONDecoder().decode(
+                   LegacyBackup.self, from: data
+               ) {
+                digests.insert(Self.digest(of: backup.provisioningInfo))
+            }
+            try storage.setString(
+                digests.sorted().joined(separator: ","),
+                forKey: Self.resetTombstoneKey
+            )
+            // Advance the epoch next: an in-flight fetch in
+            // another process then either sees the advance
+            // before saving, or saves before the deletions
+            // below remove its record. The successor is never
+            // a previously used authority: a corrupt or
+            // exhausted counter is replaced with a fresh
+            // random epoch instead of wrapping or restarting
+            // at a value older work may still hold.
+            let current = try generation()
+            let next: String
+            if let value = UInt64(current), value < UInt64.max {
+                next = "\(value + 1)"
+            } else {
+                next = UUID().uuidString
+            }
+            try storage.setString(next, forKey: Self.generationKey)
+
             var firstError: Error?
             func attempt(_ operation: () throws -> Void) {
                 do { try operation() } catch {
                     if firstError == nil { firstError = error }
                 }
             }
-            // Bump the generation first: an in-flight fetch in
-            // another process then either sees the bump before
-            // saving, or saves before the deletions below remove
-            // its record. Routing is deleted before the blob and
-            // the record last, so any single failed deletion
-            // still leaves no usable record behind. Every
-            // deletion is attempted and the first failure is
-            // reported instead of swallowed.
-            attempt {
-                let next = (UInt64(try generation()) ?? 0) &+ 1
-                try storage.setString("\(next)", forKey: Self.generationKey)
-            }
+            // Routing is deleted before the blob and the
+            // record, so any single failed deletion still
+            // leaves no usable record behind; the preserved
+            // legacy copy goes too, and the tombstone last,
+            // once nothing it names remains. Every deletion
+            // is attempted and the first failure is reported
+            // instead of swallowed. A tombstone left behind
+            // by a failed deletion names only forgotten
+            // blobs, so it cannot block a later record.
             attempt { try removeIfPresent(Self.routingInfoKey, string: true) }
             attempt { try removeIfPresent(Self.provisioningKey) }
             attempt { try removeIfPresent(Self.recordKey) }
+            attempt { try removeIfPresent(Self.legacyBackupKey) }
+            attempt {
+                try removeIfPresent(Self.resetTombstoneKey, string: true)
+            }
             if let firstError { throw firstError }
           }
         }
@@ -1083,6 +1384,17 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 }
             }
         }
+
+        // Replacement provisioning is necessary: surface a
+        // mutation prerequisite that cannot be met — e.g.
+        // the cross-process lock location not being writable
+        // — before any remote provisioning begins, instead
+        // of after it succeeds and only the local save
+        // fails. The cached-record path above needs no
+        // mutation and stays usable read-only. Cancellable
+        // acquisition, like the shared read.
+        try await storage.withExclusiveAccessAsync {}
+        try guardGenerationUnchanged(startGeneration)
 
         var lastError: Error?
         for attempt in 0..<3 {

@@ -12,6 +12,8 @@ import NIO
 import NIOHTTP1
 import NIOSSL
 import NIOFoundationCompat
+import NIOWebSocket
+import ConcurrencyExtras
 import WebSocketKit
 import OpenAPIRuntime
 import OpenAPIAsyncHTTPClient
@@ -65,21 +67,123 @@ private struct Client: HTTPClientProtocol {
     }
 
     func makeWebSocket(url: URL) async throws -> any WebSocketSession {
-        let (stream, continuation) = AsyncStream.makeStream(of: WebSocketSessionWrapper.self)
-        async let value = stream.first(where: { _ in true })
-        // must be after the `async let` so that we finish if connect throws
-        defer { continuation.finish() }
-        // we can't use the async overload because we need to immediately subscribe
-        // to onText/onBinary in the same EventLoop tick that the WebSocket is created.
-        // This is also why we create the SessionWrapper inside the closure.
-        let future = WebSocket.connect(to: url, on: client.eventLoopGroup) {
-            continuation.yield(WebSocketSessionWrapper(webSocket: $0))
+        // Own the channel instead of using WebSocketKit's
+        // connect: that waits for the upgrade promise with
+        // no deadline, and NIO's get() ignores task
+        // cancellation, so an issuer that accepts the
+        // connection but never completes the upgrade would
+        // stall fallback forever. Here the whole connect +
+        // upgrade is bounded, and timeout or cancellation
+        // closes the channel and settles the wait. The
+        // receive deadline in the session wrapper still
+        // bounds a connected-but-silent peer afterwards.
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "ws" || scheme == "wss",
+              let host = url.host
+        else { throw Errors.connectFailed }
+        let port = url.port ?? (scheme == "wss" ? 443 : 80)
+        let eventLoop = client.eventLoopGroup.next()
+        let waiter = WebSocketUpgradeWaiter(
+            promise: eventLoop.makePromise(
+                of: WebSocketSessionWrapper.self
+            )
+        )
+        let deadline = eventLoop.scheduleTask(in: .seconds(30)) {
+            waiter.fail(URLError(.timedOut))
         }
-        try await future.get()
-        guard let webSocket = await value else {
-            throw Errors.connectFailed
+        waiter.setDeadline(deadline)
+
+        let hostHeader = host.contains(":") ? "[\(host)]" : host
+        let upgradeHandler = WebSocketUpgradeRequestHandler(
+            host: url.port.map { "\(hostHeader):\($0)" } ?? hostHeader,
+            uri: (url.path.isEmpty ? "/" : url.path)
+                + (url.query.map { "?\($0)" } ?? ""),
+            waiter: waiter
+        )
+        let bootstrap = ClientBootstrap(group: eventLoop)
+            .channelOption(
+                ChannelOptions.socket(
+                    SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY
+                ),
+                value: 1
+            )
+            .channelOption(
+                ChannelOptions.connectTimeout, value: .seconds(30)
+            )
+            .channelInitializer { channel in
+                // Subscribe to onText/onBinary in the same
+                // event-loop tick the WebSocket is created,
+                // inside the wrapper's initializer.
+                let upgrader = NIOWebSocketClientUpgrader(
+                    maxFrameSize: 1 << 14,
+                    automaticErrorHandling: true,
+                    upgradePipelineHandler: { channel, _ in
+                        WebSocket.client(on: channel) { webSocket in
+                            waiter.succeed(
+                                WebSocketSessionWrapper(
+                                    webSocket: webSocket
+                                )
+                            )
+                        }
+                    }
+                )
+                let config: NIOHTTPClientUpgradeConfiguration = (
+                    upgraders: [upgrader],
+                    completionHandler: { context in
+                        context.pipeline.removeHandler(
+                            upgradeHandler, promise: nil
+                        )
+                    }
+                )
+                do {
+                    if scheme == "wss" {
+                        let tlsHandler: NIOSSLClientHandler
+                        do {
+                            tlsHandler = try NIOSSLClientHandler(
+                                context: NIOSSLContext(
+                                    configuration: Self.tlsConfiguration
+                                ),
+                                serverHostname: host
+                            )
+                        } catch let error as NIOSSLExtraError
+                            where error == .cannotUseIPAddressInSNI {
+                            tlsHandler = try NIOSSLClientHandler(
+                                context: NIOSSLContext(
+                                    configuration: Self.tlsConfiguration
+                                ),
+                                serverHostname: nil
+                            )
+                        }
+                        try channel.pipeline.syncOperations
+                            .addHandler(tlsHandler)
+                    }
+                    try channel.pipeline.syncOperations
+                        .addHTTPClientHandlers(
+                            leftOverBytesStrategy: .forwardBytes,
+                            withClientUpgrade: config
+                        )
+                    try channel.pipeline.syncOperations
+                        .addHandler(upgradeHandler)
+                    return channel.eventLoop
+                        .makeSucceededVoidFuture()
+                } catch {
+                    return channel.eventLoop.makeFailedFuture(error)
+                }
+            }
+        bootstrap.connect(host: host, port: port)
+            .whenComplete { result in
+                switch result {
+                case .success(let channel):
+                    waiter.setChannel(channel)
+                case .failure(let error):
+                    waiter.fail(error)
+                }
+            }
+        return try await withTaskCancellationHandler {
+            try await waiter.promise.futureResult.get()
+        } onCancel: {
+            waiter.fail(CancellationError())
         }
-        return webSocket
     }
 
     private enum Errors: Error {
@@ -106,6 +210,140 @@ private struct Client: HTTPClientProtocol {
         let result = await Result { try await perform(restrictedClient) }
         try? await restrictedClient.client.shutdown()
         return try result.get()
+    }
+}
+
+/// Settles a pending connect + upgrade exactly once.
+/// Timeout, cancellation, connect failure, a rejected
+/// upgrade and a successful upgrade race here; the first
+/// outcome wins, and a failure outcome closes the channel
+/// (when it exists yet — a channel that arrives after the
+/// wait already settled is closed on arrival).
+private final class WebSocketUpgradeWaiter: @unchecked Sendable {
+    let promise: EventLoopPromise<WebSocketSessionWrapper>
+    private let state = LockIsolated((
+        settled: false,
+        channel: Optional<any Channel>.none,
+        deadline: Optional<Scheduled<Void>>.none
+    ))
+
+    init(promise: EventLoopPromise<WebSocketSessionWrapper>) {
+        self.promise = promise
+    }
+
+    func setDeadline(_ deadline: Scheduled<Void>) {
+        let alreadySettled = state.withValue { state -> Bool in
+            state.deadline = deadline
+            return state.settled
+        }
+        if alreadySettled { deadline.cancel() }
+    }
+
+    func setChannel(_ channel: any Channel) {
+        let alreadySettled = state.withValue { state -> Bool in
+            state.channel = channel
+            return state.settled
+        }
+        if alreadySettled {
+            channel.close(promise: nil)
+        }
+    }
+
+    func succeed(_ wrapper: WebSocketSessionWrapper) {
+        guard claim() else {
+            // Timed out or cancelled while upgrading: do not
+            // hand out a session nobody is waiting for.
+            wrapper.close()
+            return
+        }
+        promise.succeed(wrapper)
+    }
+
+    func fail(_ error: Error) {
+        guard claim() else { return }
+        let channel = state.value.channel
+        channel?.close(promise: nil)
+        promise.fail(error)
+    }
+
+    private func claim() -> Bool {
+        let (claimed, deadline) = state.withValue {
+            state -> (Bool, Scheduled<Void>?) in
+            if state.settled { return (false, nil) }
+            state.settled = true
+            return (true, state.deadline)
+        }
+        deadline?.cancel()
+        return claimed
+    }
+}
+
+/// Sends the upgrade request and reports any HTTP response
+/// that reaches it: the upgrade handler consumes a
+/// successful 101, so a response here is a rejection.
+/// Channel closure or error before the upgrade also settles
+/// the wait instead of leaving it pending.
+private final class WebSocketUpgradeRequestHandler:
+    ChannelInboundHandler, RemovableChannelHandler, @unchecked Sendable
+{
+    typealias InboundIn = HTTPClientResponsePart
+    typealias OutboundOut = HTTPClientRequestPart
+
+    private let host: String
+    private let uri: String
+    private let waiter: WebSocketUpgradeWaiter
+    private var requestSent = false
+
+    init(host: String, uri: String, waiter: WebSocketUpgradeWaiter) {
+        self.host = host
+        self.uri = uri
+        self.waiter = waiter
+    }
+
+    func handlerAdded(context: ChannelHandlerContext) {
+        if context.channel.isActive {
+            sendRequest(context: context)
+        }
+    }
+
+    func channelActive(context: ChannelHandlerContext) {
+        sendRequest(context: context)
+        context.fireChannelActive()
+    }
+
+    private func sendRequest(context: ChannelHandlerContext) {
+        guard !requestSent else { return }
+        requestSent = true
+        var headers = HTTPHeaders()
+        headers.add(name: "Host", value: host)
+        let head = HTTPRequestHead(
+            version: .http1_1, method: .GET, uri: uri, headers: headers
+        )
+        context.write(wrapOutboundOut(.head(head)), promise: nil)
+        let empty = context.channel.allocator.buffer(capacity: 0)
+        context.write(
+            wrapOutboundOut(.body(.byteBuffer(empty))), promise: nil
+        )
+        context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        if case .head(let responseHead) = unwrapInboundIn(data) {
+            waiter.fail(WebSocketClient.Error.invalidResponseStatus(
+                responseHead
+            ))
+            context.close(promise: nil)
+        }
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        waiter.fail(URLError(.networkConnectionLost))
+        context.fireChannelInactive()
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        waiter.fail(error)
+        context.close(promise: nil)
     }
 }
 

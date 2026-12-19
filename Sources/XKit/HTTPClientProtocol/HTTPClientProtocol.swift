@@ -40,7 +40,30 @@ extension HTTPClientProtocol {
         let request = request
         var baseComponents = URLComponents()
         baseComponents.scheme = request.scheme
-        baseComponents.host = request.authority
+        // The authority may carry a port (a pinned anisette
+        // server on a nondefault port); URLComponents.host
+        // rejects "host:port" and would drop the port — or
+        // produce no URL at all — so split host and port,
+        // keeping bracketed IPv6 hosts intact.
+        if let authority = request.authority {
+            if authority.hasPrefix("["),
+               let close = authority.firstIndex(of: "]") {
+                // URLComponents.host keeps IPv6 brackets.
+                baseComponents.host = String(
+                    authority[...close]
+                )
+                let rest = authority[authority.index(after: close)...]
+                if rest.hasPrefix(":") {
+                    baseComponents.port = Int(rest.dropFirst())
+                }
+            } else if let colon = authority.lastIndex(of: ":"),
+                      let port = Int(authority[authority.index(after: colon)...]) {
+                baseComponents.host = String(authority[..<colon])
+                baseComponents.port = port
+            } else {
+                baseComponents.host = authority
+            }
+        }
         return try await transport.send(
             request,
             body: body,

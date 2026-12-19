@@ -21,6 +21,10 @@ struct GrandSlamTwoFactorAuthenticateOperation {
     }
 
     let client: GrandSlamClient
+    /// Reset authority captured when the login began, so
+    /// validation after the user enters a code is still
+    /// bound to the epoch the login started in.
+    let resetAuthority: String?
     let mode: GrandSlamAuthMode?
     let loginData: GrandSlamLoginData
     unowned let delegate: TwoFactorAuthDelegate
@@ -29,7 +33,12 @@ struct GrandSlamTwoFactorAuthenticateOperation {
         // TODO: parse phone number list from o=complete req?
         let phoneNumberID = 1
         do {
-            try await client.send(GrandSlamSMSAuthRequest(loginData: loginData, phoneNumberID: phoneNumberID))
+            try await client.send(
+                GrandSlamSMSAuthRequest(
+                    loginData: loginData, phoneNumberID: phoneNumberID
+                ),
+                resetAuthority: resetAuthority
+            )
         } catch let error as HTTPResponseError where error.status.code == 403 {
             d.out.print("""
             warning: Could not send verification code via SMS. Falling back to trusted device authentication...
@@ -52,7 +61,9 @@ struct GrandSlamTwoFactorAuthenticateOperation {
             GrandSlamValidateRequest(loginData: loginData, verificationCode: code)
         }
         do {
-            _ = try await client.send(request)
+            _ = try await client.send(
+                request, resetAuthority: resetAuthority
+            )
         } catch let error as GrandSlamOperationError where error.code == -21669 {
             throw Error.incorrectVerificationCode
         }
@@ -61,7 +72,9 @@ struct GrandSlamTwoFactorAuthenticateOperation {
     private func performTrustedDeviceAuth() async throws {
         let request = GrandSlamTrustedDeviceRequest(loginData: loginData)
         do {
-            try await client.send(request)
+            try await client.send(
+                request, resetAuthority: resetAuthority
+            )
         } catch let error as HTTPResponseError where error.status.code == 403 {
             d.out.print("""
             warning: Could not send verification code. Generate one manually.

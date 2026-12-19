@@ -506,17 +506,47 @@ public struct KeychainStorage: KeyValueStorage {
         Self.lock.lock()
         defer { Self.lock.unlock() }
 
-        // remove old before setting new value
-        try Self.check(SecItemDelete(makeQuery(forKey: key, [:])), ignoreNotFound: true)
+        guard let data = data else {
+            // Explicit removal is the only delete: replacing a
+            // value must never pass through a state where the
+            // key is absent, or an interrupted replacement
+            // would lose the previous value — for the reset
+            // epoch, absence means the initial authority, so
+            // delete-then-add could resurrect a revoked epoch.
+            try Self.check(
+                SecItemDelete(makeQuery(forKey: key, [:])),
+                ignoreNotFound: true
+            )
+            return
+        }
 
-        guard let data = data else { return }
-
-        let query = makeQuery(forKey: key, [
+        // Update in place so a failed or interrupted
+        // replacement preserves the previous value. Add only
+        // when the update reports the item is absent; if a
+        // concurrent writer added it meanwhile, update that
+        // item instead of failing on the duplicate.
+        let attributes: [CFString: Any] = [
             kSecValueData: data,
-            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock
-        ])
-
-        try Self.check(SecItemAdd(query, nil))
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        let query = makeQuery(forKey: key, [:])
+        let updateStatus = SecItemUpdate(
+            query, attributes as CFDictionary
+        )
+        if updateStatus == errSecItemNotFound {
+            let addStatus = SecItemAdd(
+                makeQuery(forKey: key, attributes), nil
+            )
+            if addStatus == errSecDuplicateItem {
+                try Self.check(SecItemUpdate(
+                    query, attributes as CFDictionary
+                ))
+            } else {
+                try Self.check(addStatus)
+            }
+        } else {
+            try Self.check(updateStatus)
+        }
     }
 
 }

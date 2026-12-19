@@ -21,6 +21,7 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
     enum OmnisetteError: Error, LocalizedError {
         case invalidServerOverride
         case provisioningOriginUnavailable
+        case metadataRedirectRefused
 
         var errorDescription: String? {
             switch self {
@@ -30,6 +31,10 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
             case .provisioningOriginUnavailable:
                 "Provisioning data has no recorded origin server; "
                     + "refusing to send it to a guessed server."
+            case .metadataRedirectRefused:
+                "Anisette server redirected the client-info "
+                    + "request to another authority; refusing "
+                    + "metadata from a server that was not selected."
             }
         }
     }
@@ -134,6 +139,12 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
                 // Cancellation is the caller's decision, not a
                 // server failure; never advance to the next server.
                 throw CancellationError()
+            } catch let error as ResetAuthorityUnavailableError {
+                // The caller's epoch check could not be read:
+                // not a server failure, and failover must not
+                // send material to the next issuer on the
+                // assumption the epoch is unchanged.
+                throw error
             } catch {
                 // A caller stop that landed during this attempt
                 // — reset, or a failed epoch read in the
@@ -154,10 +165,25 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
         // Decode inside the fallback closure so a server answering
         // 200 with an invalid body also triggers fallback.
         let clientInfo = try await withFallback { url in
-            let body = try await GrandSlamRetry.run(maxAttempts: 3) {
+            // Metadata is part of the pin: client-info and
+            // user-agent values from a redirect target would
+            // feed Apple requests, so a pinned (or selected)
+            // issuer must not delegate this response to
+            // another authority. Restrict redirects to the
+            // origin and reject any redirect that remains,
+            // exactly as for the blob-bearing request.
+            let (response, body) = try await GrandSlamRetry.run(
+                maxAttempts: 3
+            ) {
                 try await client.makeRequest(
-                    HTTPRequest(url: url.appendingPathComponent("v3/client_info"))
-                ).body
+                    HTTPRequest(
+                        url: url.appendingPathComponent("v3/client_info")
+                    ),
+                    restrictRedirectsToOrigin: true
+                )
+            }
+            guard response.status.kind != .redirection else {
+                throw OmnisetteError.metadataRedirectRefused
             }
             return try Self.decoder.decode(ClientInfo.self, from: body)
         }

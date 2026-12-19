@@ -18,6 +18,16 @@ public protocol AnisetteDataProvider: Sendable {
     /// The default implementation returns `nil`.
     var providerID: String? { get }
 
+    /// Verifies that provisioning state can be mutated —
+    /// including any cross-process exclusion the mutation
+    /// needs — without changing it. Callers run this before
+    /// destructive or remote work that a later local save or
+    /// reset would have to complete, so a mutation
+    /// prerequisite that cannot be met surfaces first
+    /// instead of after that work. Throws when mutation
+    /// would fail closed.
+    func preflightProvisioningMutation() throws
+
     // This is a suggestion and not a requirement.
     func resetProvisioning() async throws
     func provisioningData() -> ProvisioningData?
@@ -49,6 +59,7 @@ public struct ProvisioningData: Hashable, Codable, Sendable {
 
 extension AnisetteDataProvider {
     public var providerID: String? { nil }
+    public func preflightProvisioningMutation() throws {}
     public func provisioningData() -> ProvisioningData? { nil }
     public func resetProvisioning() async throws {}
     public var resetAuthority: String? { nil }

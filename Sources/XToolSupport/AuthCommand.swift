@@ -78,6 +78,13 @@ struct AuthOperation {
     }
 
     private func logInWithPassword() async throws -> AuthToken {
+        @Dependency(\.anisetteDataProvider) var anisetteProvider
+        // Capture the reset authority when the login begins,
+        // before credential and 2FA waits, and bind every
+        // request of this login to it: a device forgotten
+        // mid-login must abort the login, not be recreated
+        // by a later request adopting the new epoch.
+        let resetAuthority = try anisetteProvider.resetAuthority
         d.out.print("""
         Heads up:
           This works by emulating a virtual Mac to interact with Apple services.
@@ -105,10 +112,14 @@ struct AuthOperation {
         let token = try await manager.logIn(
             withUsername: username,
             password: password,
-            twoFactorDelegate: authDelegate
+            twoFactorDelegate: authDelegate,
+            resetAuthority: resetAuthority
         )
 
-        let client = DeveloperServicesClient(loginToken: token)
+        let client = DeveloperServicesClient(
+            loginToken: token,
+            boundResetAuthority: resetAuthority
+        )
         let teams = try await client.send(DeveloperServicesListTeamsRequest())
         let team = try await Console.choose(
             from: teams,
@@ -120,8 +131,6 @@ struct AuthOperation {
                 "\($0.name) (\($0.id.rawValue))"
             }
         )
-
-        @Dependency(\.anisetteDataProvider) var anisetteProvider
 
         return AuthToken.xcode(.init(
             appleID: username,
@@ -175,6 +184,15 @@ struct AuthLogoutCommand: AsyncParsableCommand {
     ) var reset2FA = false
 
     func run() async throws {
+        @Dependency(\.anisetteDataProvider) var anisetteProvider
+        if reset2FA {
+            // Surface a provisioning-mutation prerequisite
+            // (e.g. the cross-process lock location not being
+            // writable) before clearing the saved token, so
+            // a reset that would fail closed does not leave
+            // the user logged out with the device unforgotten.
+            try anisetteProvider.preflightProvisioningMutation()
+        }
         if (try? AuthToken.saved()) != nil {
             try AuthToken.clear()
             d.out.print("Logged out")
@@ -183,7 +201,6 @@ struct AuthLogoutCommand: AsyncParsableCommand {
         }
 
         if reset2FA {
-            @Dependency(\.anisetteDataProvider) var anisetteProvider
             try await anisetteProvider.resetProvisioning()
             d.out.print("Forgot device")
         }

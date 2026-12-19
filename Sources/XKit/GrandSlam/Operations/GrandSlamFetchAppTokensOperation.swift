@@ -48,6 +48,7 @@ struct GrandSlamFetchAppTokensOperation {
     private static let decoder = PropertyListDecoder()
 
     let client: GrandSlamClient
+    let resetAuthority: String?
     let apps: [AppTokenKey]
     let loginData: GrandSlamLoginData
 
@@ -71,7 +72,9 @@ struct GrandSlamFetchAppTokensOperation {
             idmsToken: loginData.idmsToken,
             checksum: checksum
         )
-        let response = try await client.send(appTokensRequest)
+        let response = try await client.send(
+            appTokensRequest, resetAuthority: resetAuthority
+        )
         return try await self.handle(response: response)
     }
 

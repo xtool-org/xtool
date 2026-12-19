@@ -20,19 +20,27 @@ struct GrandSlamClient: Sendable {
 
     init() {}
 
-    func send<R: GrandSlamRequest>(_ request: R) async throws -> R.Decoder.Value {
+    /// Sends one request of a login bound to
+    /// `resetAuthority`, captured when that login began.
+    /// Every request of the login — authentication, the
+    /// validation that resumes after a 2FA wait, the
+    /// re-authentication after it, token fetching, and any
+    /// retry of any of them — passes the same authority, so
+    /// a reset at any point during the login aborts the next
+    /// preparation instead of being adopted by it and
+    /// recreating the forgotten device on behalf of the
+    /// older login. Capturing here, per request, would
+    /// recapture the post-reset epoch whenever a later
+    /// request of the same login started.
+    func send<R: GrandSlamRequest>(
+        _ request: R,
+        resetAuthority: String?
+    ) async throws -> R.Decoder.Value {
         // Retry only the GrandSlam request itself. Anisette fetching
         // and endpoint lookup have their own retry/fallback budgets;
         // wrapping them here would restart those budgets when they
         // are exhausted. Fresh anisette data is still fetched for
-        // each actual attempt.
-        // Bind every attempt, including retries after a
-        // transient failure, to the reset epoch this operation
-        // began in. If the device is forgotten while a request
-        // is in flight, the next preparation must abort rather
-        // than adopt the post-reset epoch and recreate the
-        // forgotten device on behalf of this older login.
-        let resetAuthority = try anisetteDataProvider.resetAuthority
+        // each actual attempt, bound to the login's authority.
         var attempt = 0
         while true {
             let prepared = try await prepare(

@@ -59,12 +59,26 @@ public struct DeveloperServicesClient: Sendable {
 
     public let loginToken: DeveloperServicesLoginToken
 
-    public init(loginToken: DeveloperServicesLoginToken) {
+    /// When set (outer optional non-nil), anisette fetches
+    /// are bound to this reset authority instead of
+    /// capturing the current epoch per request. Used for
+    /// requests that are part of a login, so a reset during
+    /// that login cannot be adopted by its later requests.
+    /// The inner optional is the authority itself, which is
+    /// nil for providers without a reset epoch.
+    private let boundResetAuthority: String??
+
+    public init(
+        loginToken: DeveloperServicesLoginToken,
+        boundResetAuthority: String?? = nil
+    ) {
         self.loginToken = loginToken
+        self.boundResetAuthority = boundResetAuthority
     }
 
     public init(authData: XcodeAuthData) {
         self.loginToken = authData.loginToken
+        self.boundResetAuthority = nil
     }
 
     private func send<R: DeveloperServicesRequest>(
@@ -104,7 +118,13 @@ public struct DeveloperServicesClient: Sendable {
     }
 
     public func send<R: DeveloperServicesRequest>(_ request: R) async throws -> R.Value {
-        let anisetteData = try await anisetteDataProvider.fetchAnisetteData()
+        let anisetteData = if let boundResetAuthority {
+            try await anisetteDataProvider.fetchAnisetteData(
+                boundToResetAuthority: boundResetAuthority
+            )
+        } else {
+            try await anisetteDataProvider.fetchAnisetteData()
+        }
         return try await self.send(request, anisetteData: anisetteData)
     }
 
