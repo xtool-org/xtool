@@ -116,7 +116,18 @@ struct AuthOperation {
         // request of this login to it: a device forgotten
         // mid-login must abort the login, not be recreated
         // by a later request adopting the new epoch.
-        let resetAuthority = try anisetteProvider.resetAuthority
+        // A provider with no reset authority would save
+        // a token the read path rejects as a legacy
+        // login, so fail here, before credentials,
+        // rather than report a login that cannot be
+        // used. The read-side legacy check stays as is.
+        guard let resetAuthority = try anisetteProvider.resetAuthority
+        else {
+            throw Console.Error(
+                "The configured anisette provider does not "
+                    + "bind logins to a device reset authority."
+            )
+        }
         d.out.print("""
         Heads up:
           This works by emulating a virtual Mac to interact with Apple services.

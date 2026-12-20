@@ -451,6 +451,77 @@ struct AnisetteDataTests {
     }
 
     @Test
+    func nondefaultReplacementWithEqualRoutingIsPreserved() throws {
+        // A nondefault replacement whose routing equals
+        // the retained pair's still defers its legacy
+        // cleanup beside that pair, so an older binary
+        // can reuse the default-origin provisioning.
+        // The committed replacement, bound by marker,
+        // epoch and the exact retained pair, is what
+        // this version reads — not the retained pair.
+        let retainedBlob = Data([1, 2, 3])
+        let predecessorBlob = Data([4, 5, 6])
+        let replacementBlob = Data([7, 8, 9])
+        let retained: [String: Any] = [
+            "routingInfo": 123,
+            "provisioningInfo": retainedBlob.base64EncodedString(),
+            "origin": "https://old-issuer.example",
+            "localUserUID": UUID().uuidString,
+        ]
+        let predecessor: [String: Any] = [
+            "routingInfo": 123,
+            "provisioningInfo": predecessorBlob.base64EncodedString(),
+            "origin": "https://old-issuer.example",
+            "generation": "0",
+            "stagedPublish": true,
+            "localUserUID": UUID().uuidString,
+        ]
+        let replacementID = UUID()
+        let replacement: [String: Any] = [
+            "routingInfo": 123,
+            "provisioningInfo": replacementBlob.base64EncodedString(),
+            "origin": "https://new-issuer.example",
+            "generation": "0",
+            "stagedPublish": true,
+            "localUserUID": replacementID.uuidString,
+        ]
+        let backup: [String: Any] = [
+            "routingInfo": 123,
+            "provisioningInfo": predecessorBlob.base64EncodedString(),
+            "generation": "0",
+            "publishMarker": "v3-staging:\(digest(replacementBlob))",
+            "record": predecessor,
+            "deferredMirror": retained,
+        ]
+        let storage = MemoryKeyValueStorage()
+        try storage.setString(UUID().uuidString, forKey: "XTLLocalUserUID")
+        try storage.setString("mac-omnisette", forKey: "XTLADIProviderID")
+        try storage.setData(retainedBlob, forKey: "XTLProvisioningInfo")
+        try storage.setString("123", forKey: "XTLRoutingInfo")
+        try storage.setData(
+            JSONSerialization.data(withJSONObject: replacement),
+            forKey: "XTLProvisioningRecordV3"
+        )
+        try storage.setData(
+            JSONSerialization.data(withJSONObject: backup),
+            forKey: "XTLProvisioningLegacyBackup"
+        )
+
+        let provisioningData = withDependencies {
+            $0.keyValueStorage = storage
+            $0.rawADIProvider = RecordingRawADIProvider(
+                legacyOrigin: "https://old-issuer.example"
+            )
+        } operation: {
+            ADIDataProvider().provisioningData()
+        }
+
+        #expect(provisioningData?.routingInfo == 123)
+        #expect(provisioningData?.adiPb == replacementBlob)
+        #expect(provisioningData?.localUserUID == replacementID)
+    }
+
+    @Test
     func interruptedMirrorRecoversPredecessorSavedUUID() throws {
         // A replacement interrupted after its V3 record
         // landed but before its blob did, beside the
