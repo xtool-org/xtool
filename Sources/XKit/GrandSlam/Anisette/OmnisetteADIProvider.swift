@@ -4,13 +4,21 @@ import Dependencies
 struct OmnisetteADIProvider: RawADIProvider {
     @Dependency(\.httpClient) private var client
 
+    private static let baseDefaultURL = URL(string: "https://ani.sidestore.io")!
+    private static var defaultURL: URL {
+        if let url = ProcessInfo.processInfo.environment["XTL_OMNISETTE_URL"], let baseURL = URL(string: url) {
+            return baseURL
+        }
+        return baseDefaultURL
+    }
+
     // should implement v3 of https://github.com/SideStore/omnisette-server
     // list: https://servers.sidestore.io/servers.json
     private let url: URL
     init(
-        url: URL = URL(string: "https://mac-ani.jkcoxson.com")!
+        url: URL? = nil
     ) {
-        self.url = url
+        self.url = url ?? Self.defaultURL
     }
 
     static let decoder: JSONDecoder = {
