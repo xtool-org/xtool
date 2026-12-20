@@ -46,13 +46,25 @@ struct AuthOperation {
             )
         }
 
-        let token = switch mode {
+        let (token, verifyResetAuthority): (
+            AuthToken, (() throws -> Void)?
+        ) = switch mode {
         case .password:
             try await logInWithPassword()
         case .key:
-            try await logInWithKey()
+            (try await logInWithKey(), nil)
         }
-        try token.save()
+        // Recheck the reset authority at the point of
+        // saving: a device forgotten after the login's
+        // last request must not leave a saved token bound
+        // to the forgotten epoch. The check and the write
+        // run under the storage exclusion reset itself
+        // takes, so a reset cannot land between them.
+        @Dependency(\.keyValueStorage) var storage
+        try storage.withExclusiveAccess {
+            try verifyResetAuthority?()
+            try token.save()
+        }
 
         d.out.print("Logged in.\n\(token)")
     }
@@ -77,7 +89,9 @@ struct AuthOperation {
         return AuthToken.appStoreConnect(.init(id: id, issuerID: issuerID, pem: pem))
     }
 
-    private func logInWithPassword() async throws -> AuthToken {
+    private func logInWithPassword() async throws -> (
+        AuthToken, (() throws -> Void)?
+    ) {
         @Dependency(\.anisetteDataProvider) var anisetteProvider
         // Capture the reset authority when the login begins,
         // before credential and 2FA waits, and bind every
@@ -132,7 +146,7 @@ struct AuthOperation {
             }
         )
 
-        return AuthToken.xcode(.init(
+        let authToken = AuthToken.xcode(.init(
             appleID: username,
             adsid: token.adsid,
             token: token.token,
@@ -140,6 +154,20 @@ struct AuthOperation {
             teamID: team.id.rawValue,
             anisetteProviderID: anisetteProvider.providerID
         ))
+        // The caller runs this immediately before saving:
+        // the epoch this login began in must still be the
+        // current one, and an unreadable epoch fails
+        // closed instead of saving on assumption.
+        return (authToken, {
+            guard try anisetteProvider.resetAuthority
+                == resetAuthority
+            else {
+                throw Console.Error(
+                    "Device was forgotten during login; "
+                        + "not saving the token."
+                )
+            }
+        })
     }
 }
 
@@ -179,6 +207,14 @@ struct AuthLogoutCommand: AsyncParsableCommand {
 
             Effectively, this means you will be prompted to complete 2-factor \
             authentication again the next time you log in.
+
+            Stop other xtool processes using this profile first, including \
+            older versions: they do not participate in this version's \
+            locking, so version handoff is sequential only, never \
+            concurrent. If a reset or login is interrupted or reports an \
+            error, do not assume the device was forgotten or saved: rerun \
+            the reset until it reports "Forgot device", or log in again \
+            to resume from the preserved state.
             """
         )
     ) var reset2FA = false
@@ -188,21 +224,21 @@ struct AuthLogoutCommand: AsyncParsableCommand {
         if reset2FA {
             // Surface a provisioning-mutation prerequisite
             // (e.g. the cross-process lock location not being
-            // writable) before clearing the saved token, so
-            // a reset that would fail closed does not leave
-            // the user logged out with the device unforgotten.
+            // writable) before anything destructive, and
+            // clear the saved token only once the reset has
+            // succeeded: a reset that fails must not leave
+            // the user logged out with the device
+            // unforgotten. Plain logout below stays
+            // independent of provisioning storage.
             try anisetteProvider.preflightProvisioningMutation()
+            try await anisetteProvider.resetProvisioning()
+            d.out.print("Forgot device")
         }
         if (try? AuthToken.saved()) != nil {
             try AuthToken.clear()
             d.out.print("Logged out")
         } else {
             d.out.print("Already logged out")
-        }
-
-        if reset2FA {
-            try await anisetteProvider.resetProvisioning()
-            d.out.print("Forgot device")
         }
     }
 }

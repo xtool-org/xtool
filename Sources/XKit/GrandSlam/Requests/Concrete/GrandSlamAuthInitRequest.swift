@@ -29,6 +29,10 @@ struct GrandSlamAuthInitRequest: GrandSlamOperationRequest {
 
     static let operation = "init"
 
+    // Starts a fresh SRP exchange; replaying after a
+    // transient edge failure consumes nothing one-time.
+    static var isReplaySafe: Bool { true }
+
     static let protocols: [String] =  GrandSlamAuthProtocol.allCases.map { $0.rawValue }
 
     let username: String

@@ -54,6 +54,5 @@ protocol GrandSlamRequest: Sendable {
     func content(anisetteData: AnisetteData) -> GrandSlamRequestContent
 }
 
-extension GrandSlamRequest {
-    static var isReplaySafe: Bool { false }
-}
+// No default: each operation type states its replay
+// decision explicitly rather than inheriting one.

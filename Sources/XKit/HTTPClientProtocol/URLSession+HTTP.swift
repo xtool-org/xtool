@@ -274,10 +274,30 @@ private final class WebSocketSessionWrapper: WebSocketSession {
     }
 
     func receive() async throws -> WebSocketMessage {
-        switch try await task.receive() {
-        case .data(let data): .data(data)
-        case .string(let text): .text(text)
-        @unknown default: .data(Data())
+        // Bound a connected-but-silent peer like the Linux
+        // transport does, instead of leaving fallback to
+        // the session's idle timeout: on the deadline the
+        // task is cancelled outright, since a silent peer
+        // cannot be relied on to acknowledge a graceful
+        // close. Normal completion still closes gracefully
+        // through close().
+        let task = task
+        let message = try await withThrowingTaskGroup(
+            of: URLSessionWebSocketTask.Message.self
+        ) { group in
+            group.addTask { try await task.receive() }
+            group.addTask {
+                try await Task.sleep(for: .seconds(30))
+                task.cancel()
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
+        switch message {
+        case .data(let data): return .data(data)
+        case .string(let text): return .text(text)
+        @unknown default: return .data(Data())
         }
     }
 

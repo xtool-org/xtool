@@ -33,8 +33,7 @@ final class OmnisetteADIProvider: RawADIProvider, @unchecked Sendable {
                     + "refusing to send it to a guessed server."
             case .metadataRedirectRefused:
                 "Anisette server redirected the client-info "
-                    + "request to another authority; refusing "
-                    + "metadata from a server that was not selected."
+                    + "request; the redirect was refused."
             }
         }
     }
@@ -427,8 +426,16 @@ private final class OmnisetteProvisioningSession: RawADIProvisioningSession {
     }
 
     private func send<T: Encodable>(_ message: T) async throws {
-        try beforeDisclosure()
         let encoded = try OmnisetteADIProvider.encoder.encode(message)
+        // Last check at the transport boundary, after
+        // encoding: forgetting the device stops new send
+        // authorization here, so no frame is admitted
+        // after a reset this check can observe. A frame
+        // already admitted when a reset lands may still
+        // be in flight — reset does not cancel admitted
+        // sends — but every later frame, and the save,
+        // is rejected against the new epoch.
+        try beforeDisclosure()
         try await task.send(.text(String(decoding: encoded, as: UTF8.self)))
     }
 }

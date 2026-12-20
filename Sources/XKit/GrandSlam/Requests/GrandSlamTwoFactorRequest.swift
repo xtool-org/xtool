@@ -15,6 +15,10 @@ protocol GrandSlamTwoFactorRequest: GrandSlamRequest {
 
 extension GrandSlamTwoFactorRequest {
 
+    // Never replayed: a transient failure may already
+    // have sent the prompt or consumed the code.
+    static var isReplaySafe: Bool { false }
+
     var extraHeaders: [String: String] { [:] }
 
     func configure(request: inout HTTPRequest, anisetteData: AnisetteData) {

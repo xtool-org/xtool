@@ -27,6 +27,11 @@ struct GrandSlamAuthCompleteRequest: GrandSlamOperationRequest {
 
     static let operation = "complete"
 
+    // Sends no prompt and consumes no one-time code, so
+    // it is replayed after a transient edge failure; the
+    // replay reuses the init cookie and proof.
+    static var isReplaySafe: Bool { true }
+
     let username: String
     let cookie: String
     let m1Data: Data

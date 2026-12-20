@@ -94,12 +94,14 @@ private struct Client: HTTPClientProtocol {
         waiter.setDeadline(deadline)
 
         let hostHeader = host.contains(":") ? "[\(host)]" : host
-        let upgradeHandler = WebSocketUpgradeRequestHandler(
-            host: url.port.map { "\(hostHeader):\($0)" } ?? hostHeader,
-            uri: (url.path.isEmpty ? "/" : url.path)
-                + (url.query.map { "?\($0)" } ?? ""),
-            waiter: waiter
-        )
+        let hostValue = url.port.map { "\(hostHeader):\($0)" }
+            ?? hostHeader
+        // The request target carries the path as encoded:
+        // `url.path` decodes percent escapes, which would
+        // send a different path than the URL names.
+        let encodedPath = url.path(percentEncoded: true)
+        let uri = (encodedPath.isEmpty ? "/" : encodedPath)
+            + (url.query.map { "?\($0)" } ?? "")
         let bootstrap = ClientBootstrap(group: eventLoop)
             .channelOption(
                 ChannelOptions.socket(
@@ -111,6 +113,16 @@ private struct Client: HTTPClientProtocol {
                 ChannelOptions.connectTimeout, value: .seconds(30)
             )
             .channelInitializer { channel in
+                // One handler per channel: a handler carries
+                // per-connection state and belongs to one
+                // pipeline, so an attempt that loses the
+                // race must not share it with the winner.
+                // The waiter settles once and ignores losing
+                // attempts.
+                let upgradeHandler = WebSocketUpgradeRequestHandler(
+                    host: hostValue, uri: uri, waiter: waiter,
+                    channelID: ObjectIdentifier(channel as AnyObject)
+                )
                 // Subscribe to onText/onBinary in the same
                 // event-loop tick the WebSocket is created,
                 // inside the wrapper's initializer.
@@ -121,7 +133,8 @@ private struct Client: HTTPClientProtocol {
                         WebSocket.client(on: channel) { webSocket in
                             waiter.succeed(
                                 WebSocketSessionWrapper(
-                                    webSocket: webSocket
+                                    webSocket: webSocket,
+                                    channel: channel
                                 )
                             )
                         }
@@ -222,9 +235,16 @@ private struct Client: HTTPClientProtocol {
 private final class WebSocketUpgradeWaiter: @unchecked Sendable {
     let promise: EventLoopPromise<WebSocketSessionWrapper>
     private let state = LockIsolated((
-        settled: false,
+        // nil while pending; otherwise whether success
+        // settled the wait, which decides a late channel's
+        // fate in setChannel.
+        settledSuccessfully: Optional<Bool>.none,
         channel: Optional<any Channel>.none,
-        deadline: Optional<Scheduled<Void>>.none
+        deadline: Optional<Scheduled<Void>>.none,
+        // Failure from a channel before connect selected
+        // one, held until selection says whether that
+        // channel was the winner or a losing attempt.
+        pendingFailure: Optional<(ObjectIdentifier, Error)>.none
     ))
 
     init(promise: EventLoopPromise<WebSocketSessionWrapper>) {
@@ -234,23 +254,58 @@ private final class WebSocketUpgradeWaiter: @unchecked Sendable {
     func setDeadline(_ deadline: Scheduled<Void>) {
         let alreadySettled = state.withValue { state -> Bool in
             state.deadline = deadline
-            return state.settled
+            return state.settledSuccessfully != nil
         }
         if alreadySettled { deadline.cancel() }
     }
 
     func setChannel(_ channel: any Channel) {
-        let alreadySettled = state.withValue { state -> Bool in
+        let (settledSuccessfully, pendingFailure) = state.withValue {
+            state -> (Bool?, Error?) in
             state.channel = channel
-            return state.settled
+            let pending = state.pendingFailure
+            state.pendingFailure = nil
+            return (
+                state.settledSuccessfully,
+                pending?.0 == ObjectIdentifier(channel as AnyObject)
+                    ? pending?.1 : nil
+            )
         }
-        if alreadySettled {
+        // A channel arriving after timeout or cancellation
+        // settled the wait is closed on arrival; one
+        // arriving after success is the session's own
+        // channel and stays open.
+        if settledSuccessfully == false {
             channel.close(promise: nil)
+        } else if settledSuccessfully == nil,
+                  let pendingFailure {
+            // The selected channel already failed before
+            // selection was registered: settle with that
+            // failure instead of waiting for the deadline.
+            fail(pendingFailure)
         }
     }
 
+    /// Failure reported by one attempt's handler. Only
+    /// the channel connect selected may settle the wait:
+    /// a losing attempt closing or erroring must not fail
+    /// the winner's upgrade.
+    func fail(_ error: Error, from channelID: ObjectIdentifier) {
+        let isSelected = state.withValue { state -> Bool in
+            if let channel = state.channel {
+                return ObjectIdentifier(channel as AnyObject)
+                    == channelID
+            }
+            if state.pendingFailure == nil {
+                state.pendingFailure = (channelID, error)
+            }
+            return false
+        }
+        if isSelected { fail(error) }
+    }
+
     func succeed(_ wrapper: WebSocketSessionWrapper) {
-        guard claim() else {
+        guard claim(successfully: true) else {
             // Timed out or cancelled while upgrading: do not
             // hand out a session nobody is waiting for.
             wrapper.close()
@@ -260,17 +315,19 @@ private final class WebSocketUpgradeWaiter: @unchecked Sendable {
     }
 
     func fail(_ error: Error) {
-        guard claim() else { return }
+        guard claim(successfully: false) else { return }
         let channel = state.value.channel
         channel?.close(promise: nil)
         promise.fail(error)
     }
 
-    private func claim() -> Bool {
+    private func claim(successfully: Bool) -> Bool {
         let (claimed, deadline) = state.withValue {
             state -> (Bool, Scheduled<Void>?) in
-            if state.settled { return (false, nil) }
-            state.settled = true
+            if state.settledSuccessfully != nil {
+                return (false, nil)
+            }
+            state.settledSuccessfully = successfully
             return (true, state.deadline)
         }
         deadline?.cancel()
@@ -292,12 +349,18 @@ private final class WebSocketUpgradeRequestHandler:
     private let host: String
     private let uri: String
     private let waiter: WebSocketUpgradeWaiter
+    private let channelID: ObjectIdentifier
     private var requestSent = false
 
-    init(host: String, uri: String, waiter: WebSocketUpgradeWaiter) {
+    init(
+        host: String, uri: String,
+        waiter: WebSocketUpgradeWaiter,
+        channelID: ObjectIdentifier
+    ) {
         self.host = host
         self.uri = uri
         self.waiter = waiter
+        self.channelID = channelID
     }
 
     func handlerAdded(context: ChannelHandlerContext) {
@@ -329,31 +392,36 @@ private final class WebSocketUpgradeRequestHandler:
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         if case .head(let responseHead) = unwrapInboundIn(data) {
-            waiter.fail(WebSocketClient.Error.invalidResponseStatus(
-                responseHead
-            ))
+            waiter.fail(
+                WebSocketClient.Error.invalidResponseStatus(
+                    responseHead
+                ),
+                from: channelID
+            )
             context.close(promise: nil)
         }
     }
 
     func channelInactive(context: ChannelHandlerContext) {
-        waiter.fail(URLError(.networkConnectionLost))
+        waiter.fail(URLError(.networkConnectionLost), from: channelID)
         context.fireChannelInactive()
     }
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
-        waiter.fail(error)
+        waiter.fail(error, from: channelID)
         context.close(promise: nil)
     }
 }
 
 private final class WebSocketSessionWrapper: WebSocketSession {
     let webSocket: WebSocket
+    let channel: any Channel
     let stream: AsyncStream<WebSocketMessage>
     private let finishStream: @Sendable () -> Void
 
-    init(webSocket: WebSocket) {
+    init(webSocket: WebSocket, channel: any Channel) {
         self.webSocket = webSocket
+        self.channel = channel
 
         let (stream, continuation) = AsyncStream<WebSocketMessage>.makeStream(bufferingPolicy: .unbounded)
         self.stream = stream
@@ -398,6 +466,7 @@ private final class WebSocketSessionWrapper: WebSocketSession {
         // bounds a connected-but-silent peer, and is not
         // relied on to detect closure.
         let stream = stream
+        let channel = channel
         return try await withThrowingTaskGroup(
             of: WebSocketMessage.self
         ) { group in
@@ -408,6 +477,12 @@ private final class WebSocketSessionWrapper: WebSocketSession {
             }
             group.addTask {
                 try await Task.sleep(for: .seconds(30))
+                // Force-close the channel: a peer silent
+                // past the deadline cannot be relied on to
+                // acknowledge a graceful WebSocket close,
+                // and cleanup must not wait for it. Normal
+                // completion still closes gracefully.
+                channel.close(promise: nil)
                 throw URLError(.timedOut)
             }
             defer { group.cancelAll() }

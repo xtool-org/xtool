@@ -21,6 +21,11 @@ struct GrandSlamAppTokensRequest: GrandSlamOperationRequest {
 
     static let operation = "apptokens"
 
+    // Mints app tokens from the login token; replaying
+    // after a transient edge failure consumes no
+    // one-time code.
+    static var isReplaySafe: Bool { true }
+
     let username: String
     let apps: [AppTokenKey]
     let cookie: Data

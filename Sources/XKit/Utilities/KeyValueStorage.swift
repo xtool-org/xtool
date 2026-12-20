@@ -13,6 +13,7 @@ import XUtils
 
 public enum KeyValueStorageError: Error {
     case stringConversionFailure
+    case directoryNotWritable
 }
 
 public protocol KeyValueStorage: Sendable {
@@ -45,6 +46,18 @@ public protocol KeyValueStorage: Sendable {
     func withSharedAccessAsync<T>(
         _ body: () async throws -> T
     ) async throws -> T
+    /// Validates, strictly, that a mutation can land:
+    /// the backing directory exists, carries the
+    /// permissions writes require, and is writable and
+    /// searchable, so creating, renaming and deleting
+    /// values will not fail on prerequisites. Holding the
+    /// lock alone does not prove this — an existing lock
+    /// file can stay writable in a read-only directory.
+    /// Callers run it before destructive or remote work a
+    /// later write must complete. Read paths never call
+    /// it: securing permissions there stays best-effort.
+    /// Default: no directory prerequisite.
+    func preflightMutation() throws
 }
 
 private enum KeyValueStorageDependencyKey: DependencyKey {
@@ -79,6 +92,8 @@ extension KeyValueStorage {
     ) async throws -> T {
         try await withExclusiveAccessAsync(body)
     }
+
+    public func preflightMutation() throws {}
 
     public func string(forKey key: String) throws -> String? {
         try data(forKey: key).map {
@@ -229,6 +244,39 @@ private struct StorageFileLock {
     }
 }
 
+/// Strict directory prerequisite for mutation: the
+/// directory must exist as a directory and be writable
+/// and searchable, since values are created, renamed and
+/// deleted inside it. `restrictPermissions` also enforces
+/// the 0700 a value-holding directory carries on writes.
+private func preflightWritableDirectory(
+    _ directory: URL, restrictPermissions: Bool
+) throws {
+    let fileManager = FileManager.default
+    if !fileManager.fileExists(atPath: directory.path) {
+        try fileManager.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+    }
+    let attributes = try fileManager.attributesOfItem(
+        atPath: directory.path
+    )
+    guard attributes[.type] as? FileAttributeType == .typeDirectory
+    else { throw KeyValueStorageError.directoryNotWritable }
+    if restrictPermissions,
+       attributes[.posixPermissions] as? Int != 0o700 {
+        try fileManager.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: directory.path
+        )
+    }
+    guard fileManager.isWritableFile(atPath: directory.path),
+          fileManager.isExecutableFile(atPath: directory.path)
+    else { throw KeyValueStorageError.directoryNotWritable }
+}
+
 public struct DirectoryStorage: KeyValueStorage {
     @Dependency(\.persistentDirectory) var directory
 
@@ -279,6 +327,20 @@ public struct DirectoryStorage: KeyValueStorage {
         _ body: () async throws -> T
     ) async throws -> T {
         try await fileLock.withSharedAsync(body)
+    }
+
+    public func preflightMutation() throws {
+        // Strict, unlike the best-effort securing on reads:
+        // a directory or child file whose permissions
+        // cannot be secured would fail the write itself,
+        // so surface that before any work the write must
+        // complete. Forced past the once-per-process cache
+        // so a directory made read-only since it was
+        // secured is still caught.
+        try preflightWritableDirectory(
+            base, restrictPermissions: true
+        )
+        try Self.secure(base, force: true)
     }
 
     public func data(forKey key: String) throws -> Data? {
@@ -339,10 +401,10 @@ public struct DirectoryStorage: KeyValueStorage {
         }
     }
 
-    /// Restricts `base` to 0700 and the regular files inside it to 0600. Runs once per directory per process.
-    private static func secure(_ base: URL) throws {
+    /// Restricts `base` to 0700 and the regular files inside it to 0600. Runs once per directory per process unless forced.
+    private static func secure(_ base: URL, force: Bool = false) throws {
         let path = base.path
-        guard !securedDirectories.value.contains(path) else { return }
+        guard force || !securedDirectories.value.contains(path) else { return }
 
         let fileManager = FileManager.default
         do {
@@ -462,6 +524,17 @@ public struct KeychainStorage: KeyValueStorage {
         _ body: () async throws -> T
     ) async throws -> T {
         try await fileLock.withSharedAsync(body)
+    }
+
+    public func preflightMutation() throws {
+        // Values live in the Keychain; the directory
+        // prerequisite is the lock file's home staying
+        // writable and searchable, which holding the lock
+        // alone does not prove. Its existing permissions
+        // are the app container's, not ours to restrict.
+        try preflightWritableDirectory(
+            directory, restrictPermissions: false
+        )
     }
 
     private static func check(_ result: OSStatus, ignoreNotFound: Bool = false) throws {

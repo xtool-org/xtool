@@ -69,10 +69,10 @@ extension GrandSlamOperationRequest {
 
     static var endpoint: GrandSlamEndpoint { .lookup(\.gsService) }
 
-    // SRP init/complete and app-token requests can be replayed after
-    // a transient edge failure; unlike 2FA they send no prompt and
-    // consume no one-time code.
-    static var isReplaySafe: Bool { true }
+    // No replay default here: whether an operation may be
+    // replayed after an ambiguous transient failure is a
+    // per-operation decision each conformer states
+    // explicitly, not one inherited from this protocol.
 
     func configure(request: inout HTTPRequest, anisetteData: AnisetteData) {
         request.headerFields[.accept] = "*/*"
