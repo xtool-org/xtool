@@ -103,6 +103,14 @@ struct AuthOperation {
         AuthToken, (() throws -> Void)?
     ) {
         @Dependency(\.anisetteDataProvider) var anisetteProvider
+        // The password token is saved under the storage
+        // exclusion at the end of login, but a usable
+        // anisette cache lets authentication proceed
+        // without ever taking it: surface a lock that
+        // cannot be opened for writing now, before
+        // credentials, authentication and team selection,
+        // instead of after all of them succeed.
+        try anisetteProvider.preflightProvisioningMutation()
         // Capture the reset authority when the login begins,
         // before credential and 2FA waits, and bind every
         // request of this login to it: a device forgotten
@@ -245,18 +253,16 @@ struct AuthLogoutCommand: AsyncParsableCommand {
             try anisetteProvider.preflightProvisioningMutation()
             try await anisetteProvider.resetProvisioning()
             d.out.print("Forgot device")
-            if case .xcode = savedToken {
-                // The reset commit advanced the epoch the
-                // password token was bound to, so it is
-                // already invalidated; deleting the file is
-                // cleanup whose failure cannot leave it
-                // accepted.
-                try? AuthToken.clear()
-                d.out.print("Logged out")
-            } else if savedToken != nil {
-                // A key token is not epoch-bound: its
-                // deletion must still succeed, and a failure
-                // is recoverable by plain logout.
+            if savedToken != nil {
+                // Deletion must succeed before logout is
+                // reported, for a password token as much as
+                // a key token: the reset epoch makes this
+                // version reject a retained password token,
+                // but an older version reading the same slot
+                // checks only the provider ID and would hand
+                // it to Developer Services after a sequential
+                // rollback. A failure is recoverable by plain
+                // logout, which deletes the same bytes.
                 try AuthToken.clear()
                 d.out.print("Logged out")
             } else if try AuthToken.clearStored() {

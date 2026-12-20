@@ -268,11 +268,12 @@ public struct ADIDataProvider: AnisetteDataProvider {
     // authority from them so work bound to the pre-reset
     // epoch is still rejected beside them.
     private static let resetTombstoneKey = "XTLProvisioningResetTombstone"
-    // Recoverable copy of a complete legacy pair, written
-    // before a publish stages its marker over the routing
-    // key, so a publish interrupted before the V3 record
-    // lands does not destroy the only record. Cleared when
-    // the publish completes; reset deletes it too.
+    // Recoverable copy of the authoritative predecessor,
+    // written before a publish stages its marker over the
+    // routing key, so a publish interrupted before the V3
+    // record lands does not destroy the only record.
+    // Cleared when the publish completes; reset deletes
+    // it too.
     private static let legacyBackupKey = "XTLProvisioningLegacyBackup"
 
     private struct ProvisioningRecord: Codable {
@@ -301,21 +302,35 @@ public struct ADIDataProvider: AnisetteDataProvider {
         var stagedPublish: Bool?
     }
 
-    /// A legacy pair preserved across a staged publish,
-    /// stamped with the epoch the publish began in so a
-    /// reset since then — which advances the epoch before
-    /// deleting anything — invalidates it, and bound to
-    /// that publish's staging marker: a marker naming a
-    /// different publish must not resurrect this copy,
-    /// while the creating publish stopping before its V3
-    /// record lands leaves exactly that marker behind.
-    /// Nil only in copies written before the binding
-    /// existed; those are not recovered.
+    /// The authoritative predecessor preserved across a
+    /// staged publish, stamped with the epoch the publish
+    /// began in so a reset since then — which advances the
+    /// epoch before deleting anything — invalidates it,
+    /// and bound to that publish's staging marker: a marker
+    /// naming a different publish must not resurrect this
+    /// copy, while the creating publish stopping before
+    /// its V3 record lands leaves exactly that marker
+    /// behind. The full record is carried because a
+    /// nondefault predecessor exists only as a V3 record
+    /// behind its sentinel: staging the marker over that
+    /// sentinel otherwise leaves the reader refusing the
+    /// record with no recoverable copy. Nil only in copies
+    /// written before the record was carried, which held a
+    /// legacy pair and recover as one; a nil publishMarker
+    /// predates the binding and is not recovered. A copy
+    /// whose record a legacy-pair recovery would bind to
+    /// the wrong origin stamps its generation
+    /// "record:<epoch>": earlier readers compare the stamp
+    /// verbatim, so they refuse the copy instead of
+    /// recovering its blob under the legacy origin, while
+    /// this reader accepts the tag only beside the record
+    /// it names.
     private struct LegacyBackup: Codable {
         var routingInfo: UInt64
         var provisioningInfo: Data
         var generation: String
         var publishMarker: String?
+        var record: ProvisioningRecord?
     }
 
     /// Another fetch committed a record while this one was
@@ -767,17 +782,19 @@ public struct ADIDataProvider: AnisetteDataProvider {
 
         // A publish interrupted after staging its marker
         // over the routing key but before the V3 record
-        // landed leaves the previous legacy pair recoverable
-        // only from its preserved copy. Restore it only on
-        // reset-aware evidence: the marker still in place
-        // (a reset deletes routing, so this is an
-        // interrupted publish, not a forgotten device), the
-        // copy stamped with the current epoch (a reset since
-        // the publish began advances the epoch and
-        // invalidates it) and its blob not named by a reset
-        // tombstone. The copy carries the blob itself, so
-        // recovery does not depend on the legacy blob key
-        // still holding it.
+        // landed leaves the predecessor recoverable only
+        // from its preserved copy: a legacy pair lost its
+        // routing, and a nondefault record's sentinel was
+        // overwritten, so the reader above refuses it.
+        // Restore the copy only on reset-aware evidence:
+        // the marker still in place (a reset deletes
+        // routing, so this is an interrupted publish, not
+        // a forgotten device), the copy stamped with the
+        // current epoch (a reset since the publish began
+        // advances the epoch and invalidates it) and its
+        // blob not named by a reset tombstone. The copy
+        // carries the blob itself, so recovery does not
+        // depend on the legacy blob key still holding it.
         func recoveredLegacyBackup() throws -> ProvisioningRecord? {
             guard let legacyRouting,
                   let data = try storage.data(
@@ -792,11 +809,26 @@ public struct ADIDataProvider: AnisetteDataProvider {
                   // different publish's marker beside a stale
                   // copy proves nothing about this pair.
                   backup.publishMarker == legacyRouting,
-                  backup.generation == (try generation()),
                   !tombstoneDigests.contains(
                       Self.digest(of: backup.provisioningInfo)
                   )
             else { return nil }
+            let currentGeneration = try generation()
+            guard backup.generation == currentGeneration
+                    || (backup.record != nil
+                        && backup.generation
+                            == "record:" + currentGeneration)
+            else { return nil }
+            if let record = backup.record {
+                // The carried record must be the predecessor
+                // the copy's own fields name; a mismatch is
+                // corrupt evidence and recovers nothing.
+                guard record.routingInfo == backup.routingInfo,
+                      record.provisioningInfo
+                        == backup.provisioningInfo
+                else { return nil }
+                return record
+            }
             return adoptableLegacy(ProvisioningRecord(
                 routingInfo: backup.routingInfo,
                 provisioningInfo: backup.provisioningInfo,
@@ -986,28 +1018,38 @@ public struct ADIDataProvider: AnisetteDataProvider {
             (Self.routingInfoKey, try storage.data(forKey: Self.routingInfoKey)),
             (Self.legacyBackupKey, try storage.data(forKey: Self.legacyBackupKey)),
         ]
-        // Preserve a recoverable copy of a complete legacy
-        // pair before the staging marker overwrites its
-        // routing: when that pair is the only record, a
-        // publish interrupted before the V3 record lands
-        // would otherwise destroy it. Encoded before
-        // mutating anything, like the record itself, and
-        // bound to this publish's marker so only this
-        // publish stopping early can recover it.
+        // Preserve a recoverable copy of the authoritative
+        // predecessor before the staging marker overwrites
+        // the routing key: a publish interrupted before the
+        // V3 record lands would otherwise destroy a legacy
+        // pair's routing and a nondefault record's sentinel
+        // alike, leaving neither readable. Only what
+        // loadRecord accepts right now — under the same
+        // exclusion, on the state the conditional publish
+        // just verified — is preserved, so a record an
+        // older binary already forgot, whose legacy keys it
+        // cleared, is never resurrected from this copy.
+        // Encoded before mutating anything, like the record
+        // itself, and bound to this publish's marker so
+        // only this publish stopping early can recover it.
         let marker = Self.stagingMarker(for: record)
         let legacyBackup: Data? = try {
-            guard let blob = previous[1].value,
-                  let routing = previous[2].value,
-                  let routingInfo = UInt64(
-                      String(decoding: routing, as: UTF8.self)
-                  ),
+            guard let predecessor = try loadRecord(),
                   let generation = record.generation
             else { return nil }
+            // Tag the stamp when recovering this copy as a
+            // legacy pair would assign the wrong origin
+            // (see LegacyBackup).
+            let legacySafe = !rawProvider.tracksProvisioningOrigin
+                || predecessor.origin
+                    == rawProvider.legacyProvisioningOrigin
             return try JSONEncoder().encode(LegacyBackup(
-                routingInfo: routingInfo,
-                provisioningInfo: blob,
-                generation: generation,
-                publishMarker: marker
+                routingInfo: predecessor.routingInfo,
+                provisioningInfo: predecessor.provisioningInfo,
+                generation: legacySafe
+                    ? generation : "record:" + generation,
+                publishMarker: marker,
+                record: predecessor
             ))
         }()
         // Values this save writes, per key, so restoration only
