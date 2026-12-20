@@ -973,6 +973,41 @@ public struct ADIDataProvider: AnisetteDataProvider {
                record.generation != nil {
                 return record
             }
+            // Deferred mirror: the legacy keys retain a
+            // predecessor pair whole beside this record,
+            // bound to it by the preserved copy (see
+            // LegacyBackup). The epoch stamps prove no
+            // reset intervened, and the retained pair
+            // matching the copy proves it is the pair a
+            // publish retained, not legacy state written
+            // after a downgrade. The copy's stamp takes
+            // the record: form when the predecessor it
+            // preserved was not itself legacy-readable.
+            // This holds for a nondefault record too: its
+            // publish carries the predecessor's binding
+            // forward, so stopping after the copy or the
+            // record landed, before the legacy cleanup,
+            // still reads the committed record instead of
+            // adopting the retained pair over it. The
+            // complete V3 record is authoritative here;
+            // the retained pair stays consistent for an
+            // older binary, never a mixed mirror.
+            if let legacyPair, let storedBackup,
+               let deferred = storedBackup.deferredMirror,
+               deferred.provisioningInfo
+                   == legacyPair.provisioningInfo,
+               deferred.routingInfo == legacyPair.routingInfo,
+               record.routingInfo != legacyPair.routingInfo,
+               record.generation == (try generation()),
+               storedBackup.generation == record.generation
+                   || storedBackup.generation
+                       == "record:" + (record.generation ?? ""),
+               storedBackup.publishMarker
+                   == Self.stagingMarker(for: record)
+                   || storedBackup.supersededMarker
+                       == Self.stagingMarker(for: record) {
+                return record
+            }
             // Mirrored records are those from the historical
             // default server, or from a provider that does not
             // track origins; they are mirrored into the legacy
@@ -1009,31 +1044,6 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 if legacyRouting == nil, legacyInfo != nil,
                    record.generation != nil,
                    record.stagedPublish != true {
-                    return record
-                }
-                // Deferred mirror: the legacy keys retain
-                // the predecessor pair whole beside this
-                // record, bound to it by the preserved copy
-                // (see LegacyBackup). The epoch stamps prove
-                // no reset intervened, and the retained pair
-                // matching the copy proves it is the pair
-                // the publish retained, not legacy state
-                // written after a downgrade. The complete
-                // V3 record is authoritative here; the
-                // retained pair stays consistent for an
-                // older binary, never a mixed mirror.
-                if let legacyPair, let storedBackup,
-                   let deferred = storedBackup.deferredMirror,
-                   deferred.provisioningInfo
-                       == legacyPair.provisioningInfo,
-                   deferred.routingInfo == legacyPair.routingInfo,
-                   record.routingInfo != legacyPair.routingInfo,
-                   record.generation == storedBackup.generation,
-                   storedBackup.generation == (try generation()),
-                   storedBackup.publishMarker
-                       == Self.stagingMarker(for: record)
-                       || storedBackup.supersededMarker
-                           == Self.stagingMarker(for: record) {
                     return record
                 }
                 return try adoptableLegacy(legacyPair)
@@ -1192,12 +1202,17 @@ public struct ADIDataProvider: AnisetteDataProvider {
         // The complete legacy pair this publish retains
         // or mirrors over, carried in the preserved copy
         // so an interruption beside it recovers the pair
-        // whole, saved UUID included. It stays in the
-        // copy after the publish only when the mirror
-        // is deferred; a completed mirror clears it.
+        // whole, saved UUID included. A nondefault
+        // replacement carries its predecessor's binding
+        // forward the same way, even though its own
+        // legacy cleanup is unchanged: stopping after
+        // the copy, or after the record, landed must
+        // not strand the committed predecessor behind
+        // the retained pair. It stays in the copy after
+        // the publish only when the mirror is deferred;
+        // a completed mirror or cleanup clears it.
         let retainedPair: ProvisioningRecord? = try {
-            guard isMirrored, predecessorLegacySafe,
-                  let predecessor,
+            guard let predecessor,
                   let legacyBlob,
                   let legacyRoutingValue,
                   let tombstoneDigests
@@ -1223,13 +1238,20 @@ public struct ADIDataProvider: AnisetteDataProvider {
                let deferred = existing.deferredMirror,
                deferred.provisioningInfo == legacyBlob,
                deferred.routingInfo == legacyRoutingValue,
-               existing.generation == startGeneration,
+               existing.generation == startGeneration
+                   || existing.generation
+                       == "record:" + startGeneration,
                existing.publishMarker
                    == Self.stagingMarker(for: predecessor)
                    || existing.supersededMarker
                        == Self.stagingMarker(for: predecessor) {
                 return deferred
             }
+            // Only a rollback-readable predecessor's pair
+            // may be synthesized from the legacy keys; a
+            // nondefault predecessor beside an unbound
+            // pair carries nothing forward.
+            guard predecessorLegacySafe else { return nil }
             if predecessor.provisioningInfo == legacyBlob {
                 var retained = predecessor
                 retained.routingInfo = legacyRoutingValue
@@ -1242,7 +1264,11 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 localUserUID: localUserUID
             )
         }()
-        let deferMirror = retainedPair != nil
+        // Only a mirrored replacement defers its mirror;
+        // a nondefault replacement still cleans the
+        // legacy keys up, carrying the binding above
+        // purely as interruption evidence.
+        let deferMirror = isMirrored && retainedPair != nil
             && legacyRoutingValue != record.routingInfo
         // Numeric routing that differs from the
         // replacement's and is not retained whole beside

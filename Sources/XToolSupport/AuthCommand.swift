@@ -269,7 +269,26 @@ struct AuthLogoutCommand: AsyncParsableCommand {
             } catch let error
                 as ResetProvisioningNotCommittedError {
                 if let storedCredential {
-                    try? AuthToken.restoreBytes(storedCredential)
+                    do {
+                        try AuthToken.restoreBytes(
+                            storedCredential
+                        )
+                    } catch let restoreError {
+                        // The reset did not commit, but the
+                        // credential removed ahead of it
+                        // could not be put back: report
+                        // both failures, since the saved
+                        // login is gone and the user must
+                        // log in again.
+                        throw Console.Error(
+                            "Reset did not commit: "
+                                + "\(error.underlying). "
+                                + "The saved login could not "
+                                + "be restored "
+                                + "(\(restoreError)); "
+                                + "log in again."
+                        )
+                    }
                 }
                 throw error.underlying
             }
