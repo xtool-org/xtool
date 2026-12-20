@@ -1286,12 +1286,28 @@ public struct ADIDataProvider: AnisetteDataProvider {
         // the retained pair whole, the V3 record is
         // authoritative here, and the preserved copy
         // binds the two until a later publish mirrors
-        // or a reset forgets both.
+        // or a reset forgets both. Deferral also
+        // requires the retained pair's saved UUID to
+        // be the one the legacy keys carry: an older
+        // binary pairs the retained blob with the
+        // XTLLocalUserUID value, so a retained record
+        // saved under a different UUID (concurrent
+        // init() calls writing different values) would
+        // be sent with the wrong identity. Declining
+        // instead mirrors or cleans up as before, and
+        // rollback provisions fresh rather than reuse
+        // a mismatched pair. The key itself is never
+        // rewritten: it also sets this provider's
+        // device identity.
         let retainedRollbackReadable = retainedPair.map {
             !rawProvider.tracksProvisioningOrigin
                 || $0.origin == rawProvider.legacyProvisioningOrigin
         } ?? false
+        let retainedUUIDMatchesKey = retainedPair.map {
+            ($0.localUserUID ?? localUserUID) == localUserUID
+        } ?? false
         let deferMirror = retainedPair != nil
+            && retainedUUIDMatchesKey
             && (isMirrored
                 ? legacyRoutingValue != record.routingInfo
                 : retainedRollbackReadable)
