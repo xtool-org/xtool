@@ -76,6 +76,24 @@ private final class RecordingRawADIProvider: RawADIProvider, @unchecked Sendable
     }
 }
 
+private struct FailingKeyValueStorage: KeyValueStorage {
+    let underlying: MemoryKeyValueStorage
+    let failingKey: String
+    let failWrites: Bool
+
+    private struct Failure: Error {}
+
+    func data(forKey key: String) throws -> Data? {
+        if key == failingKey, !failWrites { throw Failure() }
+        return try underlying.data(forKey: key)
+    }
+
+    func setData(_ data: Data?, forKey key: String) throws {
+        if key == failingKey, failWrites { throw Failure() }
+        try underlying.setData(data, forKey: key)
+    }
+}
+
 struct AnisetteDataTests {
     @Test(arguments: [
         (0.0, "1970-01-01T00:00:00Z"),
@@ -275,6 +293,190 @@ struct AnisetteDataTests {
 
         #expect(provisioningData?.routingInfo == 123)
         #expect(provisioningData?.adiPb == predecessorBlob)
+    }
+
+    @Test
+    func deferredMirrorKeepsPredecessorPairAndUsesReplacement()
+        throws
+    {
+        // A mirrored replacement whose routing differs
+        // from the predecessor pair's: the legacy keys
+        // retain that pair whole for an older binary —
+        // never the replacement blob beside the
+        // predecessor's routing — while this version
+        // reads the complete V3 replacement bound to the
+        // retained pair by the preserved copy.
+        let storage = MemoryKeyValueStorage()
+        let predecessorID = UUID()
+        let replacementID = UUID()
+        let predecessorBlob = Data([1, 2, 3])
+        let replacementBlob = Data([4, 5, 6])
+        let predecessor: [String: Any] = [
+            "routingInfo": 123,
+            "provisioningInfo": predecessorBlob.base64EncodedString(),
+            "origin": "https://old-issuer.example",
+            "localUserUID": predecessorID.uuidString,
+        ]
+        let replacement: [String: Any] = [
+            "routingInfo": 456,
+            "provisioningInfo": replacementBlob.base64EncodedString(),
+            "origin": "https://old-issuer.example",
+            "generation": "0",
+            "stagedPublish": true,
+            "localUserUID": replacementID.uuidString,
+        ]
+        let backup: [String: Any] = [
+            "routingInfo": 123,
+            "provisioningInfo": predecessorBlob.base64EncodedString(),
+            "generation": "0",
+            "publishMarker": "v3-staging:\(digest(replacementBlob))",
+            "record": predecessor,
+            "deferredMirror": predecessor,
+        ]
+
+        try storage.setString(UUID().uuidString, forKey: "XTLLocalUserUID")
+        try storage.setString("mac-omnisette", forKey: "XTLADIProviderID")
+        try storage.setData(predecessorBlob, forKey: "XTLProvisioningInfo")
+        try storage.setString("123", forKey: "XTLRoutingInfo")
+        try storage.setData(
+            JSONSerialization.data(withJSONObject: replacement),
+            forKey: "XTLProvisioningRecordV3"
+        )
+        try storage.setData(
+            JSONSerialization.data(withJSONObject: backup),
+            forKey: "XTLProvisioningLegacyBackup"
+        )
+
+        let provisioningData = withDependencies {
+            $0.keyValueStorage = storage
+            $0.rawADIProvider = RecordingRawADIProvider(
+                legacyOrigin: "https://old-issuer.example"
+            )
+        } operation: {
+            ADIDataProvider().provisioningData()
+        }
+
+        #expect(provisioningData?.routingInfo == 456)
+        #expect(provisioningData?.adiPb == replacementBlob)
+        #expect(provisioningData?.localUserUID == replacementID)
+    }
+
+    @Test
+    func interruptedMirrorRecoversPredecessorSavedUUID() throws {
+        // A replacement interrupted after its V3 record
+        // landed but before its blob did, beside the
+        // predecessor's complete pair: the pair is
+        // recovered whole, with the predecessor's saved
+        // UUID rather than this process's.
+        let storage = MemoryKeyValueStorage()
+        let predecessorID = UUID()
+        let predecessorBlob = Data([1, 2, 3])
+        let replacementBlob = Data([4, 5, 6])
+        let predecessor: [String: Any] = [
+            "routingInfo": 123,
+            "provisioningInfo": predecessorBlob.base64EncodedString(),
+            "origin": "https://old-issuer.example",
+            "localUserUID": predecessorID.uuidString,
+        ]
+        let replacement: [String: Any] = [
+            "routingInfo": 123,
+            "provisioningInfo": replacementBlob.base64EncodedString(),
+            "origin": "https://old-issuer.example",
+            "generation": "0",
+            "stagedPublish": true,
+        ]
+        let backup: [String: Any] = [
+            "routingInfo": 123,
+            "provisioningInfo": predecessorBlob.base64EncodedString(),
+            "generation": "0",
+            "publishMarker": "v3-staging:\(digest(replacementBlob))",
+            "record": predecessor,
+            "deferredMirror": predecessor,
+        ]
+
+        try storage.setString(UUID().uuidString, forKey: "XTLLocalUserUID")
+        try storage.setString("mac-omnisette", forKey: "XTLADIProviderID")
+        try storage.setData(predecessorBlob, forKey: "XTLProvisioningInfo")
+        try storage.setString("123", forKey: "XTLRoutingInfo")
+        try storage.setData(
+            JSONSerialization.data(withJSONObject: replacement),
+            forKey: "XTLProvisioningRecordV3"
+        )
+        try storage.setData(
+            JSONSerialization.data(withJSONObject: backup),
+            forKey: "XTLProvisioningLegacyBackup"
+        )
+
+        let provisioningData = withDependencies {
+            $0.keyValueStorage = storage
+            $0.rawADIProvider = RecordingRawADIProvider(
+                legacyOrigin: "https://old-issuer.example"
+            )
+        } operation: {
+            ADIDataProvider().provisioningData()
+        }
+
+        #expect(provisioningData?.routingInfo == 123)
+        #expect(provisioningData?.adiPb == predecessorBlob)
+        #expect(provisioningData?.localUserUID == predecessorID)
+    }
+
+    @Test
+    func resetFailureDistinguishesCommitment() throws {
+        // Only a failure before the commit write is
+        // known not to have committed; a failure of the
+        // commit write itself, or of cleanup after it,
+        // must not read as a reset that did not happen.
+        func resetError(
+            failingKey: String, failWrites: Bool
+        ) throws -> Error? {
+            let storage = MemoryKeyValueStorage()
+            try storage.setString(
+                UUID().uuidString, forKey: "XTLLocalUserUID"
+            )
+            try storage.setString(
+                "mac-omnisette", forKey: "XTLADIProviderID"
+            )
+            try storage.setData(
+                Data([1, 2, 3]), forKey: "XTLProvisioningInfo"
+            )
+            try storage.setString("123", forKey: "XTLRoutingInfo")
+            let failing = FailingKeyValueStorage(
+                underlying: storage,
+                failingKey: failingKey,
+                failWrites: failWrites
+            )
+            return withDependencies {
+                $0.keyValueStorage = failing
+                $0.rawADIProvider = RecordingRawADIProvider()
+            } operation: {
+                do {
+                    try ADIDataProvider().resetProvisioning()
+                    return nil
+                } catch {
+                    return error
+                }
+            }
+        }
+
+        let precommit = try resetError(
+            failingKey: "XTLProvisioningGeneration",
+            failWrites: false
+        )
+        #expect(precommit is ResetProvisioningNotCommittedError)
+
+        let commitWrite = try resetError(
+            failingKey: "XTLProvisioningResetTombstone",
+            failWrites: true
+        )
+        #expect(commitWrite != nil)
+        #expect(!(commitWrite is ResetProvisioningNotCommittedError))
+
+        let cleanup = try resetError(
+            failingKey: "XTLRoutingInfo", failWrites: true
+        )
+        #expect(cleanup != nil)
+        #expect(!(cleanup is ResetProvisioningNotCommittedError))
     }
 
     private func digest(_ data: Data) -> String {

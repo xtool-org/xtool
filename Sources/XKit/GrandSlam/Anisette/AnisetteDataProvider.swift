@@ -28,7 +28,16 @@ public protocol AnisetteDataProvider: Sendable {
     /// would fail closed.
     func preflightProvisioningMutation() throws
 
-    // This is a suggestion and not a requirement.
+    /// Forgets the provisioning device. A throw of
+    /// `ResetProvisioningNotCommittedError` is the only
+    /// outcome known not to have committed: the previous
+    /// state stays authoritative and callers may restore
+    /// what they removed ahead of the reset. Any other
+    /// throw means the reset committed or its outcome is
+    /// uncertain — including a failure of the commit
+    /// write itself — so pre-reset state must stay
+    /// removed rather than be restored beside a device
+    /// that may already be forgotten.
     func resetProvisioning() async throws
     func provisioningData() -> ProvisioningData?
 
@@ -49,6 +58,16 @@ public protocol AnisetteDataProvider: Sendable {
     func fetchAnisetteData(
         boundToResetAuthority authority: String?
     ) async throws -> AnisetteData
+}
+
+/// The reset failed before its commit write was
+/// attempted, so it is known not to have committed.
+public struct ResetProvisioningNotCommittedError: Error {
+    public let underlying: Error
+
+    public init(underlying: Error) {
+        self.underlying = underlying
+    }
 }
 
 public struct ProvisioningData: Hashable, Codable, Sendable {

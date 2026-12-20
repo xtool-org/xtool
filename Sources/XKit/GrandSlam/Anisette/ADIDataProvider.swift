@@ -338,7 +338,23 @@ public struct ADIDataProvider: AnisetteDataProvider {
     /// copy before that marker moves must not strand a
     /// predecessor — a legacy pair above all, which has
     /// no V3 record to match the copy against — behind a
-    /// marker naming the earlier publish.
+    /// marker naming the earlier publish. When a
+    /// mirrored replacement's
+    /// routing differs from the numeric routing of the
+    /// legacy pair an older binary can read, the mirror is
+    /// deferred instead of written: the legacy keys keep
+    /// the predecessor pair whole, so no interruption can
+    /// expose the replacement blob beside the
+    /// predecessor's routing, and deferredMirror carries
+    /// that pair's complete record. The copy then stays
+    /// after the publish as the evidence binding the
+    /// retained pair to the V3 record — publishMarker
+    /// naming it, or supersededMarker naming the V3
+    /// record a further replacement had not yet replaced
+    /// when it stopped — so this reader accepts the V3
+    /// record beside the retained pair, while a pair an
+    /// older binary wrote after forgetting the device
+    /// does not match deferredMirror and wins instead.
     private struct LegacyBackup: Codable {
         var routingInfo: UInt64
         var provisioningInfo: Data
@@ -346,6 +362,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
         var publishMarker: String?
         var record: ProvisioningRecord?
         var supersededMarker: String?
+        var deferredMirror: ProvisioningRecord?
     }
 
     /// Another fetch committed a record while this one was
@@ -785,7 +802,23 @@ public struct ADIDataProvider: AnisetteDataProvider {
         else { return nil }
         let legacyInfo = try storage.data(forKey: Self.provisioningKey)
         let legacyRouting = try storage.string(forKey: Self.routingInfoKey)
-        let legacyPair: ProvisioningRecord? = {
+        // A corrupt record must not brick login forever: it
+        // reads as absent and the legacy pair or fresh
+        // provisioning takes over. Storage read errors
+        // still throw.
+        let storedRecord = try storage.data(
+            forKey: Self.recordKey
+        ).flatMap {
+            try? JSONDecoder().decode(
+                ProvisioningRecord.self, from: $0
+            )
+        }
+        let storedBackup = try storage.data(
+            forKey: Self.legacyBackupKey
+        ).flatMap {
+            try? JSONDecoder().decode(LegacyBackup.self, from: $0)
+        }
+        let rawLegacyPair: ProvisioningRecord? = {
             guard let legacyInfo, let legacyRouting,
                   let routingInfo = UInt64(legacyRouting),
                   !tombstoneDigests.contains(Self.digest(of: legacyInfo))
@@ -797,6 +830,41 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 localUserUID: localUserUID
             )
         }()
+        // The preserved copy binds the legacy pair to the
+        // publish that retained or interrupted beside it:
+        // stamped with the current epoch (a reset since
+        // advances the epoch and invalidates it), its
+        // marker naming the stored V3 record, and a carried
+        // record matching the pair whole. Only on that
+        // evidence is the pair the predecessor the copy
+        // preserved, recoverable with its saved UUID
+        // instead of this process's; a pair written after
+        // a downgrade matches no carried record.
+        func preservedPairRecord() throws -> ProvisioningRecord? {
+            guard let rawLegacyPair, let storedRecord,
+                  let storedBackup,
+                  storedBackup.publishMarker
+                    == Self.stagingMarker(for: storedRecord)
+                    || storedBackup.supersededMarker
+                        == Self.stagingMarker(for: storedRecord),
+                  let preserved = [
+                      storedBackup.record,
+                      storedBackup.deferredMirror,
+                  ].compactMap({ $0 }).first(where: {
+                      $0.provisioningInfo
+                          == rawLegacyPair.provisioningInfo
+                          && $0.routingInfo
+                              == rawLegacyPair.routingInfo
+                          && (!rawProvider
+                              .tracksProvisioningOrigin
+                              || $0.origin == rawProvider
+                                  .legacyProvisioningOrigin)
+                  }),
+                  storedBackup.generation == (try generation())
+            else { return nil }
+            return preserved
+        }
+        let legacyPair = try preservedPairRecord() ?? rawLegacyPair
 
         // A publish interrupted after staging its marker
         // over the routing key but before the V3 record
@@ -815,12 +883,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
         // depend on the legacy blob key still holding it.
         func recoveredLegacyBackup() throws -> ProvisioningRecord? {
             guard let legacyRouting,
-                  let data = try storage.data(
-                      forKey: Self.legacyBackupKey
-                  ),
-                  let backup = try? JSONDecoder().decode(
-                      LegacyBackup.self, from: data
-                  ),
+                  let backup = storedBackup,
                   !tombstoneDigests.contains(
                       Self.digest(of: backup.provisioningInfo)
                   )
@@ -832,18 +895,8 @@ public struct ADIDataProvider: AnisetteDataProvider {
             // still authoritative only if it exactly matches the
             // current V3 record; the epoch and tombstone checks
             // below still reject records invalidated by reset.
-            let backupMatchesCurrentRecord: Bool
-            if let backupRecord = backup.record,
-               let currentData = try storage.data(
-                   forKey: Self.recordKey
-               ),
-               let currentRecord = try? JSONDecoder().decode(
-                   ProvisioningRecord.self, from: currentData
-               ) {
-                backupMatchesCurrentRecord = backupRecord == currentRecord
-            } else {
-                backupMatchesCurrentRecord = false
-            }
+            let backupMatchesCurrentRecord =
+                backup.record != nil && backup.record == storedRecord
             guard backup.publishMarker == legacyRouting
                     || backup.supersededMarker == legacyRouting
                     || backupMatchesCurrentRecord
@@ -872,11 +925,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
             ))
         }
 
-        if let data = try storage.data(forKey: Self.recordKey),
-           // A corrupt record must not brick login forever: treat
-           // it as absent and fall through to the legacy pair or
-           // fresh provisioning. Storage read errors still throw.
-           let record = try? JSONDecoder().decode(ProvisioningRecord.self, from: data) {
+        if let record = storedRecord {
             // A record a reset named was forgotten even if
             // it carries no epoch stamp (written before
             // stamping existed) and the reset stopped before
@@ -960,6 +1009,31 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 if legacyRouting == nil, legacyInfo != nil,
                    record.generation != nil,
                    record.stagedPublish != true {
+                    return record
+                }
+                // Deferred mirror: the legacy keys retain
+                // the predecessor pair whole beside this
+                // record, bound to it by the preserved copy
+                // (see LegacyBackup). The epoch stamps prove
+                // no reset intervened, and the retained pair
+                // matching the copy proves it is the pair
+                // the publish retained, not legacy state
+                // written after a downgrade. The complete
+                // V3 record is authoritative here; the
+                // retained pair stays consistent for an
+                // older binary, never a mixed mirror.
+                if let legacyPair, let storedBackup,
+                   let deferred = storedBackup.deferredMirror,
+                   deferred.provisioningInfo
+                       == legacyPair.provisioningInfo,
+                   deferred.routingInfo == legacyPair.routingInfo,
+                   record.routingInfo != legacyPair.routingInfo,
+                   record.generation == storedBackup.generation,
+                   storedBackup.generation == (try generation()),
+                   storedBackup.publishMarker
+                       == Self.stagingMarker(for: record)
+                       || storedBackup.supersededMarker
+                           == Self.stagingMarker(for: record) {
                     return record
                 }
                 return try adoptableLegacy(legacyPair)
@@ -1084,25 +1158,102 @@ public struct ADIDataProvider: AnisetteDataProvider {
         // A predecessor an older binary can read — the
         // historical default origin, or a provider that
         // does not track origins — stays readable through
-        // the legacy keys until the replacement blob
-        // lands: staging the marker over its numeric
-        // routing would strand that pair behind routing
-        // the older binary cannot use, so a sequential
-        // rollback during the publish would provision a
-        // new device and the preserved predecessor would
-        // lose to it on return. Without the marker every
-        // interruption point still resolves: before the
-        // blob lands the complete predecessor pair is
-        // authoritative on both versions, after it the
-        // complete V3 record is, and the final routing
-        // write completes the pair. The marker is staged
-        // only when there is no rollback-readable
-        // predecessor to strand.
+        // the legacy keys: staging the marker over its
+        // numeric routing would strand that pair behind
+        // routing the older binary cannot use, so a
+        // sequential rollback during the publish would
+        // provision a new device and the preserved
+        // predecessor would lose to it on return. The
+        // marker is staged only when no complete
+        // rollback-readable pair is retained beside the
+        // publish.
         let predecessorLegacySafe = predecessor.map {
             !rawProvider.tracksProvisioningOrigin
                 || $0.origin == rawProvider.legacyProvisioningOrigin
         } ?? false
+        // Mirroring a replacement whose routing differs
+        // from the retained pair's numeric routing can
+        // never be made atomic across the two legacy
+        // keys: either write order stops between them
+        // with a usable mixed pair an older binary would
+        // accept. Defer that mirror instead — the legacy
+        // keys keep the predecessor pair whole for the
+        // older binary, the V3 record is authoritative
+        // here, and the preserved copy binds the two
+        // (see LegacyBackup). Equal routing mirrors as
+        // before: the replacement blob beside it is the
+        // complete pair at every interruption point.
+        let legacyBlob = try storage.data(
+            forKey: Self.provisioningKey
+        )
+        let legacyRoutingValue = try storage.string(
+            forKey: Self.routingInfoKey
+        ).flatMap { UInt64($0) }
+        // The complete legacy pair this publish retains
+        // or mirrors over, carried in the preserved copy
+        // so an interruption beside it recovers the pair
+        // whole, saved UUID included. It stays in the
+        // copy after the publish only when the mirror
+        // is deferred; a completed mirror clears it.
+        let retainedPair: ProvisioningRecord? = try {
+            guard isMirrored, predecessorLegacySafe,
+                  let predecessor,
+                  let legacyBlob,
+                  let legacyRoutingValue,
+                  let tombstoneDigests
+                      = try resetTombstoneDigests(),
+                  !tombstoneDigests.contains(
+                      Self.digest(of: legacyBlob)
+                  )
+            else { return nil }
+            if predecessor.provisioningInfo == legacyBlob,
+               predecessor.routingInfo == legacyRoutingValue {
+                return predecessor
+            }
+            // A further replacement beside an already
+            // deferred mirror: carry the retained pair
+            // forward only on the evidence that bound it
+            // to the predecessor being replaced.
+            if let data = try storage.data(
+                   forKey: Self.legacyBackupKey
+               ),
+               let existing = try? JSONDecoder().decode(
+                   LegacyBackup.self, from: data
+               ),
+               let deferred = existing.deferredMirror,
+               deferred.provisioningInfo == legacyBlob,
+               deferred.routingInfo == legacyRoutingValue,
+               existing.generation == startGeneration,
+               existing.publishMarker
+                   == Self.stagingMarker(for: predecessor)
+                   || existing.supersededMarker
+                       == Self.stagingMarker(for: predecessor) {
+                return deferred
+            }
+            if predecessor.provisioningInfo == legacyBlob {
+                var retained = predecessor
+                retained.routingInfo = legacyRoutingValue
+                return retained
+            }
+            return ProvisioningRecord(
+                routingInfo: legacyRoutingValue,
+                provisioningInfo: legacyBlob,
+                origin: rawProvider.legacyProvisioningOrigin,
+                localUserUID: localUserUID
+            )
+        }()
+        let deferMirror = retainedPair != nil
+            && legacyRoutingValue != record.routingInfo
+        // Numeric routing that differs from the
+        // replacement's and is not retained whole beside
+        // it — no complete pair, or a pair a reset named
+        // — is invalidated with the marker before the
+        // blob moves, so no interruption pairs the
+        // replacement blob with that routing.
         let stageMarker = !predecessorLegacySafe
+            || (isMirrored && !deferMirror
+                && legacyRoutingValue != nil
+                && legacyRoutingValue != record.routingInfo)
         let legacyBackup: Data? = try {
             guard let predecessor,
                   let generation = record.generation
@@ -1121,8 +1272,25 @@ public struct ADIDataProvider: AnisetteDataProvider {
             let currentRouting = try storage.string(
                 forKey: Self.routingInfoKey
             )
-            let supersededMarker = currentRouting.flatMap {
-                $0.hasPrefix("v3-staging:") ? $0 : nil
+            // Beside a deferred mirror the retained pair
+            // is not the predecessor's own, so the marker
+            // naming the predecessor's record is carried
+            // instead: a publish stopping before its V3
+            // record lands leaves that record bound to
+            // the retained pair, not stranded behind it.
+            let supersededMarker: String?
+            if let retainedPair,
+               retainedPair.provisioningInfo
+                   != predecessor.provisioningInfo
+                   || retainedPair.routingInfo
+                       != predecessor.routingInfo {
+                supersededMarker = Self.stagingMarker(
+                    for: predecessor
+                )
+            } else {
+                supersededMarker = currentRouting.flatMap {
+                    $0.hasPrefix("v3-staging:") ? $0 : nil
+                }
             }
             return try JSONEncoder().encode(LegacyBackup(
                 routingInfo: predecessor.routingInfo,
@@ -1131,7 +1299,8 @@ public struct ADIDataProvider: AnisetteDataProvider {
                     ? generation : "record:" + generation,
                 publishMarker: marker,
                 record: predecessor,
-                supersededMarker: supersededMarker
+                supersededMarker: supersededMarker,
+                deferredMirror: retainedPair
             ))
         }()
         // Values this save writes, per key, so restoration only
@@ -1139,13 +1308,15 @@ public struct ADIDataProvider: AnisetteDataProvider {
         // another process committed meanwhile.
         var written: [String: Set<Data?>] = [
             Self.recordKey: [encoded],
-            Self.provisioningKey: [
-                isMirrored ? record.provisioningInfo : nil
-            ],
-            Self.routingInfoKey: stageMarker
-                ? [Data(marker.utf8), Data(routingValue.utf8)]
-                : [Data(routingValue.utf8)],
         ]
+        if !deferMirror {
+            written[Self.provisioningKey] = [
+                isMirrored ? record.provisioningInfo : nil
+            ]
+            written[Self.routingInfoKey] = stageMarker
+                ? [Data(marker.utf8), Data(routingValue.utf8)]
+                : [Data(routingValue.utf8)]
+        }
         if let legacyBackup {
             // The preserved copy, and its removal once the
             // publish completes.
@@ -1198,21 +1369,35 @@ public struct ADIDataProvider: AnisetteDataProvider {
             // predecessor pair — identifies the state a reader
             // may recover from.
             try storage.setData(encoded, forKey: Self.recordKey)
-            if isMirrored {
+            if deferMirror {
+                // The legacy keys keep the predecessor pair
+                // whole and the preserved copy stays as the
+                // evidence binding it to this record (see
+                // LegacyBackup): no legacy write here can
+                // expose this blob beside the predecessor's
+                // routing, at any interruption point.
+            } else if isMirrored {
                 try storage.setData(
                     record.provisioningInfo, forKey: Self.provisioningKey
                 )
+                try storage.setString(
+                    routingValue, forKey: Self.routingInfoKey
+                )
+                // The V3 record is recoverable now; the
+                // preserved legacy copy must not outlive
+                // the publish.
+                try removeIfPresent(Self.legacyBackupKey)
             } else {
                 // No rollback-readable pair for a nondefault
                 // record: remove the blob, then leave the
                 // sentinel an older binary's reset would remove
                 // (see loadRecord).
                 try removeIfPresent(Self.provisioningKey)
+                try storage.setString(
+                    routingValue, forKey: Self.routingInfoKey
+                )
+                try removeIfPresent(Self.legacyBackupKey)
             }
-            try storage.setString(routingValue, forKey: Self.routingInfoKey)
-            // The V3 record is recoverable now; the preserved
-            // legacy copy must not outlive the publish.
-            try removeIfPresent(Self.legacyBackupKey)
         } catch {
             restorePrevious(
                 previous, writtenByThisSave: written, marker: marker
@@ -1469,6 +1654,14 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     public func resetProvisioning() throws {
+        // Only a failure before the commit write is
+        // attempted is known not to have committed. The
+        // commit write itself can land and still throw,
+        // and cleanup after it cannot uncommit, so those
+        // failures propagate unwrapped: callers must not
+        // restore pre-reset state beside them.
+        let commitAttempted = LockIsolated(false)
+        do {
         try Self.stateLock.withValue { _ in
           try storage.withExclusiveAccess {
             // Gather what is being forgotten before anything
@@ -1533,6 +1726,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
             // and tombstone digests land together, so fetch
             // validity and in-flight authority can never
             // disagree about whether the reset happened.
+            commitAttempted.setValue(true)
             try storage.setString(
                 next + ":" + digests.sorted()
                     .joined(separator: ","),
@@ -1583,6 +1777,12 @@ public struct ADIDataProvider: AnisetteDataProvider {
             }
             if let firstError { throw firstError }
           }
+        }
+        } catch {
+            if commitAttempted.value { throw error }
+            throw ResetProvisioningNotCommittedError(
+                underlying: error
+            )
         }
     }
 

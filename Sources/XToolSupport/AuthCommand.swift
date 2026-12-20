@@ -250,10 +250,13 @@ struct AuthLogoutCommand: AsyncParsableCommand {
             // a reset that commits — or a process that stops
             // after it commits — must never leave a
             // credential behind for a sequential rollback
-            // to hand to Developer Services. If the reset
-            // fails in-process, the credential is restored,
-            // so a failed reset does not log the user out
-            // with the device unforgotten. Plain logout
+            // to hand to Developer Services. The credential
+            // is restored only when the reset is known not
+            // to have committed; after commitment, or when
+            // commitment is uncertain, restoring it would
+            // hand the forgotten device's credential to a
+            // sequential rollback, whose reader checks only
+            // the provider ID. Plain logout
             // below stays independent of provisioning
             // storage.
             try anisetteProvider.preflightProvisioningMutation()
@@ -263,11 +266,12 @@ struct AuthLogoutCommand: AsyncParsableCommand {
             }
             do {
                 try await anisetteProvider.resetProvisioning()
-            } catch {
+            } catch let error
+                as ResetProvisioningNotCommittedError {
                 if let storedCredential {
                     try? AuthToken.restoreBytes(storedCredential)
                 }
-                throw error
+                throw error.underlying
             }
             d.out.print("Forgot device")
             d.out.print(
