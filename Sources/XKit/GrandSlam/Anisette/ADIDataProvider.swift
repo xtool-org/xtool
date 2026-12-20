@@ -219,14 +219,33 @@ public struct ADIDataProvider: AnisetteDataProvider {
     public init() {
         @Dependency(\.keyValueStorage) var storage
 
-        if let localUserUIDString = try? storage.string(forKey: Self.localUserUIDKey),
-           let localUserUID = UUID(uuidString: localUserUIDString) {
-            self.localUserUID = localUserUID
-        } else {
-            let localUserUID = UUID()
-            try? storage.setString(localUserUID.uuidString, forKey: Self.localUserUIDKey)
-            self.localUserUID = localUserUID
+        // Coordinate the identity read/write with the
+        // exclusion saves validate under, so concurrent
+        // initializers cannot each mint a different UUID
+        // and leave this provider holding one the stored
+        // key no longer names. A store that cannot be
+        // locked (read-only deployment) falls back to the
+        // unlocked read; save-side validation reads the
+        // persisted value itself, so it stays correct
+        // even then.
+        let persistedUID = try? storage.withExclusiveAccess {
+            if let string = try? storage.string(
+                   forKey: Self.localUserUIDKey
+               ),
+               let uid = UUID(uuidString: string) {
+                return uid
+            }
+            let uid = UUID()
+            try? storage.setString(
+                uid.uuidString, forKey: Self.localUserUIDKey
+            )
+            return uid
         }
+        let localUserUID = persistedUID
+            ?? (try? storage.string(forKey: Self.localUserUIDKey))
+                .flatMap { $0.flatMap { UUID(uuidString: $0) } }
+            ?? UUID()
+        self.localUserUID = localUserUID
         // localUserID = SHA256(local user UID)
         self.localUserID = Self.makeLocalUserID(for: localUserUID)
 
@@ -1298,13 +1317,26 @@ public struct ADIDataProvider: AnisetteDataProvider {
         // rollback provisions fresh rather than reuse
         // a mismatched pair. The key itself is never
         // rewritten: it also sets this provider's
-        // device identity.
+        // device identity. The comparison reads the
+        // persisted value here, under the same
+        // exclusion identity initialization takes —
+        // this provider's own snapshot can be stale
+        // when another initializer's value won, and
+        // comparing against it would decline a pair
+        // the persisted key actually matches. A
+        // retained record with no saved UUID pairs
+        // with whatever the key holds, as both
+        // readers already do.
         let retainedRollbackReadable = retainedPair.map {
             !rawProvider.tracksProvisioningOrigin
                 || $0.origin == rawProvider.legacyProvisioningOrigin
         } ?? false
+        let persistedUID = (try? storage.string(
+            forKey: Self.localUserUIDKey
+        )).flatMap { $0.flatMap { UUID(uuidString: $0) } }
         let retainedUUIDMatchesKey = retainedPair.map {
-            ($0.localUserUID ?? localUserUID) == localUserUID
+            $0.localUserUID == nil
+                || $0.localUserUID == persistedUID
         } ?? false
         let deferMirror = retainedPair != nil
             && retainedUUIDMatchesKey
