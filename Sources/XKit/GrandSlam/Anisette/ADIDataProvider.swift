@@ -1089,18 +1089,23 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 isMirrored ? record.provisioningInfo : nil
             ],
             Self.routingInfoKey: [Data(marker.utf8), Data(routingValue.utf8)],
-            // The preserved copy, and its removal once the
-            // publish completes.
-            Self.legacyBackupKey: [nil],
         ]
         if let legacyBackup {
-            written[Self.legacyBackupKey]?.insert(legacyBackup)
+            // The preserved copy, and its removal once the
+            // publish completes.
+            written[Self.legacyBackupKey] = [nil, legacyBackup]
         }
         do {
             if let legacyBackup {
                 try storage.setData(
                     legacyBackup, forKey: Self.legacyBackupKey
                 )
+            } else {
+                // No accepted predecessor means an existing backup
+                // is stale (for example, an older binary reset the
+                // legacy pair). Invalidate it before staging so a
+                // later marker cannot make it recoverable.
+                try removeIfPresent(Self.legacyBackupKey)
             }
             // Stage the publish in the routing key first: the
             // nonnumeric marker invalidates the old routing —
