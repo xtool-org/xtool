@@ -20,6 +20,17 @@ struct GrandSlamClient: Sendable {
 
     init() {}
 
+    /// Transient failure of the GrandSlam request itself,
+    /// as opposed to a transient failure while preparing
+    /// it (anisette fetching or endpoint lookup, which
+    /// have their own retry/fallback budgets). Only the
+    /// marking send below surfaces it; the plain send
+    /// unwraps it, so other callers keep seeing the
+    /// underlying error.
+    struct TransientRequestFailure: Error {
+        let underlying: Error
+    }
+
     /// Sends one request of a login bound to
     /// `resetAuthority`, captured when that login began.
     /// Every request of the login — authentication, the
@@ -34,26 +45,56 @@ struct GrandSlamClient: Sendable {
     /// request of the same login started.
     func send<R: GrandSlamRequest>(
         _ request: R,
-        resetAuthority: String?
+        resetAuthority: String?,
+        retryBudget: GrandSlamRetryBudget = .init()
+    ) async throws -> R.Decoder.Value {
+        do {
+            return try await sendMarkingTransientFailure(
+                request,
+                resetAuthority: resetAuthority,
+                retryBudget: retryBudget
+            )
+        } catch let failure as TransientRequestFailure {
+            throw failure.underlying
+        }
+    }
+
+    /// Like `send`, but a transient failure of the
+    /// request itself is thrown as
+    /// `TransientRequestFailure`, preserving its source:
+    /// a caller restarting a whole exchange on it must
+    /// not also restart when preparation failed before
+    /// any request was sent, which would restart the
+    /// preparation budgets this send deliberately does
+    /// not wrap. Preparation failures and non-transient
+    /// request failures propagate unwrapped.
+    func sendMarkingTransientFailure<R: GrandSlamRequest>(
+        _ request: R,
+        resetAuthority: String?,
+        retryBudget: GrandSlamRetryBudget = .init()
     ) async throws -> R.Decoder.Value {
         // Retry only the GrandSlam request itself. Anisette fetching
         // and endpoint lookup have their own retry/fallback budgets;
         // wrapping them here would restart those budgets when they
         // are exhausted. Fresh anisette data is still fetched for
         // each actual attempt, bound to the login's authority.
-        var attempt = 0
+        // Retries draw from `retryBudget`, shared with any
+        // outer restart loop, instead of a fresh allowance
+        // per send.
         while true {
             let prepared = try await prepare(
                 request, resetAuthority: resetAuthority
             )
             do {
                 return try await perform(prepared, request: request)
-            } catch let error where R.isReplaySafe
-                && GrandSlamRetry.isTransient(error)
-                && attempt < 5 {
-                attempt += 1
+            } catch let error where GrandSlamRetry.isTransient(error) {
+                guard R.isReplaySafe,
+                      let retry = await retryBudget.nextRetry()
+                else {
+                    throw TransientRequestFailure(underlying: error)
+                }
                 try await Task.sleep(
-                    for: .seconds(GrandSlamRetry.waitSeconds(attempt: attempt))
+                    for: .seconds(GrandSlamRetry.waitSeconds(attempt: retry))
                 )
             }
         }

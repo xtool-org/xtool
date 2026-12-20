@@ -56,7 +56,8 @@ struct GrandSlamAuthenticateOperation {
 
     private func authenticateTwoFactor(
         mode: GrandSlamAuthMode?,
-        loginData: GrandSlamLoginData
+        loginData: GrandSlamLoginData,
+        retryBudget: GrandSlamRetryBudget
     ) async throws -> GrandSlamLoginData {
         let operation = GrandSlamTwoFactorAuthenticateOperation(
             client: client,
@@ -66,36 +67,45 @@ struct GrandSlamAuthenticateOperation {
             delegate: twoFactorDelegate
         )
         try await operation.perform()
-        return try await authenticate(isRetry: true)
+        return try await authenticate(
+            isRetry: true, retryBudget: retryBudget
+        )
     }
 
-    /// Transient failure of the complete request: the
-    /// exchange restarts from a fresh init instead of
-    /// replaying the cookie and proof.
-    private struct TransientCompleteFailure: Swift.Error {
-        let underlying: Swift.Error
-    }
-
-    private func authenticate(isRetry: Bool) async throws -> GrandSlamLoginData {
-        var attempt = 0
+    private func authenticate(
+        isRetry: Bool,
+        retryBudget: GrandSlamRetryBudget
+    ) async throws -> GrandSlamLoginData {
         while true {
             do {
-                return try await authenticateOnce(isRetry: isRetry)
-            } catch let failure as TransientCompleteFailure
-                where attempt < 5 {
-                attempt += 1
+                return try await authenticateOnce(
+                    isRetry: isRetry, retryBudget: retryBudget
+                )
+            } catch let failure
+                as GrandSlamClient.TransientRequestFailure {
+                // Only a transient failure of the complete
+                // request itself reaches here (see
+                // authenticateOnce): the exchange restarts
+                // from a fresh init instead of replaying
+                // the cookie and proof. The restart draws
+                // from the same budget as init retries, so
+                // the nested loops share five retries in
+                // total instead of multiplying.
+                guard let retry = await retryBudget.nextRetry()
+                else { throw failure.underlying }
                 try await Task.sleep(
                     for: .seconds(
-                        GrandSlamRetry.waitSeconds(attempt: attempt)
+                        GrandSlamRetry.waitSeconds(attempt: retry)
                     )
                 )
-            } catch let failure as TransientCompleteFailure {
-                throw failure.underlying
             }
         }
     }
 
-    private func authenticateOnce(isRetry: Bool) async throws -> GrandSlamLoginData {
+    private func authenticateOnce(
+        isRetry: Bool,
+        retryBudget: GrandSlamRetryBudget
+    ) async throws -> GrandSlamLoginData {
         var srpClient = SRPClient()
 
         srpClient.add(string: GrandSlamAuthInitRequest.protocols.joined(separator: ","))
@@ -104,7 +114,9 @@ struct GrandSlamAuthenticateOperation {
         let publicKey = srpClient.publicKey()
         let initRequest = GrandSlamAuthInitRequest(username: username, publicKey: publicKey)
         let initResponse = try await client.send(
-            initRequest, resetAuthority: resetAuthority
+            initRequest,
+            resetAuthority: resetAuthority,
+            retryBudget: retryBudget
         )
 
         srpClient.add(string: "|")
@@ -122,18 +134,21 @@ struct GrandSlamAuthenticateOperation {
         let completeRequest = GrandSlamAuthCompleteRequest(
             username: username, cookie: initResponse.cookie, m1Data: m1Data
         )
-        let completeResponse: GrandSlamAuthCompleteRequest.Value
-        do {
-            completeResponse = try await client.send(
-                completeRequest, resetAuthority: resetAuthority
+        // The marking send preserves whether a transient
+        // failure came from the complete request itself
+        // or from preparing it: only the former restarts
+        // the exchange (in authenticate above), while a
+        // preparation failure propagates directly instead
+        // of restarting preparation with fresh budgets,
+        // and a non-transient rejection (wrong password,
+        // replay refusal) propagates so credentials are
+        // never resubmitted on it.
+        let completeResponse = try await client
+            .sendMarkingTransientFailure(
+                completeRequest,
+                resetAuthority: resetAuthority,
+                retryBudget: retryBudget
             )
-        } catch let error where GrandSlamRetry.isTransient(error) {
-            // Only a transient edge failure restarts the
-            // exchange; a non-transient rejection (wrong
-            // password, replay refusal) propagates, so
-            // credentials are never resubmitted on it.
-            throw TransientCompleteFailure(underlying: error)
-        }
 
         srpClient.add(string: "|")
         srpClient.add(data: completeResponse.encryptedResponse)
@@ -159,7 +174,8 @@ struct GrandSlamAuthenticateOperation {
             }
             return try await authenticateTwoFactor(
                 mode: authMode,
-                loginData: loginData
+                loginData: loginData,
+                retryBudget: retryBudget
             )
         }
 
@@ -167,7 +183,11 @@ struct GrandSlamAuthenticateOperation {
     }
 
     func authenticate() async throws -> GrandSlamLoginData {
-        try await authenticate(isRetry: false)
+        // One budget for the whole authentication,
+        // including the re-authentication after 2FA.
+        try await authenticate(
+            isRetry: false, retryBudget: GrandSlamRetryBudget()
+        )
     }
 
 }

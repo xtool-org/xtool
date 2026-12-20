@@ -77,21 +77,20 @@ extension AuthToken {
             // commit itself invalidates it, so a failed
             // token deletion after the reset cannot leave
             // it usable. An unreadable epoch also fails
-            // closed, without deleting a token that may
-            // still be current.
-            let authority: String?
-            do {
-                authority = try anisetteProvider.resetAuthority
-            } catch {
-                return nil
-            }
+            // closed: the read error propagates instead
+            // of reporting that login is required, so the
+            // caller sees the storage failure. The stored
+            // token is left in place either way: this
+            // read may be stale by the time it decides,
+            // and deleting then could remove a
+            // replacement a concurrent login just saved.
+            // Rejecting without deleting also keeps this
+            // read free of writes.
+            let authority = try anisetteProvider.resetAuthority
             guard xcode.anisetteProviderID
                     == anisetteProvider.providerID,
                   xcode.resetAuthority == authority
-            else {
-                try? clear()
-                return nil
-            }
+            else { return nil }
         case .appStoreConnect:
             break
         }

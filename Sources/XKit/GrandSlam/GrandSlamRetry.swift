@@ -1,5 +1,27 @@
 import Foundation
 
+/// Retry budget shared by the nested GrandSlam retry
+/// loops of one authentication: init retries inside
+/// `GrandSlamClient.send` and whole-exchange restarts
+/// after a transient complete failure draw from the
+/// same five retries, so the loops cannot multiply
+/// each other's attempts and backoff. The
+/// re-authentication after 2FA keeps drawing from the
+/// budget the login began with instead of resetting
+/// it. An actor because the budget crosses suspension
+/// points between those loops.
+actor GrandSlamRetryBudget {
+    private var retriesUsed = 0
+
+    /// Records one retry and returns its 1-based number
+    /// for backoff, or nil when the budget is spent.
+    func nextRetry() -> Int? {
+        guard retriesUsed < 5 else { return nil }
+        retriesUsed += 1
+        return retriesUsed
+    }
+}
+
 /// Retries an operation when Apple's GrandSlam edge answers with a
 /// transient 502/503/504 (see xtool#523). Callers must only wrap
 /// replay-safe requests: GrandSlamClient checks
