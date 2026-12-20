@@ -88,13 +88,40 @@ extension AuthToken {
             // read free of writes.
             let authority = try anisetteProvider.resetAuthority
             guard xcode.anisetteProviderID
-                    == anisetteProvider.providerID,
-                  xcode.resetAuthority == authority
+                    == anisetteProvider.providerID
+            else { return nil }
+            if xcode.resetAuthority == nil {
+                // Saved before reset-epoch binding existed:
+                // it cannot be told apart from a credential
+                // a forgotten device left behind, so it is
+                // not accepted after upgrade. Say so,
+                // instead of reporting a plain logout the
+                // user did not perform.
+                throw Console.Error(
+                    "Your saved login predates this version's "
+                        + "device-reset protection and can no "
+                        + "longer be used. Please log in again "
+                        + "with `xtool auth`."
+                )
+            }
+            guard xcode.resetAuthority == authority
             else { return nil }
         case .appStoreConnect:
             break
         }
         return decoded
+    }
+
+    /// Raw stored credential bytes, unvalidated, for
+    /// callers that must remove the credential before an
+    /// operation that can be interrupted and restore it
+    /// if that operation fails in-process.
+    static func storedBytes() throws -> Data? {
+        try storage.data(forKey: "XTLAuthToken")
+    }
+
+    static func restoreBytes(_ data: Data) throws {
+        try storage.setData(data, forKey: "XTLAuthToken")
     }
 
     static func clear() throws {

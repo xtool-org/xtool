@@ -483,20 +483,23 @@ public struct KeychainStorage: KeyValueStorage {
 
     /// Keychain items have no compare-and-swap, so multi-key
     /// commits, reset-counter advances and conditional
-    /// cleanup serialize on an advisory file lock. The lock
-    /// is bound to the credential namespace — the service —
-    /// in a canonical per-user location, never to the
-    /// caller's configured persistent directory: callers
-    /// sharing one Keychain namespace but configuring
-    /// different directories would otherwise each lock a
-    /// different file while writing the same items, and a
-    /// replacement could publish across a reset neither
-    /// side excluded. On macOS the location matches the
-    /// default persistent directory, so the standard CLI
-    /// binding keeps the lock file it already uses. The
-    /// lock file holds no values. If it cannot be opened,
-    /// mutation fails closed and reads degrade to unlocked,
-    /// exactly as in DirectoryStorage.
+    /// cleanup serialize on an advisory file lock in a
+    /// canonical per-user location, never in the caller's
+    /// configured persistent directory: callers sharing one
+    /// Keychain namespace but configuring different
+    /// directories would otherwise each lock a different
+    /// file while writing the same items, and a replacement
+    /// could publish across a reset neither side excluded.
+    /// One lock file serves every service, including the
+    /// nil default: a nil-service query carries no service
+    /// constraint and can touch a named service's items, so
+    /// partitioning the lock by requested service would let
+    /// a default and a named instance write the same items
+    /// under different locks. On macOS the location matches
+    /// the default persistent directory. The lock file
+    /// holds no values. If it cannot be opened, mutation
+    /// fails closed and reads degrade to unlocked, exactly
+    /// as in DirectoryStorage.
     private var lockDirectory: URL {
         #if os(macOS)
         URL(fileURLWithPath: NSHomeDirectory())
@@ -511,15 +514,10 @@ public struct KeychainStorage: KeyValueStorage {
     }
 
     private var fileLock: StorageFileLock {
-        let suffix = service.map {
-            "-" + $0.addingPercentEncoding(
-                withAllowedCharacters: .alphanumerics
-            )!
-        } ?? ""
         let directory = lockDirectory
         return StorageFileLock(
             url: directory.appendingPathComponent(
-                ".keychain-storage-lock" + suffix
+                ".keychain-storage-lock"
             )
         ) {
             if !FileManager.default.fileExists(atPath: directory.path) {

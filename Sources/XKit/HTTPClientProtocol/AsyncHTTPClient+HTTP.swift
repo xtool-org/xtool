@@ -59,6 +59,12 @@ private struct Client: HTTPClientProtocol {
             decompression: .enabled(limit: .none)
         )
         config.timeout.connect = .seconds(60)
+        // Bound each read as well as the connect: a server
+        // that accepts the connection but never responds
+        // must throw so anisette fallback can advance to
+        // the next issuer instead of stalling forever.
+        // AsyncHTTPClient's default is no read timeout.
+        config.timeout.read = .seconds(30)
         if restrictRedirectsToOrigin {
             // Never resend a bound request body to another origin.
             config.redirectConfiguration = .disallow

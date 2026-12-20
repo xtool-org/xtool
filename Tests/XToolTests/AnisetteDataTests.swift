@@ -236,6 +236,47 @@ struct AnisetteDataTests {
         #expect(anisette.deviceInfo.deviceID == winningProcessID.uuidString)
     }
 
+    @Test
+    func interruptedDefaultReplacementKeepsPredecessorPairReadable() throws {
+        // A default-origin replacement interrupted after its
+        // V3 record landed but before its blob did: no staging
+        // marker overwrote the predecessor's numeric routing,
+        // so the complete predecessor pair stays authoritative
+        // — readable by this version and by a sequential
+        // rollback alike — instead of being stranded.
+        let storage = MemoryKeyValueStorage()
+        let predecessorBlob = Data([1, 2, 3])
+        let replacementBlob = Data([4, 5, 6])
+        let replacement: [String: Any] = [
+            "routingInfo": 456,
+            "provisioningInfo": replacementBlob.base64EncodedString(),
+            "origin": "https://old-issuer.example",
+            "generation": "0",
+            "stagedPublish": true,
+        ]
+
+        try storage.setString(UUID().uuidString, forKey: "XTLLocalUserUID")
+        try storage.setString("mac-omnisette", forKey: "XTLADIProviderID")
+        try storage.setData(predecessorBlob, forKey: "XTLProvisioningInfo")
+        try storage.setString("123", forKey: "XTLRoutingInfo")
+        try storage.setData(
+            JSONSerialization.data(withJSONObject: replacement),
+            forKey: "XTLProvisioningRecordV3"
+        )
+
+        let provisioningData = withDependencies {
+            $0.keyValueStorage = storage
+            $0.rawADIProvider = RecordingRawADIProvider(
+                legacyOrigin: "https://old-issuer.example"
+            )
+        } operation: {
+            ADIDataProvider().provisioningData()
+        }
+
+        #expect(provisioningData?.routingInfo == 123)
+        #expect(provisioningData?.adiPb == predecessorBlob)
+    }
+
     private func digest(_ data: Data) -> String {
         SHA256.hash(data: data)
             .map { String(format: "%02x", $0) }

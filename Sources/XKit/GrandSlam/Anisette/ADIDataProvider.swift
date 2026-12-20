@@ -1080,16 +1080,37 @@ public struct ADIDataProvider: AnisetteDataProvider {
         // itself, and bound to this publish's marker so
         // only this publish stopping early can recover it.
         let marker = Self.stagingMarker(for: record)
+        let predecessor = try loadRecord()
+        // A predecessor an older binary can read — the
+        // historical default origin, or a provider that
+        // does not track origins — stays readable through
+        // the legacy keys until the replacement blob
+        // lands: staging the marker over its numeric
+        // routing would strand that pair behind routing
+        // the older binary cannot use, so a sequential
+        // rollback during the publish would provision a
+        // new device and the preserved predecessor would
+        // lose to it on return. Without the marker every
+        // interruption point still resolves: before the
+        // blob lands the complete predecessor pair is
+        // authoritative on both versions, after it the
+        // complete V3 record is, and the final routing
+        // write completes the pair. The marker is staged
+        // only when there is no rollback-readable
+        // predecessor to strand.
+        let predecessorLegacySafe = predecessor.map {
+            !rawProvider.tracksProvisioningOrigin
+                || $0.origin == rawProvider.legacyProvisioningOrigin
+        } ?? false
+        let stageMarker = !predecessorLegacySafe
         let legacyBackup: Data? = try {
-            guard let predecessor = try loadRecord(),
+            guard let predecessor,
                   let generation = record.generation
             else { return nil }
             // Tag the stamp when recovering this copy as a
             // legacy pair would assign the wrong origin
             // (see LegacyBackup).
-            let legacySafe = !rawProvider.tracksProvisioningOrigin
-                || predecessor.origin
-                    == rawProvider.legacyProvisioningOrigin
+            let legacySafe = predecessorLegacySafe
             // The predecessor was accepted under the state
             // now stored; if that state is an earlier
             // publish's staging marker, carry it so this
@@ -1121,7 +1142,9 @@ public struct ADIDataProvider: AnisetteDataProvider {
             Self.provisioningKey: [
                 isMirrored ? record.provisioningInfo : nil
             ],
-            Self.routingInfoKey: [Data(marker.utf8), Data(routingValue.utf8)],
+            Self.routingInfoKey: stageMarker
+                ? [Data(marker.utf8), Data(routingValue.utf8)]
+                : [Data(routingValue.utf8)],
         ]
         if let legacyBackup {
             // The preserved copy, and its removal once the
@@ -1164,10 +1187,16 @@ public struct ADIDataProvider: AnisetteDataProvider {
             // order keeps every state it can observe
             // consistent or incomplete, never a usable
             // mixed pair.
-            try storage.setString(marker, forKey: Self.routingInfoKey)
+            if stageMarker {
+                try storage.setString(
+                    marker, forKey: Self.routingInfoKey
+                )
+            }
             // Commit the complete record. Until the legacy keys
-            // below move, the marker identifies this record as
-            // the validated replacement.
+            // below move, the marker — or, beside a
+            // rollback-readable predecessor, the still-complete
+            // predecessor pair — identifies the state a reader
+            // may recover from.
             try storage.setData(encoded, forKey: Self.recordKey)
             if isMirrored {
                 try storage.setData(

@@ -243,39 +243,37 @@ struct AuthLogoutCommand: AsyncParsableCommand {
         if reset2FA {
             // Surface a provisioning-mutation prerequisite
             // (e.g. the cross-process lock location not being
-            // writable) before anything destructive, and
-            // clear the saved token only once the reset has
-            // succeeded: a reset that fails must not leave
-            // the user logged out with the device
-            // unforgotten. Plain logout below stays
-            // independent of provisioning storage.
-            let savedToken = try? AuthToken.saved()
+            // writable) before anything destructive. The
+            // saved credential is removed before the reset
+            // commits, not after: an older version reading
+            // the same slot checks only the provider ID, so
+            // a reset that commits — or a process that stops
+            // after it commits — must never leave a
+            // credential behind for a sequential rollback
+            // to hand to Developer Services. If the reset
+            // fails in-process, the credential is restored,
+            // so a failed reset does not log the user out
+            // with the device unforgotten. Plain logout
+            // below stays independent of provisioning
+            // storage.
             try anisetteProvider.preflightProvisioningMutation()
-            try await anisetteProvider.resetProvisioning()
-            d.out.print("Forgot device")
-            if savedToken != nil {
-                // Deletion must succeed before logout is
-                // reported, for a password token as much as
-                // a key token: the reset epoch makes this
-                // version reject a retained password token,
-                // but an older version reading the same slot
-                // checks only the provider ID and would hand
-                // it to Developer Services after a sequential
-                // rollback. A failure is recoverable by plain
-                // logout, which deletes the same bytes.
+            let storedCredential = try AuthToken.storedBytes()
+            if storedCredential != nil {
                 try AuthToken.clear()
-                d.out.print("Logged out")
-            } else if try AuthToken.clearStored() {
-                // Stored credentials the lookup rejected
-                // (legacy, forgotten-epoch, other-provider
-                // or undecodable) are still deleted by
-                // this explicit logout, with any deletion
-                // failure propagated rather than reported
-                // as already logged out.
-                d.out.print("Logged out")
-            } else {
-                d.out.print("Already logged out")
             }
+            do {
+                try await anisetteProvider.resetProvisioning()
+            } catch {
+                if let storedCredential {
+                    try? AuthToken.restoreBytes(storedCredential)
+                }
+                throw error
+            }
+            d.out.print("Forgot device")
+            d.out.print(
+                storedCredential != nil
+                    ? "Logged out" : "Already logged out"
+            )
             return
         }
         // Explicit logout deletes stored credentials
