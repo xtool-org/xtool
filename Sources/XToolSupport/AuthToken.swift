@@ -101,6 +101,24 @@ extension AuthToken {
         try Self.storage.setData(nil, forKey: "XTLAuthToken")
     }
 
+    /// Deletes whatever credentials are stored, without
+    /// validating them first, and reports whether any
+    /// were present. Explicit logout uses this so a
+    /// token the read-only lookup rejects — a legacy
+    /// token with no reset authority, one from a
+    /// forgotten epoch or another provider, or bytes
+    /// that no longer decode — can still be removed
+    /// instead of being left stored behind an "Already
+    /// logged out" report. Ordinary reads never delete:
+    /// only this explicit path does, and a deletion
+    /// failure propagates to its caller.
+    static func clearStored() throws -> Bool {
+        guard try storage.data(forKey: "XTLAuthToken") != nil
+        else { return false }
+        try clear()
+        return true
+    }
+
     func save() throws {
         let data = try Self.encoder.encode(self)
         try Self.storage.setData(data, forKey: "XTLAuthToken")

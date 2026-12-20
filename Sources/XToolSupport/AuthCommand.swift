@@ -259,13 +259,23 @@ struct AuthLogoutCommand: AsyncParsableCommand {
                 // is recoverable by plain logout.
                 try AuthToken.clear()
                 d.out.print("Logged out")
+            } else if try AuthToken.clearStored() {
+                // Stored credentials the lookup rejected
+                // (legacy, forgotten-epoch, other-provider
+                // or undecodable) are still deleted by
+                // this explicit logout, with any deletion
+                // failure propagated rather than reported
+                // as already logged out.
+                d.out.print("Logged out")
             } else {
                 d.out.print("Already logged out")
             }
             return
         }
-        if (try? AuthToken.saved()) != nil {
-            try AuthToken.clear()
+        // Explicit logout deletes stored credentials
+        // whether or not the read-only lookup accepts
+        // them, and propagates any deletion failure.
+        if try AuthToken.clearStored() {
             d.out.print("Logged out")
         } else {
             d.out.print("Already logged out")
