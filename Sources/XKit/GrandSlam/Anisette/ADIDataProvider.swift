@@ -47,9 +47,38 @@ private struct UnimplementedRawADIProvider: RawADIProvider {
     }
 }
 
+private struct ConfiguredOmnisetteADIProvider: RawADIProvider {
+    private func makeProvider() throws -> OmnisetteADIProvider {
+        OmnisetteADIProvider(url: try AnisetteServerConfiguration.baseURL())
+    }
+
+    func clientInfo() async throws -> ClientInfoWithUserAgent {
+        try await makeProvider().clientInfo()
+    }
+
+    func startProvisioning(
+        spim: Data,
+        userID: UUID
+    ) async throws -> (RawADIProvisioningSession, Data) {
+        try await makeProvider().startProvisioning(spim: spim, userID: userID)
+    }
+
+    func requestOTP(
+        userID: UUID,
+        routingInfo: inout UInt64,
+        provisioningInfo: Data
+    ) async throws -> (machineID: Data, otp: Data) {
+        try await makeProvider().requestOTP(
+            userID: userID,
+            routingInfo: &routingInfo,
+            provisioningInfo: provisioningInfo
+        )
+    }
+}
+
 private enum RawADIProviderDependencyKey: DependencyKey {
     static let testValue: RawADIProvider = UnimplementedRawADIProvider()
-    static let liveValue: RawADIProvider = OmnisetteADIProvider()
+    static let liveValue: RawADIProvider = ConfiguredOmnisetteADIProvider()
 }
 
 extension DependencyValues {
@@ -103,9 +132,10 @@ public struct ADIDataProvider: AnisetteDataProvider {
             .map { String(format: "%02X", $0) }
             .joined()
 
-        if (try? storage.string(forKey: Self.providerIDKey)) != Self.providerID {
+        let providerID = AnisetteServerConfiguration.providerID()
+        if (try? storage.string(forKey: Self.providerIDKey)) != providerID {
             self.resetProvisioning()
-            try? storage.setString(Self.providerID, forKey: Self.providerIDKey)
+            try? storage.setString(providerID, forKey: Self.providerIDKey)
         }
     }
 
@@ -240,11 +270,9 @@ public struct ADIDataProvider: AnisetteDataProvider {
         try? storage.setString(nil, forKey: Self.routingInfoKey)
     }
 
-    private static var providerID: String? {
-        "mac-omnisette"
+    public var providerID: String? {
+        AnisetteServerConfiguration.providerID()
     }
-
-    public var providerID: String? { Self.providerID }
 
     public func provisioningData() -> ProvisioningData? {
         guard let provisioningInfo = try? storage.data(forKey: Self.provisioningKey),

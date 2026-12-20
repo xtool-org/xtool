@@ -8,7 +8,7 @@ struct OmnisetteADIProvider: RawADIProvider {
     // list: https://servers.sidestore.io/servers.json
     private let url: URL
     init(
-        url: URL = URL(string: "https://mac-ani.jkcoxson.com")!
+        url: URL = AnisetteServerConfiguration.defaultBaseURL
     ) {
         self.url = url
     }

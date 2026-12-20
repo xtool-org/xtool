@@ -76,6 +76,8 @@ Choice (0-1):
 
 Once you select a login mode, you'll be asked to provide the corresponding credentials (API key or email+password+2FA). Needless to say, *your credentials are only sent to Apple* and nobody else (feel free to build xtool from source and check!)
 
+> **Anisette server:** The password flow gets its device identity from a public Omnisette server (`https://mac-ani.jkcoxson.com` by default). If that server is unavailable or Apple rejects it, set `XTL_ANISETTE_URL` to another [omnisette-server v3 deployment](https://github.com/SideStore/anisette-servers) before running xtool, for example `XTL_ANISETTE_URL=https://ani.sidestore.app xtool auth`. The value must be an `http` or `https` URL with a host. Set it for every xtool invocation (export it in your shell), since switching servers resets the saved pseudo-device and requires logging in again. Public servers are third parties; prefer a throwaway Apple ID and a self-hosted server when you can.
+
 ## Next steps
 
 You're now ready to use xtool! See <doc:First-app>. (The tutorial is tailored to Linux, but it works the same on macOS.)
