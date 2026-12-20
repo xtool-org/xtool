@@ -332,13 +332,20 @@ public struct ADIDataProvider: AnisetteDataProvider {
     /// verbatim, so they refuse the copy instead of
     /// recovering its blob under the legacy origin, while
     /// this reader accepts the tag only beside the record
-    /// it names.
+    /// it names. A retry that preserves the predecessor
+    /// again also stamps the staging marker still in the
+    /// routing key as supersededMarker: overwriting the
+    /// copy before that marker moves must not strand a
+    /// predecessor — a legacy pair above all, which has
+    /// no V3 record to match the copy against — behind a
+    /// marker naming the earlier publish.
     private struct LegacyBackup: Codable {
         var routingInfo: UInt64
         var provisioningInfo: Data
         var generation: String
         var publishMarker: String?
         var record: ProvisioningRecord?
+        var supersededMarker: String?
     }
 
     /// Another fetch committed a record while this one was
@@ -838,6 +845,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 backupMatchesCurrentRecord = false
             }
             guard backup.publishMarker == legacyRouting
+                    || backup.supersededMarker == legacyRouting
                     || backupMatchesCurrentRecord
             else { return nil }
             let currentGeneration = try generation()
@@ -1016,12 +1024,23 @@ public struct ADIDataProvider: AnisetteDataProvider {
         return legacyPair
     }
 
-    private func saveRecord(_ record: ProvisioningRecord) throws {
-        // Stamp the reset epoch this publish belongs to, so a
-        // later reader can tell an interrupted publish from an
-        // interrupted reset (see loadRecord).
+    private func saveRecord(
+        _ record: ProvisioningRecord,
+        generation startGeneration: String
+    ) throws {
+        // Stamp the reset epoch this publish was authorized
+        // in, never an epoch read back here: a reset that
+        // lands after the conditional check but before this
+        // stamp must not adopt the stale candidate into its
+        // successor epoch, where a reader would accept it
+        // through its staging marker. Stamped with the
+        // authorized epoch, the same interruption leaves a
+        // record the reader refuses as forgotten. The
+        // recheck also stops the publish before it mutates
+        // anything when the reset is already visible.
+        try guardGenerationUnchanged(startGeneration)
         var record = record
-        record.generation = try generation()
+        record.generation = startGeneration
         record.stagedPublish = true
         // Encode before mutating anything, so an encoding
         // failure leaves the previous state intact.
@@ -1071,13 +1090,27 @@ public struct ADIDataProvider: AnisetteDataProvider {
             let legacySafe = !rawProvider.tracksProvisioningOrigin
                 || predecessor.origin
                     == rawProvider.legacyProvisioningOrigin
+            // The predecessor was accepted under the state
+            // now stored; if that state is an earlier
+            // publish's staging marker, carry it so this
+            // copy stays recoverable while the marker still
+            // names that publish (see LegacyBackup). The
+            // epoch and tombstone checks on recovery still
+            // reject the copy after any reset.
+            let currentRouting = try storage.string(
+                forKey: Self.routingInfoKey
+            )
+            let supersededMarker = currentRouting.flatMap {
+                $0.hasPrefix("v3-staging:") ? $0 : nil
+            }
             return try JSONEncoder().encode(LegacyBackup(
                 routingInfo: predecessor.routingInfo,
                 provisioningInfo: predecessor.provisioningInfo,
                 generation: legacySafe
                     ? generation : "record:" + generation,
                 publishMarker: marker,
-                record: predecessor
+                record: predecessor,
+                supersededMarker: supersededMarker
             ))
         }()
         // Values this save writes, per key, so restoration only
@@ -1355,7 +1388,9 @@ public struct ADIDataProvider: AnisetteDataProvider {
                     // and still cancels there.
                     throw CompetingSaveError()
                 }
-                try saveRecord(record)
+                try saveRecord(
+                    record, generation: startGeneration
+                )
                 guard try generation() == startGeneration else {
                     rollbackSavedRecord(record)
                     throw CancellationError()

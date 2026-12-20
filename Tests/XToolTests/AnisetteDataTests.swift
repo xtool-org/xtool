@@ -13,7 +13,13 @@ private final class RecordingRawADIProvider: RawADIProvider, @unchecked Sendable
     private var requestedUserIDs: [UUID] = []
 
     var tracksProvisioningOrigin: Bool { true }
-    var legacyProvisioningOrigin: String? { nil }
+    var legacyProvisioningOrigin: String? { legacyOrigin }
+
+    private let legacyOrigin: String?
+
+    init(legacyOrigin: String? = nil) {
+        self.legacyOrigin = legacyOrigin
+    }
 
     var lastRequestedUserID: UUID? {
         lock.lock()
@@ -129,6 +135,60 @@ struct AnisetteDataTests {
         let provisioningData = withDependencies {
             $0.keyValueStorage = storage
             $0.rawADIProvider = RecordingRawADIProvider()
+        } operation: {
+            ADIDataProvider().provisioningData()
+        }
+
+        #expect(provisioningData?.routingInfo == 123)
+        #expect(provisioningData?.adiPb == blob)
+    }
+
+    @Test
+    func interruptedRetryCanRecoverTheLegacyOnlyPredecessor() throws {
+        // A legacy pair with no V3 record: the first
+        // replacement stopped after staging its marker, and
+        // the retry stopped after overwriting the preserved
+        // copy but before moving that marker. The copy is
+        // bound to the retry's marker and carries the
+        // still-stored marker as superseded, so the pair
+        // remains recoverable instead of being stranded
+        // behind routing it cannot use.
+        let storage = MemoryKeyValueStorage()
+        let userID = UUID()
+        let blob = Data([1, 2, 3])
+        let firstReplacement = Data([4, 5, 6])
+        let secondReplacement = Data([7, 8, 9])
+        let predecessor: [String: Any] = [
+            "routingInfo": 123,
+            "provisioningInfo": blob.base64EncodedString(),
+            "origin": "https://old-issuer.example",
+        ]
+        let backup: [String: Any] = [
+            "routingInfo": 123,
+            "provisioningInfo": blob.base64EncodedString(),
+            "generation": "0",
+            "publishMarker": "v3-staging:\(digest(secondReplacement))",
+            "record": predecessor,
+            "supersededMarker": "v3-staging:\(digest(firstReplacement))",
+        ]
+
+        try storage.setString(userID.uuidString, forKey: "XTLLocalUserUID")
+        try storage.setString("mac-omnisette", forKey: "XTLADIProviderID")
+        try storage.setData(blob, forKey: "XTLProvisioningInfo")
+        try storage.setString(
+            "v3-staging:\(digest(firstReplacement))",
+            forKey: "XTLRoutingInfo"
+        )
+        try storage.setData(
+            JSONSerialization.data(withJSONObject: backup),
+            forKey: "XTLProvisioningLegacyBackup"
+        )
+
+        let provisioningData = withDependencies {
+            $0.keyValueStorage = storage
+            $0.rawADIProvider = RecordingRawADIProvider(
+                legacyOrigin: "https://old-issuer.example"
+            )
         } operation: {
             ADIDataProvider().provisioningData()
         }

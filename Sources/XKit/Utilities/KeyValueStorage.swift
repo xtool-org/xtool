@@ -474,8 +474,6 @@ public struct KeychainStorage: KeyValueStorage {
         self.service = service
     }
 
-    @Dependency(\.persistentDirectory) var directory
-
     // One lock for every instance in this process, so record
     // reads serialize with saves here as well as across
     // processes. Recursive because the exclusive/shared
@@ -485,18 +483,40 @@ public struct KeychainStorage: KeyValueStorage {
 
     /// Keychain items have no compare-and-swap, so multi-key
     /// commits, reset-counter advances and conditional
-    /// cleanup serialize on the same advisory file lock the
-    /// directory store uses, in the app's persistent
-    /// directory. The lock file holds no values. If it cannot
-    /// be opened, mutation fails closed and reads degrade to
-    /// unlocked, exactly as in DirectoryStorage.
+    /// cleanup serialize on an advisory file lock. The lock
+    /// is bound to the credential namespace — the service —
+    /// in a canonical per-user location, never to the
+    /// caller's configured persistent directory: callers
+    /// sharing one Keychain namespace but configuring
+    /// different directories would otherwise each lock a
+    /// different file while writing the same items, and a
+    /// replacement could publish across a reset neither
+    /// side excluded. On macOS the location matches the
+    /// default persistent directory, so the standard CLI
+    /// binding keeps the lock file it already uses. The
+    /// lock file holds no values. If it cannot be opened,
+    /// mutation fails closed and reads degrade to unlocked,
+    /// exactly as in DirectoryStorage.
+    private var lockDirectory: URL {
+        #if os(macOS)
+        URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent(".config/xtool")
+        #else
+        (FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first ?? URL(fileURLWithPath: NSHomeDirectory()))
+            .appendingPathComponent("xtool")
+        #endif
+    }
+
     private var fileLock: StorageFileLock {
         let suffix = service.map {
             "-" + $0.addingPercentEncoding(
                 withAllowedCharacters: .alphanumerics
             )!
         } ?? ""
-        let directory = directory
+        let directory = lockDirectory
         return StorageFileLock(
             url: directory.appendingPathComponent(
                 ".keychain-storage-lock" + suffix
