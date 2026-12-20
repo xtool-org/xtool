@@ -1,6 +1,74 @@
 import Foundation
 import Testing
+import Dependencies
+import Crypto
 @testable import XKit
+
+private enum TestRawADIError: Error {
+    case unexpectedProvisioning
+}
+
+private final class RecordingRawADIProvider: RawADIProvider, @unchecked Sendable {
+    private let lock = NSLock()
+    private var requestedUserIDs: [UUID] = []
+
+    var tracksProvisioningOrigin: Bool { true }
+    var legacyProvisioningOrigin: String? { nil }
+
+    var lastRequestedUserID: UUID? {
+        lock.lock()
+        defer { lock.unlock() }
+        return requestedUserIDs.last
+    }
+
+    private func recordRequest(for userID: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        requestedUserIDs.append(userID)
+    }
+
+    func clientInfo() async throws -> ClientInfoWithUserAgent {
+        ClientInfoWithUserAgent(clientInfo: "client", akdUserAgent: "agent")
+    }
+
+    func startProvisioning(
+        spim: Data,
+        userID: UUID
+    ) async throws -> (RawADIProvisioningSession, Data) {
+        throw TestRawADIError.unexpectedProvisioning
+    }
+
+    func startProvisioning(
+        spim: Data,
+        userID: UUID,
+        excludingOrigins: Set<String>,
+        beforeAttempt: @escaping @Sendable () throws -> Void
+    ) async throws -> (RawADIProvisioningSession, Data) {
+        try beforeAttempt()
+        throw TestRawADIError.unexpectedProvisioning
+    }
+
+    func requestOTP(
+        userID: UUID,
+        routingInfo: inout UInt64,
+        provisioningInfo: Data
+    ) async throws -> (machineID: Data, otp: Data) {
+        recordRequest(for: userID)
+        return (Data([1]), Data([2]))
+    }
+
+    func requestOTP(
+        userID: UUID,
+        routingInfo: inout UInt64,
+        provisioningInfo: Data,
+        origin: String?,
+        beforeAttempt: @escaping @Sendable () throws -> Void
+    ) async throws -> (machineID: Data, otp: Data) {
+        try beforeAttempt()
+        recordRequest(for: userID)
+        return (Data([1]), Data([2]))
+    }
+}
 
 struct AnisetteDataTests {
     @Test(arguments: [
@@ -23,5 +91,94 @@ struct AnisetteDataTests {
             )
         )
         #expect(data.dictionary["X-Apple-I-Client-Time"] == expected)
+    }
+
+    @Test
+    func interruptedRetryCanRecoverTheCurrentV3Predecessor() throws {
+        let storage = MemoryKeyValueStorage()
+        let userID = UUID()
+        let blob = Data([1, 2, 3])
+        let firstReplacement = Data([4, 5, 6])
+        let secondReplacement = Data([7, 8, 9])
+        let oldRecord: [String: Any] = [
+            "routingInfo": 123,
+            "provisioningInfo": blob.base64EncodedString(),
+            "origin": "https://old-issuer.example",
+        ]
+        let recordData = try JSONSerialization.data(withJSONObject: oldRecord)
+        let backup: [String: Any] = [
+            "routingInfo": 123,
+            "provisioningInfo": blob.base64EncodedString(),
+            "generation": "record:0",
+            "publishMarker": "v3-staging:\(digest(secondReplacement))",
+            "record": oldRecord,
+        ]
+
+        try storage.setString(userID.uuidString, forKey: "XTLLocalUserUID")
+        try storage.setString("mac-omnisette", forKey: "XTLADIProviderID")
+        try storage.setData(recordData, forKey: "XTLProvisioningRecordV3")
+        try storage.setString(
+            "v3-staging:\(digest(firstReplacement))",
+            forKey: "XTLRoutingInfo"
+        )
+        try storage.setData(
+            JSONSerialization.data(withJSONObject: backup),
+            forKey: "XTLProvisioningLegacyBackup"
+        )
+
+        let provisioningData = withDependencies {
+            $0.keyValueStorage = storage
+            $0.rawADIProvider = RecordingRawADIProvider()
+        } operation: {
+            ADIDataProvider().provisioningData()
+        }
+
+        #expect(provisioningData?.routingInfo == 123)
+        #expect(provisioningData?.adiPb == blob)
+    }
+
+    @Test
+    func loadedProvisioningUsesTheRecordsDeviceIdentifier() async throws {
+        let storage = MemoryKeyValueStorage()
+        let losingProcessID = UUID()
+        let winningProcessID = UUID()
+        let blob = Data([11, 12, 13])
+        let record: [String: Any] = [
+            "routingInfo": 456,
+            "provisioningInfo": blob.base64EncodedString(),
+            "origin": "https://winning-issuer.example",
+            "generation": "0",
+            "stagedPublish": true,
+            "localUserUID": winningProcessID.uuidString,
+        ]
+        let rawProvider = RecordingRawADIProvider()
+
+        try storage.setString(
+            losingProcessID.uuidString, forKey: "XTLLocalUserUID"
+        )
+        try storage.setString("mac-omnisette", forKey: "XTLADIProviderID")
+        try storage.setData(
+            JSONSerialization.data(withJSONObject: record),
+            forKey: "XTLProvisioningRecordV3"
+        )
+        try storage.setString(
+            "v3:\(digest(blob))", forKey: "XTLRoutingInfo"
+        )
+
+        let anisette = try await withDependencies {
+            $0.keyValueStorage = storage
+            $0.rawADIProvider = rawProvider
+        } operation: {
+            try await ADIDataProvider().fetchAnisetteData()
+        }
+
+        #expect(rawProvider.lastRequestedUserID == winningProcessID)
+        #expect(anisette.deviceInfo.deviceID == winningProcessID.uuidString)
+    }
+
+    private func digest(_ data: Data) -> String {
+        SHA256.hash(data: data)
+            .map { String(format: "%02x", $0) }
+            .joined()
     }
 }

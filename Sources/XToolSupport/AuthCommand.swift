@@ -296,7 +296,7 @@ struct AuthStatusCommand: AsyncParsableCommand {
     )
 
     func run() async throws {
-        if let token = try? AuthToken.saved() {
+        if let token = try AuthToken.savedIfPresent() {
             d.out.print("Logged in.\n\(token)")
         } else {
             d.out.print("Logged out")

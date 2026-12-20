@@ -228,9 +228,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
             self.localUserUID = localUserUID
         }
         // localUserID = SHA256(local user UID)
-        self.localUserID = SHA256.hash(data: Data(localUserUID.uuidString.utf8))
-            .map { String(format: "%02X", $0) }
-            .joined()
+        self.localUserID = Self.makeLocalUserID(for: localUserUID)
 
         if (try? storage.string(forKey: Self.providerIDKey)) != Self.providerID {
             try? self.resetProvisioning()
@@ -276,10 +274,20 @@ public struct ADIDataProvider: AnisetteDataProvider {
     // it too.
     private static let legacyBackupKey = "XTLProvisioningLegacyBackup"
 
-    private struct ProvisioningRecord: Codable {
+    private static func makeLocalUserID(for userID: UUID) -> String {
+        SHA256.hash(data: Data(userID.uuidString.utf8))
+            .map { String(format: "%02X", $0) }
+            .joined()
+    }
+
+    private struct ProvisioningRecord: Codable, Equatable {
         var routingInfo: UInt64
         var provisioningInfo: Data
         var origin: String?
+        // The UUID used to create this blob. Processes can
+        // initialize different UUIDs concurrently; a reader
+        // must use the winner's UUID with its saved record.
+        var localUserUID: UUID?
         /// Reset epoch this record was published in. Reset
         /// advances the epoch before deleting anything, so a
         /// record stamped with an older epoch was forgotten
@@ -632,7 +640,8 @@ public struct ADIDataProvider: AnisetteDataProvider {
                 return ProvisioningRecord(
                     routingInfo: rinfo,
                     provisioningInfo: data,
-                    origin: session.provisioningOrigin
+                    origin: session.provisioningOrigin,
+                    localUserUID: localUserUID
                 )
             } catch let failure as TransientFinishFailure where attempt < 2 {
                 attempt += 1
@@ -652,12 +661,13 @@ public struct ADIDataProvider: AnisetteDataProvider {
     ) async throws -> AnisetteData {
         let requestTime = Date()
         var routingInfo = record.routingInfo
+        let userID = record.localUserUID ?? localUserUID
         let mid: Data
         let otp: Data
         let storage = self.storage
         do {
             (mid, otp) = try await rawProvider.requestOTP(
-                userID: localUserUID,
+                userID: userID,
                 routingInfo: &routingInfo,
                 provisioningInfo: record.provisioningInfo,
                 origin: record.origin,
@@ -690,9 +700,9 @@ public struct ADIDataProvider: AnisetteDataProvider {
             clientTime: requestTime,
             routingInfo: routingInfo,
             machineID: mid.base64EncodedString(),
-            localUserID: self.localUserID,
+            localUserID: Self.makeLocalUserID(for: userID),
             oneTimePassword: otp.base64EncodedString(),
-            deviceInfo: try await deviceInfo(),
+            deviceInfo: try await deviceInfo(for: userID),
         )
     }
 
@@ -776,7 +786,8 @@ public struct ADIDataProvider: AnisetteDataProvider {
             return ProvisioningRecord(
                 routingInfo: routingInfo,
                 provisioningInfo: legacyInfo,
-                origin: rawProvider.legacyProvisioningOrigin
+                origin: rawProvider.legacyProvisioningOrigin,
+                localUserUID: localUserUID
             )
         }()
 
@@ -803,15 +814,31 @@ public struct ADIDataProvider: AnisetteDataProvider {
                   let backup = try? JSONDecoder().decode(
                       LegacyBackup.self, from: data
                   ),
-                  // Only the publish that preserved this copy
-                  // may recover it: its marker is the evidence
-                  // it stopped before the V3 record landed. A
-                  // different publish's marker beside a stale
-                  // copy proves nothing about this pair.
-                  backup.publishMarker == legacyRouting,
                   !tombstoneDigests.contains(
                       Self.digest(of: backup.provisioningInfo)
                   )
+            else { return nil }
+            // Normally the current marker identifies the publish
+            // that preserved this copy. Before a retry updates that
+            // marker, however, its backup may already have replaced
+            // the prior one. In that window the carried record is
+            // still authoritative only if it exactly matches the
+            // current V3 record; the epoch and tombstone checks
+            // below still reject records invalidated by reset.
+            let backupMatchesCurrentRecord: Bool
+            if let backupRecord = backup.record,
+               let currentData = try storage.data(
+                   forKey: Self.recordKey
+               ),
+               let currentRecord = try? JSONDecoder().decode(
+                   ProvisioningRecord.self, from: currentData
+               ) {
+                backupMatchesCurrentRecord = backupRecord == currentRecord
+            } else {
+                backupMatchesCurrentRecord = false
+            }
+            guard backup.publishMarker == legacyRouting
+                    || backupMatchesCurrentRecord
             else { return nil }
             let currentGeneration = try generation()
             guard backup.generation == currentGeneration
@@ -832,7 +859,8 @@ public struct ADIDataProvider: AnisetteDataProvider {
             return adoptableLegacy(ProvisioningRecord(
                 routingInfo: backup.routingInfo,
                 provisioningInfo: backup.provisioningInfo,
-                origin: rawProvider.legacyProvisioningOrigin
+                origin: rawProvider.legacyProvisioningOrigin,
+                localUserUID: localUserUID
             ))
         }
 
@@ -1506,7 +1534,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
             try loadRecord()
         }) else { return nil }
         return ProvisioningData(
-            localUserUID: localUserUID,
+            localUserUID: record.localUserUID ?? localUserUID,
             routingInfo: record.routingInfo,
             adiPb: record.provisioningInfo
         )
@@ -1680,9 +1708,13 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     public func deviceInfo() async throws -> DeviceInfo {
+        try await deviceInfo(for: localUserUID)
+    }
+
+    private func deviceInfo(for userID: UUID) async throws -> DeviceInfo {
         let clientInfo = try await clientInfo()
         return DeviceInfo(
-            deviceID: localUserUID.uuidString,
+            deviceID: userID.uuidString,
             clientInfo: clientInfo.clientInfo,
             akdUserAgent: clientInfo.akdUserAgent,
         )

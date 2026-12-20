@@ -202,6 +202,11 @@ private struct Client: HTTPClientProtocol {
         let (event, eventContinuation) = AsyncStream<
             ClientDelegate.WebSocketOpenOutcome
         >.makeStream()
+        defer {
+            clientDelegate.webSocketRedirects.withValue {
+                $0.removeValue(forKey: task)
+            }
+        }
         clientDelegate.webSocketCallbacks.withValue {
             $0[task] = {
                 eventContinuation.yield($0)
@@ -209,17 +214,47 @@ private struct Client: HTTPClientProtocol {
             }
         }
         task.resume()
-        let outcome = await withTaskCancellationHandler {
-            await event.first { _ in true }
+        enum OpenWaitResult: Sendable {
+            case callback(ClientDelegate.WebSocketOpenOutcome?)
+            case timedOut
+        }
+        let timeoutTriggered = LockIsolated(false)
+        let waitResult = try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: OpenWaitResult.self) { group in
+                group.addTask {
+                    .callback(await event.first { _ in true })
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(30))
+                    timeoutTriggered.setValue(true)
+                    task.cancel()
+                    return .timedOut
+                }
+                defer { group.cancelAll() }
+                guard let result = try await group.next() else {
+                    throw CancellationError()
+                }
+                return result
+            }
         } onCancel: {
             task.cancel()
         }
-        let redirectVerified = clientDelegate.webSocketRedirects
-            .withValue { $0.removeValue(forKey: task) }
         if Task.isCancelled {
             task.cancel()
             throw CancellationError()
         }
+        if timeoutTriggered.value {
+            throw URLError(.timedOut)
+        }
+        let outcome: ClientDelegate.WebSocketOpenOutcome?
+        switch waitResult {
+        case .callback(let result):
+            outcome = result
+        case .timedOut:
+            throw URLError(.timedOut)
+        }
+        let redirectVerified = clientDelegate.webSocketRedirects
+            .withValue { $0[task] }
         switch outcome {
         case .opened:
             // Provisioning material must stay with the
