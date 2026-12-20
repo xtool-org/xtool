@@ -282,22 +282,54 @@ private final class WebSocketSessionWrapper: WebSocketSession {
         // close. Normal completion still closes gracefully
         // through close().
         let task = task
-        let message = try await withThrowingTaskGroup(
-            of: URLSessionWebSocketTask.Message.self
-        ) { group in
-            group.addTask { try await task.receive() }
-            group.addTask {
-                try await Task.sleep(for: .seconds(30))
-                task.cancel()
-                throw URLError(.timedOut)
-            }
-            defer { group.cancelAll() }
-            return try await group.next()!
+        // The timer only reports its outcome; the parent
+        // cancels the task only when the timeout is the
+        // outcome selected, so a timer that fired just as
+        // a message arrived cannot cancel the socket under
+        // the successful receive. Caller cancellation is
+        // separate: it cancels the task through the
+        // handler, since native receive may not observe
+        // Swift task cancellation on its own.
+        enum Outcome: Sendable {
+            case message(WebSocketMessage)
+            case timedOut
         }
-        switch message {
-        case .data(let data): return .data(data)
-        case .string(let text): return .text(text)
-        @unknown default: return .data(Data())
+        let outcome = try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(
+                of: Outcome.self
+            ) { group in
+                group.addTask {
+                    switch try await task.receive() {
+                    case .data(let data):
+                        return .message(.data(data))
+                    case .string(let text):
+                        return .message(.text(text))
+                    @unknown default:
+                        return .message(.data(Data()))
+                    }
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(30))
+                    return .timedOut
+                }
+                defer { group.cancelAll() }
+                let outcome = try await group.next()!
+                if case .timedOut = outcome {
+                    // Cancelling here also settles the
+                    // receive child before the group waits
+                    // for it.
+                    task.cancel()
+                }
+                return outcome
+            }
+        } onCancel: {
+            task.cancel()
+        }
+        switch outcome {
+        case .message(let message):
+            return message
+        case .timedOut:
+            throw URLError(.timedOut)
         }
     }
 

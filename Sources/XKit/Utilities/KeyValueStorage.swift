@@ -46,17 +46,17 @@ public protocol KeyValueStorage: Sendable {
     func withSharedAccessAsync<T>(
         _ body: () async throws -> T
     ) async throws -> T
-    /// Validates, strictly, that a mutation can land:
-    /// the backing directory exists, carries the
-    /// permissions writes require, and is writable and
-    /// searchable, so creating, renaming and deleting
-    /// values will not fail on prerequisites. Holding the
-    /// lock alone does not prove this — an existing lock
-    /// file can stay writable in a read-only directory.
-    /// Callers run it before destructive or remote work a
-    /// later write must complete. Read paths never call
-    /// it: securing permissions there stays best-effort.
-    /// Default: no directory prerequisite.
+    /// Validates, strictly, that a mutation can land.
+    /// Callers run it under the exclusive access the
+    /// mutation itself takes, before destructive or
+    /// remote work a later write must complete. Holding
+    /// the lock alone does not prove a directory store
+    /// can write — an existing lock file can stay
+    /// writable in a read-only directory — so that store
+    /// also probes an actual write. A store whose values
+    /// live elsewhere has no directory prerequisite.
+    /// Read paths never call it: securing permissions
+    /// there stays best-effort. Default: no prerequisite.
     func preflightMutation() throws
 }
 
@@ -247,10 +247,10 @@ private struct StorageFileLock {
 /// Strict directory prerequisite for mutation: the
 /// directory must exist as a directory and be writable
 /// and searchable, since values are created, renamed and
-/// deleted inside it. `restrictPermissions` also enforces
-/// the 0700 a value-holding directory carries on writes.
+/// deleted inside it, and enforces the 0700 a
+/// value-holding directory carries on writes.
 private func preflightWritableDirectory(
-    _ directory: URL, restrictPermissions: Bool
+    _ directory: URL
 ) throws {
     let fileManager = FileManager.default
     if !fileManager.fileExists(atPath: directory.path) {
@@ -265,8 +265,7 @@ private func preflightWritableDirectory(
     )
     guard attributes[.type] as? FileAttributeType == .typeDirectory
     else { throw KeyValueStorageError.directoryNotWritable }
-    if restrictPermissions,
-       attributes[.posixPermissions] as? Int != 0o700 {
+    if attributes[.posixPermissions] as? Int != 0o700 {
         try fileManager.setAttributes(
             [.posixPermissions: 0o700],
             ofItemAtPath: directory.path
@@ -337,10 +336,37 @@ public struct DirectoryStorage: KeyValueStorage {
         // complete. Forced past the once-per-process cache
         // so a directory made read-only since it was
         // secured is still caught.
-        try preflightWritableDirectory(
-            base, restrictPermissions: true
-        )
+        try preflightWritableDirectory(base)
         try Self.secure(base, force: true)
+        // Permission checks alone do not prove record
+        // bytes can be written — a file-size limit or a
+        // full filesystem passes them and fails the real
+        // save only after remote work completed. Probe
+        // the save's own create/write/rename/remove with
+        // a disposable nonempty file, under the caller's
+        // exclusive access. The probe reserves nothing:
+        // the real save stays fallible.
+        let probe = base.appendingPathComponent(
+            ".preflight-probe.\(UUID().uuidString).tmp"
+        )
+        let renamed = probe.appendingPathExtension("renamed")
+        do {
+            let fd = try FileDescriptor.open(
+                FilePath(probe.path),
+                .writeOnly,
+                options: [.create, .exclusiveCreate, .noFollow],
+                permissions: [.ownerReadWrite]
+            )
+            try fd.closeAfter { _ = try fd.writeAll(Data([0])) }
+            guard rename(probe.path, renamed.path) == 0 else {
+                throw Errno(rawValue: errno)
+            }
+            try FileManager.default.removeItem(at: renamed)
+        } catch {
+            try? FileManager.default.removeItem(at: probe)
+            try? FileManager.default.removeItem(at: renamed)
+            throw error
+        }
     }
 
     public func data(forKey key: String) throws -> Data? {
@@ -527,14 +553,12 @@ public struct KeychainStorage: KeyValueStorage {
     }
 
     public func preflightMutation() throws {
-        // Values live in the Keychain; the directory
-        // prerequisite is the lock file's home staying
-        // writable and searchable, which holding the lock
-        // alone does not prove. Its existing permissions
-        // are the app container's, not ours to restrict.
-        try preflightWritableDirectory(
-            directory, restrictPermissions: false
-        )
+        // Values live in the Keychain, not in the
+        // directory. The exclusive lock the caller holds
+        // already proves the lock file opens, so no
+        // directory prerequisite applies here: a
+        // searchable-but-unwritable directory must not
+        // block a Keychain write that never touches it.
     }
 
     private static func check(_ result: OSStatus, ignoreNotFound: Bool = false) throws {

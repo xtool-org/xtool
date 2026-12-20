@@ -27,10 +27,14 @@ struct GrandSlamAuthCompleteRequest: GrandSlamOperationRequest {
 
     static let operation = "complete"
 
-    // Sends no prompt and consumes no one-time code, so
-    // it is replayed after a transient edge failure; the
-    // replay reuses the init cookie and proof.
-    static var isReplaySafe: Bool { true }
+    // Never replayed: the init cookie and proof belong to
+    // one exchange, and whether Apple accepts them twice
+    // — or prompts again for a replayed acceptance — is
+    // not established. A transient edge failure instead
+    // restarts the whole exchange with a fresh init (see
+    // GrandSlamAuthenticateOperation), so no cookie or
+    // proof is ever reused.
+    static var isReplaySafe: Bool { false }
 
     let username: String
     let cookie: String

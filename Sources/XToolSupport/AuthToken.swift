@@ -12,6 +12,13 @@ enum AuthToken: Codable, CustomStringConvertible {
         var expiry: Date
         var teamID: String
         var anisetteProviderID: String?
+        /// Reset epoch the login was bound to. Forgetting
+        /// the device advances the epoch, which invalidates
+        /// this token even if deleting it afterwards fails.
+        /// Nil only in tokens saved before the binding
+        /// existed; those are not accepted where the
+        /// provider has an epoch.
+        var resetAuthority: String?
     }
 
     struct AppStoreConnect: Codable {
@@ -65,7 +72,23 @@ extension AuthToken {
         switch decoded {
         case .xcode(let xcode):
             @Dependency(\.anisetteDataProvider) var anisetteProvider
-            guard xcode.anisetteProviderID == anisetteProvider.providerID else {
+            // A token from a forgotten epoch is not
+            // accepted, however it survived: the reset
+            // commit itself invalidates it, so a failed
+            // token deletion after the reset cannot leave
+            // it usable. An unreadable epoch also fails
+            // closed, without deleting a token that may
+            // still be current.
+            let authority: String?
+            do {
+                authority = try anisetteProvider.resetAuthority
+            } catch {
+                return nil
+            }
+            guard xcode.anisetteProviderID
+                    == anisetteProvider.providerID,
+                  xcode.resetAuthority == authority
+            else {
                 try? clear()
                 return nil
             }

@@ -54,15 +54,25 @@ struct AuthOperation {
         case .key:
             (try await logInWithKey(), nil)
         }
-        // Recheck the reset authority at the point of
-        // saving: a device forgotten after the login's
-        // last request must not leave a saved token bound
-        // to the forgotten epoch. The check and the write
-        // run under the storage exclusion reset itself
-        // takes, so a reset cannot land between them.
-        @Dependency(\.keyValueStorage) var storage
-        try storage.withExclusiveAccess {
-            try verifyResetAuthority?()
+        if let verifyResetAuthority {
+            // Password login: recheck the reset authority
+            // at the point of saving, so a device forgotten
+            // after the login's last request does not leave
+            // a saved token bound to the forgotten epoch.
+            // The check and the write run under the storage
+            // exclusion reset itself takes, so a reset
+            // cannot land between them.
+            @Dependency(\.keyValueStorage) var storage
+            try storage.withExclusiveAccess {
+                try verifyResetAuthority()
+                try token.save()
+            }
+        } else {
+            // Key login has no reset authority to check:
+            // save directly instead of requiring the
+            // provisioning lock, whose file may be
+            // unopenable in a store the token write itself
+            // could still land in.
             try token.save()
         }
 
@@ -152,7 +162,8 @@ struct AuthOperation {
             token: token.token,
             expiry: token.expiry,
             teamID: team.id.rawValue,
-            anisetteProviderID: anisetteProvider.providerID
+            anisetteProviderID: anisetteProvider.providerID,
+            resetAuthority: resetAuthority
         ))
         // The caller runs this immediately before saving:
         // the epoch this login began in must still be the
@@ -230,9 +241,28 @@ struct AuthLogoutCommand: AsyncParsableCommand {
             // the user logged out with the device
             // unforgotten. Plain logout below stays
             // independent of provisioning storage.
+            let savedToken = try? AuthToken.saved()
             try anisetteProvider.preflightProvisioningMutation()
             try await anisetteProvider.resetProvisioning()
             d.out.print("Forgot device")
+            if case .xcode = savedToken {
+                // The reset commit advanced the epoch the
+                // password token was bound to, so it is
+                // already invalidated; deleting the file is
+                // cleanup whose failure cannot leave it
+                // accepted.
+                try? AuthToken.clear()
+                d.out.print("Logged out")
+            } else if savedToken != nil {
+                // A key token is not epoch-bound: its
+                // deletion must still succeed, and a failure
+                // is recoverable by plain logout.
+                try AuthToken.clear()
+                d.out.print("Logged out")
+            } else {
+                d.out.print("Already logged out")
+            }
+            return
         }
         if (try? AuthToken.saved()) != nil {
             try AuthToken.clear()

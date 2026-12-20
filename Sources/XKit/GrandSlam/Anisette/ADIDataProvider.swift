@@ -248,17 +248,25 @@ public struct ADIDataProvider: AnisetteDataProvider {
     // Bumped on reset so an in-flight fetch in another process
     // cannot recreate provisioning after the device was forgotten.
     private static let generationKey = "XTLProvisioningGeneration"
-    // Digests of the blobs a reset is forgetting, written
-    // before the epoch advances and removed only after the
-    // reset's deletions land. A legacy pair carries no epoch
-    // of its own, so without this record an interrupted
-    // reset — epoch advanced, legacy keys not yet deleted —
-    // is indistinguishable from a pair an older binary wrote
-    // after a downgrade, and adopting it would undo the
-    // recorded reset. The tombstone binds ownership to the
-    // reset ordering: a pair whose blob it names is never
-    // adopted, while a different blob written later (after
-    // a downgrade) still is.
+    // The reset commit, as one atomic value:
+    // "<new epoch>:<digests of the blobs being forgotten>".
+    // Writing it is the reset: before it lands, the previous
+    // epoch and record stay authoritative; once it lands,
+    // fetch validity (the digests) and in-flight authority
+    // (the embedded epoch, which generation() consults) move
+    // together, even if the cleanup after it fails. It is
+    // removed only after the epoch is mirrored to
+    // generationKey and the reset's deletions land. A legacy
+    // pair carries no epoch of its own, so without the
+    // digests an interrupted reset is indistinguishable from
+    // a pair an older binary wrote after a downgrade, and
+    // adopting it would undo the recorded reset: a pair
+    // whose blob the tombstone names is never adopted, while
+    // a different blob written later still is. Values
+    // without an embedded epoch are the previous format
+    // (digests only); generation() derives a distinct
+    // authority from them so work bound to the pre-reset
+    // epoch is still rejected beside them.
     private static let resetTombstoneKey = "XTLProvisioningResetTombstone"
     // Recoverable copy of a complete legacy pair, written
     // before a publish stages its marker over the routing
@@ -382,20 +390,39 @@ public struct ADIDataProvider: AnisetteDataProvider {
         "v3-staging:" + digest(of: record.provisioningInfo)
     }
 
-    /// Blob digests named by the reset tombstone, or nil
-    /// when a tombstone is present but unreadable as
-    /// digests — corrupt reset evidence fails closed
-    /// rather than being treated as no reset.
+    /// Parses a tombstone value into its embedded epoch
+    /// (nil for the previous digests-only format) and the
+    /// blob digests it names (nil when present but
+    /// unreadable as digests — corrupt reset evidence
+    /// fails closed rather than reading as no reset).
+    private static func parseResetTombstone(
+        _ raw: String
+    ) -> (epoch: String?, digests: Set<String>?) {
+        func digests(_ value: Substring) -> Set<String>? {
+            if value.isEmpty { return [] }
+            let parts = value.split(separator: ",")
+            guard parts.allSatisfy({
+                $0.count == 64 && $0.allSatisfy { $0.isHexDigit }
+            }) else { return nil }
+            return Set(parts.map(String.init))
+        }
+        let parts = raw.split(
+            separator: ":", maxSplits: 1,
+            omittingEmptySubsequences: false
+        )
+        guard parts.count == 2 else {
+            return (nil, digests(Substring(raw)))
+        }
+        guard !parts[0].isEmpty else { return (nil, nil) }
+        return (String(parts[0]), digests(parts[1]))
+    }
+
+    /// Blob digests named by the reset tombstone.
     private func resetTombstoneDigests() throws -> Set<String>? {
         guard let raw = try storage.string(
             forKey: Self.resetTombstoneKey
-        ) else { return [] }
-        if raw.isEmpty { return [] }
-        let digests = raw.split(separator: ",").map(String.init)
-        guard digests.allSatisfy({
-            $0.count == 64 && $0.allSatisfy { $0.isHexDigit }
-        }) else { return nil }
-        return Set(digests)
+        ), !raw.isEmpty else { return [] }
+        return Self.parseResetTombstone(raw).digests
     }
 
     private struct GSARequest<T: Encodable>: Encodable {
@@ -658,13 +685,29 @@ public struct ADIDataProvider: AnisetteDataProvider {
         try Self.generation(in: storage)
     }
 
-    /// The reset epoch. Zero only when the key is confirmed
-    /// missing — no reset has ever bumped it. A failed read
-    /// propagates: converting it to a value would invent an
-    /// authority the operation was never bound to, and could
-    /// bind it to a post-reset epoch.
+    /// The reset epoch. While a reset tombstone is present
+    /// it is the authority: its embedded epoch is the one
+    /// the reset committed, whether or not the mirror to
+    /// generationKey landed, so in-flight work and fetch
+    /// validity agree on the reset. A tombstone without a
+    /// usable embedded epoch (previous format, or corrupt)
+    /// still revokes the pre-reset authority by deriving a
+    /// distinct one from its contents. With no tombstone,
+    /// the mirrored epoch applies; zero only when that key
+    /// is confirmed missing — no reset has ever bumped it.
+    /// A failed read propagates: converting it to a value
+    /// would invent an authority the operation was never
+    /// bound to, and could bind it to a post-reset epoch.
     private static func generation(in storage: KeyValueStorage) throws -> String {
-        try storage.string(forKey: generationKey) ?? "0"
+        if let raw = try storage.string(forKey: resetTombstoneKey),
+           !raw.isEmpty {
+            let parsed = parseResetTombstone(raw)
+            if let epoch = parsed.epoch, parsed.digests != nil {
+                return epoch
+            }
+            return "reset:" + digest(of: Data(raw.utf8))
+        }
+        return try storage.string(forKey: generationKey) ?? "0"
     }
 
     /// Disclosure check run inside provider callbacks,
@@ -1174,12 +1217,13 @@ public struct ADIDataProvider: AnisetteDataProvider {
         var record: Data?
         var blob: Data?
         var routing: Data?
-        // A reset that has written its tombstone but not yet
-        // advanced the epoch, or a competing publish that
-        // preserved a legacy copy, has moved the state this
-        // fetch based its decisions on even when the record
-        // keys above have not moved yet.
+        // A reset commit (the tombstone value, carrying the
+        // new epoch) or its epoch mirror, or a competing
+        // publish that preserved a legacy copy, has moved
+        // the state this fetch based its decisions on even
+        // when the record keys above have not moved yet.
         var resetTombstone: Data?
+        var generation: Data?
         var legacyBackup: Data?
     }
 
@@ -1190,6 +1234,9 @@ public struct ADIDataProvider: AnisetteDataProvider {
             routing: try storage.data(forKey: Self.routingInfoKey),
             resetTombstone: try storage.data(
                 forKey: Self.resetTombstoneKey
+            ),
+            generation: try storage.data(
+                forKey: Self.generationKey
             ),
             legacyBackup: try storage.data(
                 forKey: Self.legacyBackupKey
@@ -1285,16 +1332,21 @@ public struct ADIDataProvider: AnisetteDataProvider {
     public func resetProvisioning() throws {
         try Self.stateLock.withValue { _ in
           try storage.withExclusiveAccess {
-            // Record what is being forgotten before anything
+            // Gather what is being forgotten before anything
             // is deleted or the epoch moves: digests of every
             // blob currently stored — legacy pair, V3 record
-            // and preserved legacy copy. If this write or the
-            // epoch advance below fails, the reset has not
-            // been recorded, so abort before deleting
-            // anything rather than leaving a state an
-            // in-flight older operation could still adopt or
-            // republish into; the caller can retry.
-            var digests: Set<String> = []
+            // and preserved legacy copy — plus any an earlier
+            // interrupted reset already named. Nothing is
+            // mutated until the single commit write below;
+            // if it fails, the previous epoch and record stay
+            // authoritative and the caller can retry.
+            let previousTombstone = try storage.string(
+                forKey: Self.resetTombstoneKey
+            )
+            let previousParsed = previousTombstone.flatMap {
+                $0.isEmpty ? nil : Self.parseResetTombstone($0)
+            }
+            var digests = previousParsed?.digests ?? []
             if let blob = try storage.data(
                 forKey: Self.provisioningKey
             ) {
@@ -1314,32 +1366,55 @@ public struct ADIDataProvider: AnisetteDataProvider {
                ) {
                 digests.insert(Self.digest(of: backup.provisioningInfo))
             }
-            try storage.setString(
-                digests.sorted().joined(separator: ","),
-                forKey: Self.resetTombstoneKey
-            )
-            // Advance the epoch next: an in-flight fetch in
-            // another process then either sees the advance
-            // before saving, or saves before the deletions
-            // below remove its record. The successor is never
-            // a previously used authority: a corrupt or
-            // exhausted counter is replaced with a fresh
-            // random epoch instead of wrapping or restarting
-            // at a value older work may still hold.
-            let current = try generation()
+            // The successor epoch is never a previously used
+            // authority: it advances past both the mirrored
+            // epoch and any epoch an interrupted reset
+            // committed, and a corrupt or exhausted counter
+            // is replaced with a fresh random epoch instead
+            // of wrapping or restarting at a value older
+            // work may still hold.
+            let mirrored = try storage.string(
+                forKey: Self.generationKey
+            ) ?? "0"
+            let committed = previousParsed?.digests != nil
+                ? previousParsed?.epoch : nil
             let next: String
-            if let value = UInt64(current), value < UInt64.max {
-                next = "\(value + 1)"
+            if let mirroredValue = UInt64(mirrored),
+               committed.map({ UInt64($0) != nil }) ?? true {
+                let highest = max(
+                    mirroredValue,
+                    committed.flatMap { UInt64($0) } ?? 0
+                )
+                next = highest < UInt64.max
+                    ? "\(highest + 1)" : UUID().uuidString
             } else {
                 next = UUID().uuidString
             }
-            try storage.setString(next, forKey: Self.generationKey)
+            // The reset commits in this one write: new epoch
+            // and tombstone digests land together, so fetch
+            // validity and in-flight authority can never
+            // disagree about whether the reset happened.
+            try storage.setString(
+                next + ":" + digests.sorted()
+                    .joined(separator: ","),
+                forKey: Self.resetTombstoneKey
+            )
 
             var firstError: Error?
             func attempt(_ operation: () throws -> Void) {
                 do { try operation() } catch {
                     if firstError == nil { firstError = error }
                 }
+            }
+            // Mirror the epoch for readers that only know
+            // generationKey, and so the tombstone can be
+            // removed below without the authority reverting.
+            // A failure here does not uncommit the reset:
+            // generation() reads the embedded epoch while
+            // the tombstone remains, and the tombstone is
+            // kept until the mirror lands.
+            attempt {
+                try storage.setString(next, forKey: Self.generationKey)
             }
             // Routing is deleted before the blob and the
             // record, so any single failed deletion still
@@ -1355,10 +1430,11 @@ public struct ADIDataProvider: AnisetteDataProvider {
             attempt { try removeIfPresent(Self.provisioningKey) }
             attempt { try removeIfPresent(Self.recordKey) }
             attempt { try removeIfPresent(Self.legacyBackupKey) }
-            // The tombstone goes only once every deletion it
-            // guards has landed: removing it after a failed
-            // deletion would let the surviving blob be
-            // adopted again as if never forgotten.
+            // The tombstone goes only once the epoch mirror
+            // and every deletion it guards have landed:
+            // removing it earlier would let the authority
+            // revert or the surviving blob be adopted again
+            // as if never forgotten.
             if firstError == nil {
                 attempt {
                     try removeIfPresent(

@@ -69,7 +69,33 @@ struct GrandSlamAuthenticateOperation {
         return try await authenticate(isRetry: true)
     }
 
+    /// Transient failure of the complete request: the
+    /// exchange restarts from a fresh init instead of
+    /// replaying the cookie and proof.
+    private struct TransientCompleteFailure: Swift.Error {
+        let underlying: Swift.Error
+    }
+
     private func authenticate(isRetry: Bool) async throws -> GrandSlamLoginData {
+        var attempt = 0
+        while true {
+            do {
+                return try await authenticateOnce(isRetry: isRetry)
+            } catch let failure as TransientCompleteFailure
+                where attempt < 5 {
+                attempt += 1
+                try await Task.sleep(
+                    for: .seconds(
+                        GrandSlamRetry.waitSeconds(attempt: attempt)
+                    )
+                )
+            } catch let failure as TransientCompleteFailure {
+                throw failure.underlying
+            }
+        }
+    }
+
+    private func authenticateOnce(isRetry: Bool) async throws -> GrandSlamLoginData {
         var srpClient = SRPClient()
 
         srpClient.add(string: GrandSlamAuthInitRequest.protocols.joined(separator: ","))
@@ -96,9 +122,18 @@ struct GrandSlamAuthenticateOperation {
         let completeRequest = GrandSlamAuthCompleteRequest(
             username: username, cookie: initResponse.cookie, m1Data: m1Data
         )
-        let completeResponse = try await client.send(
-            completeRequest, resetAuthority: resetAuthority
-        )
+        let completeResponse: GrandSlamAuthCompleteRequest.Value
+        do {
+            completeResponse = try await client.send(
+                completeRequest, resetAuthority: resetAuthority
+            )
+        } catch let error where GrandSlamRetry.isTransient(error) {
+            // Only a transient edge failure restarts the
+            // exchange; a non-transient rejection (wrong
+            // password, replay refusal) propagates, so
+            // credentials are never resubmitted on it.
+            throw TransientCompleteFailure(underlying: error)
+        }
 
         srpClient.add(string: "|")
         srpClient.add(data: completeResponse.encryptedResponse)

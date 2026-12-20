@@ -241,10 +241,12 @@ private final class WebSocketUpgradeWaiter: @unchecked Sendable {
         settledSuccessfully: Optional<Bool>.none,
         channel: Optional<any Channel>.none,
         deadline: Optional<Scheduled<Void>>.none,
-        // Failure from a channel before connect selected
-        // one, held until selection says whether that
-        // channel was the winner or a losing attempt.
-        pendingFailure: Optional<(ObjectIdentifier, Error)>.none
+        // Failures from channels before connect selected
+        // one, per channel, held until selection says
+        // which channel was the winner: a losing attempt
+        // failing first must not displace the selected
+        // channel's own failure.
+        pendingFailures: [ObjectIdentifier: Error]()
     ))
 
     init(promise: EventLoopPromise<WebSocketSessionWrapper>) {
@@ -263,13 +265,11 @@ private final class WebSocketUpgradeWaiter: @unchecked Sendable {
         let (settledSuccessfully, pendingFailure) = state.withValue {
             state -> (Bool?, Error?) in
             state.channel = channel
-            let pending = state.pendingFailure
-            state.pendingFailure = nil
-            return (
-                state.settledSuccessfully,
-                pending?.0 == ObjectIdentifier(channel as AnyObject)
-                    ? pending?.1 : nil
-            )
+            let pending = state.pendingFailures[
+                ObjectIdentifier(channel as AnyObject)
+            ]
+            state.pendingFailures = [:]
+            return (state.settledSuccessfully, pending)
         }
         // A channel arriving after timeout or cancellation
         // settled the wait is closed on arrival; one
@@ -296,8 +296,8 @@ private final class WebSocketUpgradeWaiter: @unchecked Sendable {
                 return ObjectIdentifier(channel as AnyObject)
                     == channelID
             }
-            if state.pendingFailure == nil {
-                state.pendingFailure = (channelID, error)
+            if state.pendingFailures[channelID] == nil {
+                state.pendingFailures[channelID] = error
             }
             return false
         }
@@ -467,26 +467,45 @@ private final class WebSocketSessionWrapper: WebSocketSession {
         // relied on to detect closure.
         let stream = stream
         let channel = channel
-        return try await withThrowingTaskGroup(
-            of: WebSocketMessage.self
+        // The timer only reports its outcome; the parent
+        // closes the channel only when the timeout is the
+        // outcome selected, so a timer that fired just as
+        // a message arrived cannot close the socket under
+        // the successful receive.
+        enum Outcome: Sendable {
+            case message(WebSocketMessage)
+            case timedOut
+        }
+        let outcome = try await withThrowingTaskGroup(
+            of: Outcome.self
         ) { group in
             group.addTask {
                 guard let message = await stream.first(where: { _ in true })
                 else { throw URLError(.networkConnectionLost) }
-                return message
+                return .message(message)
             }
             group.addTask {
                 try await Task.sleep(for: .seconds(30))
+                return .timedOut
+            }
+            defer { group.cancelAll() }
+            let outcome = try await group.next()!
+            if case .timedOut = outcome {
                 // Force-close the channel: a peer silent
                 // past the deadline cannot be relied on to
                 // acknowledge a graceful WebSocket close,
-                // and cleanup must not wait for it. Normal
-                // completion still closes gracefully.
+                // and closing here also settles the message
+                // child before the group waits for it.
+                // Normal completion still closes gracefully.
                 channel.close(promise: nil)
-                throw URLError(.timedOut)
             }
-            defer { group.cancelAll() }
-            return try await group.next()!
+            return outcome
+        }
+        switch outcome {
+        case .message(let message):
+            return message
+        case .timedOut:
+            throw URLError(.timedOut)
         }
     }
 }
