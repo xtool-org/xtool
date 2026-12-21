@@ -113,8 +113,9 @@ public struct Planner: Sendable {
         }
 
         let watchAppProduct: Plan.Product?
+        let watchExtensionProducts: [Plan.Product]
         if let watchApp = schema.watchApp {
-            watchAppProduct = try await product(
+            let builtWatchApp = try await product(
                 from: graph,
                 matching: watchApp.product,
                 type: .watchApplication,
@@ -126,11 +127,42 @@ public struct Planner: Sendable {
                 companionBundleID: app.bundleID,
                 architectures: watchApp.architectures
             )
+            watchAppProduct = builtWatchApp
+
+            if let watchExts = watchApp.extensions, !watchExts.isEmpty {
+                watchExtensionProducts = try await withThrowingTaskGroup(of: Plan.Product.self) { group in
+                    for ext in watchExts {
+                        group.addTask {
+                            try await product(
+                                from: graph,
+                                matching: ext.product,
+                                type: .watchAppExtension(watchApp: builtWatchApp.product),
+                                plist: ext.infoPath,
+                                idSpecifier: ext.bundleID.flatMap(PackSchema.IDSpecifier.bundleID)
+                                    ?? .orgID(builtWatchApp.bundleID),
+                                iconPath: nil,
+                                rootResources: ext.resources,
+                                entitlementsPath: ext.entitlementsPath,
+                                architectures: watchApp.architectures
+                            )
+                        }
+                    }
+                    return try await group.reduce(into: []) { $0.append($1) }
+                }
+            } else {
+                watchExtensionProducts = []
+            }
         } else {
             watchAppProduct = nil
+            watchExtensionProducts = []
         }
 
-        return Plan(app: app, extensions: extensionProducts, watchApp: watchAppProduct)
+        return Plan(
+            app: app,
+            extensions: extensionProducts,
+            watchApp: watchAppProduct,
+            watchExtensions: watchExtensionProducts
+        )
     }
 
     // swiftlint:disable cyclomatic_complexity function_parameter_count
@@ -185,7 +217,7 @@ public struct Planner: Sendable {
         }
 
         let bundleID = idSpecifier.formBundleID(product: library.name)
-        let isWatchTarget = type == .watchApplication
+        let isWatchTarget = type.isWatchTarget
             || (type == .application && buildSettings.triple.contains("watchos"))
         let deploymentTarget: String = if isWatchTarget {
             graph.root.platforms?.first { $0.name == "watchos" }?.version
@@ -232,6 +264,9 @@ public struct Planner: Sendable {
             }
         case .appExtension:
             // Should set default parameters?
+            infoPlist["NSExtension"] = [:] as [String: Sendable]
+        case .watchAppExtension:
+            infoPlist["UIDeviceFamily"] = [4]
             infoPlist["NSExtension"] = [:] as [String: Sendable]
         }
 
@@ -339,13 +374,30 @@ public struct Plan: Sendable {
     public var app: Product
     public var extensions: [Product]
     public var watchApp: Product?
+    public var watchExtensions: [Product]
+
+    public init(
+        app: Product,
+        extensions: [Product],
+        watchApp: Product? = nil,
+        watchExtensions: [Product] = []
+    ) {
+        self.app = app
+        self.extensions = extensions
+        self.watchApp = watchApp
+        self.watchExtensions = watchExtensions
+    }
 
     public var iosProducts: [Product] {
         [app] + extensions
     }
 
+    public var watchProducts: [Product] {
+        (watchApp.map { [$0] } ?? []) + watchExtensions
+    }
+
     public var allProducts: [Product] {
-        [app] + extensions + (watchApp.map { [$0] } ?? [])
+        [app] + extensions + watchProducts
     }
 
     public enum Resource: Codable, Sendable, Hashable {
@@ -385,22 +437,42 @@ public struct Plan: Sendable {
                     .appendingPathComponent("PlugIns", isDirectory: true)
                     .appendingPathComponent(product, isDirectory: true)
                     .appendingPathExtension("appex")
+            case .watchAppExtension(let watchApp):
+                baseDir
+                    .appendingPathComponent("Watch", isDirectory: true)
+                    .appendingPathComponent(watchApp, isDirectory: true)
+                    .appendingPathExtension("app")
+                    .appendingPathComponent("PlugIns", isDirectory: true)
+                    .appendingPathComponent(product, isDirectory: true)
+                    .appendingPathExtension("appex")
             }
         }
     }
 
-    public enum ProductType: Sendable {
+    public enum ProductType: Sendable, Equatable {
         case application
         /// watchOS companion application, embedded in Watch/.
         case watchApplication
         case appExtension
+        /// watchOS app extension (e.g. WidgetKit complications), embedded in Watch/<watchApp>.app/PlugIns/.
+        case watchAppExtension(watchApp: String)
 
         public var isExtension: Bool {
-            self == .appExtension
+            switch self {
+            case .appExtension, .watchAppExtension: true
+            case .application, .watchApplication: false
+            }
         }
 
         public var isWatchApplication: Bool {
             self == .watchApplication
+        }
+
+        public var isWatchTarget: Bool {
+            switch self {
+            case .watchApplication, .watchAppExtension: true
+            case .application, .appExtension: false
+            }
         }
 
         fileprivate var targetSuffix: String {
@@ -408,13 +480,14 @@ public struct Plan: Sendable {
             case .application: "App"
             case .watchApplication: "WatchApp"
             case .appExtension: "Extension"
+            case .watchAppExtension: "WatchExtension"
             }
         }
 
         fileprivate var fourCharCode: String {
             switch self {
             case .application, .watchApplication: "APPL"
-            case .appExtension: "XPC!"
+            case .appExtension, .watchAppExtension: "XPC!"
             }
         }
     }

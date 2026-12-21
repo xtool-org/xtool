@@ -74,6 +74,13 @@ import Testing
       architectures:
         - arm64
         - arm64_32
+      extensions:
+        - product: MyWatchWidgets
+          bundleID: com.example.MyApp.watchkitapp.widgets
+          infoPath: WatchWidgets-Info.plist
+          resources:
+            - WidgetAssets
+          entitlementsPath: WatchWidgets.entitlements
     """
     let tempURL = FileManager.default.temporaryDirectory
         .appendingPathComponent("xtool-watch-schema-\(UUID().uuidString).yml")
@@ -89,6 +96,12 @@ import Testing
     #expect(watchApp.entitlementsPath == "Watch.entitlements")
     #expect(watchApp.iconPath == "WatchIcon.png")
     #expect(watchApp.architectures == ["arm64", "arm64_32"])
+    let watchExt = try #require(watchApp.extensions?.first)
+    #expect(watchExt.product == "MyWatchWidgets")
+    #expect(watchExt.bundleID == "com.example.MyApp.watchkitapp.widgets")
+    #expect(watchExt.infoPath == "WatchWidgets-Info.plist")
+    #expect(watchExt.resources == ["WidgetAssets"])
+    #expect(watchExt.entitlementsPath == "WatchWidgets.entitlements")
 }
 
 @Test func packSchemaValidatesWatchAppFields() {
@@ -129,7 +142,23 @@ import Testing
     #expect(dir.path == "/tmp/MyApp.app/Watch/MyWatchApp.app")
     #expect(watchProduct.targetName == "MyWatchApp-WatchApp")
     #expect(watchProduct.type.isWatchApplication)
+    #expect(watchProduct.type.isWatchTarget)
     #expect(!watchProduct.type.isExtension)
+
+    let watchExt = Plan.Product(
+        type: .watchAppExtension(watchApp: "MyWatchApp"),
+        product: "MyWatchWidgets",
+        deploymentTarget: "9.0",
+        bundleID: "com.example.MyApp.MyWatchApp.MyWatchWidgets",
+        infoPlist: [:],
+        resources: []
+    )
+    let extDir = watchExt.directory(inApp: baseDir)
+    #expect(extDir.path == "/tmp/MyApp.app/Watch/MyWatchApp.app/PlugIns/MyWatchWidgets.appex")
+    #expect(watchExt.targetName == "MyWatchWidgets-WatchExtension")
+    #expect(!watchExt.type.isWatchApplication)
+    #expect(watchExt.type.isWatchTarget)
+    #expect(watchExt.type.isExtension)
 }
 
 @Test func buildInfoPlistSetsPlatformKeysAndCFBundleIcons() {
@@ -171,6 +200,18 @@ import Testing
     let standaloneWatchPlist = Packer.buildInfoPlist(for: iosApp, triple: "arm64-apple-watchos")
     #expect(standaloneWatchPlist["CFBundleSupportedPlatforms"] as? [String] == ["WatchOS"])
     #expect(standaloneWatchPlist["LSRequiresIPhoneOS"] == nil)
+
+    let watchExt = Plan.Product(
+        type: .watchAppExtension(watchApp: "MyWatchApp"),
+        product: "MyWatchWidgets",
+        deploymentTarget: "10.0",
+        bundleID: "com.example.MyApp.MyWatchApp.MyWatchWidgets",
+        infoPlist: ["NSExtension": ["NSExtensionPointIdentifier": "com.apple.widgetkit-extension"]],
+        resources: []
+    )
+    let watchExtPlist = Packer.buildInfoPlist(for: watchExt, triple: "arm64-apple-watchos")
+    #expect(watchExtPlist["CFBundleSupportedPlatforms"] as? [String] == ["WatchOS"])
+    #expect(watchExtPlist["LSRequiresIPhoneOS"] == nil)
 }
 
 @Test func xcodePackerEmbedsWatchAppInWatchFolderWithWatchOSSettings() async throws {
@@ -199,7 +240,18 @@ import Testing
         ],
         resources: []
     )
-    let plan = Plan(app: iosApp, extensions: [], watchApp: watchApp)
+    let watchExt = Plan.Product(
+        type: .watchAppExtension(watchApp: "MyWatchApp"),
+        product: "MyWatchWidgets",
+        deploymentTarget: "10.0",
+        bundleID: "com.example.MyApp.MyWatchApp.MyWatchWidgets",
+        infoPlist: [
+            "UIDeviceFamily": [4],
+            "NSExtension": ["NSExtensionPointIdentifier": "com.apple.widgetkit-extension"],
+        ],
+        resources: []
+    )
+    let plan = Plan(app: iosApp, extensions: [], watchApp: watchApp, watchExtensions: [watchExt])
 
     let workspaceURL = try await XcodePacker(plan: plan).createProject(at: tempRoot)
     #expect(fm.fileExists(atPath: workspaceURL.path))
@@ -207,11 +259,13 @@ import Testing
     let pbxprojURL = tempRoot.appendingPathComponent("xtool/.xtool-tmp/MyApp.xcodeproj/project.pbxproj")
     let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
     #expect(pbxproj.contains("Embed Watch Content"))
+    #expect(pbxproj.contains("Embed Watch App Extensions"))
     #expect(pbxproj.contains("$(CONTENTS_FOLDER_PATH)/Watch"))
     #expect(pbxproj.contains("SDKROOT = watchos"))
     #expect(pbxproj.contains("WATCHOS_DEPLOYMENT_TARGET = 10.0"))
     #expect(pbxproj.contains("TARGETED_DEVICE_FAMILY = 4"))
     #expect(pbxproj.contains("MyWatchApp-WatchApp.app"))
+    #expect(pbxproj.contains("MyWatchWidgets-WatchExtension.appex"))
 
     let watchInfoURL = tempRoot.appendingPathComponent("xtool/.xtool-tmp/MyWatchApp/Info.plist")
     let watchInfoData = try Data(contentsOf: watchInfoURL)

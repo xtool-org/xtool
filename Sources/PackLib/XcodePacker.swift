@@ -54,7 +54,7 @@ public struct XcodePacker {
                 "INFOPLIST_FILE": .string("\(product.product)/Info.plist"),
                 "LD_RUNPATH_SEARCH_PATHS": .array(["$(inherited)", "@executable_path/Frameworks"]),
             ]
-            if product.type.isWatchApplication {
+            if product.type.isWatchTarget {
                 buildSettings["SDKROOT"] = .string("watchos")
                 buildSettings["WATCHOS_DEPLOYMENT_TARGET"] = .string(product.deploymentTarget)
             } else {
@@ -112,6 +112,12 @@ public struct XcodePacker {
 
             let productExt = (product.type == .application || product.type == .watchApplication) ? "app" : "appex"
             let productFilename = "\(product.targetName).\(productExt)"
+            let hostTargetName: String = switch product.type {
+            case .watchAppExtension:
+                plan.watchApp?.targetName ?? plan.app.targetName
+            default:
+                plan.app.targetName
+            }
             let productFile = XCSchema.FileReference(
                 objectID: nil,
                 path: try .init(base: .buildProducts, path: productFilename),
@@ -123,7 +129,7 @@ public struct XcodePacker {
                 buildFiles: index == 0 ? [] : [.init(
                     objectID: nil,
                     buildPhase: .named(
-                        target: .init(targetName: plan.app.targetName),
+                        target: .init(targetName: hostTargetName),
                         kind: .copy,
                         name: product.type.xcodeEmbedPhaseName,
                     ),
@@ -174,12 +180,25 @@ public struct XcodePacker {
                     scope: .always,
                 )))
             }
-            let embeddedProducts = plan.extensions + (plan.watchApp.map { [$0] } ?? [])
-            let dependencies: [XCSchema.TargetDependency] = index == 0
-                ? embeddedProducts.map {
-                    .localTarget(XCSchema.LocalTargetReference(targetName: $0.targetName), [])
-                }
-                : []
+            if product.type.isWatchApplication && !plan.watchExtensions.isEmpty {
+                phases.append(.copy(.init(
+                    objectID: nil,
+                    name: "Embed Watch App Extensions",
+                    bundleBasePath: .plugInsDir,
+                    relativePath: "",
+                    scope: .always,
+                )))
+            }
+            let embeddedProducts: [Plan.Product] = if index == 0 {
+                plan.extensions + (plan.watchApp.map { [$0] } ?? [])
+            } else if product.type.isWatchApplication {
+                plan.watchExtensions
+            } else {
+                []
+            }
+            let dependencies: [XCSchema.TargetDependency] = embeddedProducts.map {
+                .localTarget(XCSchema.LocalTargetReference(targetName: $0.targetName), [])
+            }
             targets.append(.native(XCSchema.CommonTargetProperties(
                 name: product.targetName,
                 objectID: targetIDs[index],
@@ -308,14 +327,14 @@ extension Plan.ProductType {
     fileprivate var xcodeFileType: String {
         switch self {
         case .application, .watchApplication: "wrapper.application"
-        case .appExtension: "wrapper.app-extension"
+        case .appExtension, .watchAppExtension: "wrapper.app-extension"
         }
     }
 
     fileprivate var xcodeProductType: String {
         switch self {
         case .application, .watchApplication: "application"
-        case .appExtension: "app-extension"
+        case .appExtension, .watchAppExtension: "app-extension"
         }
     }
 
@@ -323,6 +342,7 @@ extension Plan.ProductType {
         switch self {
         case .application, .appExtension: "Embed App Extensions"
         case .watchApplication: "Embed Watch Content"
+        case .watchAppExtension: "Embed Watch App Extensions"
         }
     }
 }

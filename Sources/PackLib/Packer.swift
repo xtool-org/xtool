@@ -92,15 +92,18 @@ public struct Packer: Sendable {
     private struct WatchBuild: Sendable {
         let triple: String
         let binDir: URL
-        let executable: URL
     }
 
-    private func buildWatchApp(_ watchApp: Plan.Product) async throws -> [WatchBuild] {
+    private func buildWatchProducts(
+        _ watchApp: Plan.Product,
+        extensions watchExtensions: [Plan.Product]
+    ) async throws -> [WatchBuild] {
         let watchTriples = Self.watchTriples(for: watchApp.architectures, hostTriple: buildSettings.triple)
         guard !watchTriples.isEmpty else {
             throw StringError("No watchOS target triples could be determined for '\(watchApp.product)'.")
         }
 
+        let watchProducts = [watchApp] + watchExtensions
         let xtoolDir = URL(fileURLWithPath: "xtool")
         let watchPackageDir = xtoolDir.appendingPathComponent(".xtool-watch-tmp")
         try? FileManager.default.removeItem(at: watchPackageDir)
@@ -126,21 +129,30 @@ public struct Packer: Sendable {
                 .package(name: "RootPackage", path: "../.."),
             ],
             targets: [
-                .executableTarget(
-                    name: "\(watchApp.targetName)",
-                    dependencies: [
-                        .product(name: "\(watchApp.product)", package: "RootPackage"),
-                    ],
-                    linkerSettings: \(watchApp.linkerSettings)
+                \(
+                    watchProducts.map {
+                        """
+                        .executableTarget(
+                            name: "\($0.targetName)",
+                            dependencies: [
+                                .product(name: "\($0.product)", package: "RootPackage"),
+                            ],
+                            linkerSettings: \($0.linkerSettings)
+                        )
+                        """
+                    }
+                    .joined(separator: ",\n")
                 )
             ]
         )\n
         """
         try Data(contents.utf8).write(to: packageSwift)
 
-        let sources = watchPackageDir.appendingPathComponent("Sources/\(watchApp.targetName)", isDirectory: true)
-        try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
-        try Data().write(to: sources.appendingPathComponent("stub.c", isDirectory: false))
+        for product in watchProducts {
+            let sources = watchPackageDir.appendingPathComponent("Sources/\(product.targetName)", isDirectory: true)
+            try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
+            try Data().write(to: sources.appendingPathComponent("stub.c", isDirectory: false))
+        }
 
         var builds: [WatchBuild] = []
         for watchTriple in watchTriples {
@@ -166,8 +178,7 @@ public struct Packer: Sendable {
                 fileURLWithPath: "\(scratchPath)/\(binPath(for: watchTriple))",
                 isDirectory: true
             )
-            let executable = binDir.appendingPathComponent(watchApp.targetName)
-            builds.append(WatchBuild(triple: watchTriple, binDir: binDir, executable: executable))
+            builds.append(WatchBuild(triple: watchTriple, binDir: binDir))
         }
 
         return builds
@@ -186,7 +197,7 @@ public struct Packer: Sendable {
         try await build()
 
         let watchBuilds: [WatchBuild] = if let watchApp = plan.watchApp {
-            try await buildWatchApp(watchApp)
+            try await buildWatchProducts(watchApp, extensions: plan.watchExtensions)
         } else {
             []
         }
@@ -212,15 +223,19 @@ public struct Packer: Sendable {
                 )
             }
 
-            if let watchApp = plan.watchApp, let primaryWatch = watchBuilds.first {
-                try pack(
-                    product: watchApp,
-                    binDirs: watchBuilds.map(\.binDir),
-                    executables: watchBuilds.map(\.executable),
-                    triple: primaryWatch.triple,
-                    outputURL: watchApp.directory(inApp: outputURL),
-                    &group
-                )
+            if let primaryWatch = watchBuilds.first {
+                let watchBinDirs = watchBuilds.map(\.binDir)
+                for product in plan.watchProducts {
+                    let executables = watchBinDirs.map { $0.appendingPathComponent(product.targetName) }
+                    try pack(
+                        product: product,
+                        binDirs: watchBinDirs,
+                        executables: executables,
+                        triple: primaryWatch.triple,
+                        outputURL: product.directory(inApp: outputURL),
+                        &group
+                    )
+                }
             }
 
             while !group.isEmpty {
@@ -389,7 +404,7 @@ public struct Packer: Sendable {
                 info["LSRequiresIPhoneOS"] = true
             }
             info["CFBundleSupportedPlatforms"] = Packer.cfBundleSupportedPlatforms(for: triple)
-        } else if product.type == .watchApplication {
+        } else if product.type.isWatchTarget {
             info["CFBundleSupportedPlatforms"] = Packer.cfBundleSupportedPlatforms(for: triple)
         }
 
@@ -525,7 +540,7 @@ extension Plan.Product {
             ]),
         ]
         """
-        case .appExtension: """
+        case .appExtension, .watchAppExtension: """
         [
             // Link to Foundation framework which implements the _NSExtensionMain entrypoint
             .linkedFramework("Foundation"),

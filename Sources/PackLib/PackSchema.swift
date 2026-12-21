@@ -42,6 +42,7 @@ public struct PackSchemaBase: Codable, Sendable {
         public var entitlementsPath: String?
         public var iconPath: String?
         public var architectures: [String]?
+        public var extensions: [Extension]?
     }
 }
 
