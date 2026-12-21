@@ -35,9 +35,6 @@ struct SwiftPMBuildDescriber {
 
     func describe(basePIF pif: XPIF.Container) throws -> XPIF.Container {
         var container = pif
-        #if !os(macOS)
-        container.workspace.projects = container.workspace.projects.map { $0.withoutRelocatableLinkage() }
-        #endif
         let mainProjectIndex = try container.workspace.projects.firstIndex {
             $0.projectDir == container.workspace.path && $0.id != "AGGREGATE"
         }.orThrow(Console.Error("Could not find main target"))
@@ -189,26 +186,5 @@ struct SwiftPMBuildDescriber {
 private extension ProjectProduct {
     var targetGUID: XPIF.GUID {
         isExtension ? "xtool:extension:\(product)" : "xtool:main-app"
-    }
-}
-
-extension XPIF.Project {
-    func withoutRelocatableLinkage() -> XPIF.Project {
-        var project: XPIF.Project = self
-        project.targets = project.targets.map { base in
-            guard case var .target(target) = base else { return base }
-            if target.productType == .commonStaticArchive {
-                // `commonStaticArchive` combines individual `.o` files into one mega `.o` for
-                // the entire module, using `<linker> -r`.
-                //
-                // Unfortunately, lld (which we use on Linux) doesn't yet support `-r` for Darwin
-                // targets. So use the `objectLibrary` product type instead, which keeps around
-                // loose `.o` files for each source file, instead of trying to merge them.
-                target.productType = .objectLibrary
-                // FIXME: objlib breaks lipo for fat binaries targetting macOS
-            }
-            return .target(target)
-        }
-        return project
     }
 }
