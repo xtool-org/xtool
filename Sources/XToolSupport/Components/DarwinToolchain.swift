@@ -13,9 +13,9 @@ struct DarwinToolchain: Sendable {
     static let epoch = 1
 
     // tag from https://github.com/xtool-org/darwin-tools-linux-llvm
-    static let darwinToolsVersion = "1.3.0"
+    static let darwinToolsVersion = "1.4.0"
     // tag from https://github.com/xtool-org/OpenAppleMacros
-    static let oamVersion = "1.4.1"
+    static let oamVersion = "1.5.0"
 
     // most EmulatedTools don't need this because we can intercept their invocation
     // at the SwiftBuild/llbuild level. but for some tools we need a physical path

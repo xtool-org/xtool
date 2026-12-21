@@ -62,9 +62,6 @@ struct XcodeBuildDescriber {
 
     func describe(pif: XPIF.Container) throws -> XPIF.Container {
         var pif = pif
-        #if !os(macOS)
-        pif.workspace.projects = pif.workspace.projects.map { $0.withoutRelocatableLinkage() }
-        #endif
         let projectIndex = try pif.workspace.projects.indices.first
             .orThrow(Console.Error("Xcode workspace contains no projects."))
         try pif.workspace.addUmbrellaTarget(toProjectAt: projectIndex)
