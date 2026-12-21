@@ -4,8 +4,16 @@ import SwiftBuild
 import XUtils
 
 struct ProjectBuildResult: Sendable {
+    struct TestBundle: Sendable, Equatable {
+        var productName: String
+        var bundleID: String
+        var fullProductName: String
+        var url: URL
+    }
+
     var url: URL
     var bundleID: String
+    var testBundle: TestBundle?
 }
 
 struct ProjectBuildOperation {
@@ -14,6 +22,7 @@ struct ProjectBuildOperation {
 
     func run() async throws -> ProjectBuildResult {
         let (_, bundleID, installedProduct) = try await buildCoordinator.mainProductDetails()
+        let unitTestDetails = try await buildCoordinator.unitTestProductDetails()
 
         Signposter.track("Starting build")
 
@@ -46,13 +55,52 @@ struct ProjectBuildOperation {
         let staging = xtoolDir.appending(path: ".xtool-tmp/copy-stage")
         try FileManager.default.atomicallyCopyItem(at: installedProduct, to: output, via: staging)
 
+        var testBundleResult: ProjectBuildResult.TestBundle?
+        if let unitTestDetails {
+            let embeddedTestBundle = try Self.prepareEmbeddedTestBundle(
+                appOutput: output,
+                fullProductName: unitTestDetails.fullProductName,
+                builtBundleURL: unitTestDetails.output,
+                stagingDir: staging,
+            )
+            testBundleResult = ProjectBuildResult.TestBundle(
+                productName: unitTestDetails.productName,
+                bundleID: unitTestDetails.bundleID,
+                fullProductName: unitTestDetails.fullProductName,
+                url: embeddedTestBundle
+            )
+        }
+
         if verbose {
             d.out.print("Build completed.")
         } else {
             printProgress(100, targetName: nil, message: "Build completed.\n")
         }
 
-        return ProjectBuildResult(url: output, bundleID: bundleID)
+        return ProjectBuildResult(url: output, bundleID: bundleID, testBundle: testBundleResult)
+    }
+
+    static func prepareEmbeddedTestBundle(
+        appOutput: URL,
+        fullProductName: String,
+        builtBundleURL: URL,
+        stagingDir: URL
+    ) throws -> URL {
+        let pluginsDir = appOutput.appending(path: "PlugIns", directoryHint: .isDirectory)
+        let embeddedTestBundle = pluginsDir.appending(path: fullProductName)
+        if !FileManager.default.fileExists(atPath: embeddedTestBundle.path) {
+            guard FileManager.default.fileExists(atPath: builtBundleURL.path) else {
+                throw Console.Error("Unit test bundle was not produced at '\(builtBundleURL.path)'")
+            }
+            try FileManager.default.createDirectory(at: pluginsDir, withIntermediateDirectories: true)
+            try FileManager.default.atomicallyCopyItem(at: builtBundleURL, to: embeddedTestBundle, via: stagingDir)
+        }
+        if let pluginItems = try? FileManager.default.contentsOfDirectory(at: pluginsDir, includingPropertiesForKeys: nil) {
+            for item in pluginItems where item.pathExtension.lowercased() == "dsym" {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
+        return embeddedTestBundle
     }
 
     private func printEvent(_ event: SwiftBuildMessage) {

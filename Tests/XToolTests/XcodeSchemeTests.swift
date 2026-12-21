@@ -184,7 +184,36 @@ struct XcodeSchemeTests {
     @Test func parsesCLIOptions() throws {
         expectNoDifference(try DevBuildCommand.parse(["--scheme", "Secondary"]).packOptions.scheme, "Secondary")
         expectNoDifference(try DevRunCommand.parse(["--scheme", "Primary"]).packOptions.scheme, "Primary")
+        expectNoDifference(try DevTestCommand.parse(["--scheme", "Primary"]).packOptions.scheme, "Primary")
         expectNoDifference(try DevBSPCommand.parse(["--scheme", "Secondary"]).scheme, "Secondary")
+    }
+
+    @Test(arguments: [true, false])
+    func roundTripsTestTargetsInScheme(shared: Bool) throws {
+        let temporary = try TemporaryDirectory(name: "SchemeTestTargets")
+        let project = temporary.url.appending(path: "App.xcodeproj")
+        let appRef = XcodeScheme.TargetReference(
+            projectURL: project,
+            objectID: "A50000000000000000000001",
+            name: "App",
+            buildableName: "App.app",
+        )
+        let testRef = XcodeScheme.TargetReference(
+            projectURL: project,
+            objectID: "A50000000000000000000002",
+            name: "AppTests",
+            buildableName: "AppTests.xctest",
+        )
+        let original = XcodeScheme(
+            name: "WithTests",
+            buildTargets: [appRef],
+            testTargets: [testRef],
+            runnable: appRef,
+        )
+        try original.write(in: project, shared: shared)
+        let loaded = try XcodeScheme(named: "WithTests", containers: [project])
+        expectNoDifference(loaded.testTargets.map(\.objectID), ["A50000000000000000000002"])
+        expectNoDifference(loaded.testTargets.map(\.buildableName), ["AppTests.xctest"])
     }
 
     // TODO: needs an installed Darwin SDK on Linux

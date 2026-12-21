@@ -48,6 +48,7 @@ struct PackOperation {
 
     var triple: String?
     var buildOptions = BuildOptions(configuration: .debug)
+    var purpose: BuildPurpose = .run
     var hotReloadable = false
 
     @discardableResult
@@ -69,7 +70,8 @@ struct PackOperation {
             try await project.describe(
                 configuration: buildOptions.configuration,
                 triple: triple ?? Self.defaultTriple,
-                scheme: buildOptions.scheme
+                scheme: buildOptions.scheme,
+                purpose: purpose,
             )
         }
         description.hotReloadable = hotReloadable
@@ -336,6 +338,7 @@ struct DevCommand: AsyncParsableCommand {
             DevXcodeCommand.self,
             DevBuildCommand.self,
             DevRunCommand.self,
+            DevTestCommand.self,
             DevBSPCommand.self,
         ],
         defaultSubcommand: DevRunCommand.self

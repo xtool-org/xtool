@@ -20,17 +20,20 @@ public struct XcodeScheme: Sendable {
 
     public let name: String
     public let buildTargets: [TargetReference]
+    public let testTargets: [TargetReference]
     public let runnable: TargetReference?
     public let buildImplicitDependencies: Bool
 
     public init(
         name: String,
         buildTargets: [TargetReference],
+        testTargets: [TargetReference] = [],
         runnable: TargetReference?,
         buildImplicitDependencies: Bool = true,
     ) {
         self.name = name
         self.buildTargets = buildTargets
+        self.testTargets = testTargets
         self.runnable = runnable
         self.buildImplicitDependencies = buildImplicitDependencies
     }
@@ -86,6 +89,16 @@ public struct XcodeScheme: Sendable {
         buildTargets = try (scheme.buildAction?.buildActionEntries ?? [])
             .filter { $0.buildFor.contains(.running) }
             .map { try reference($0.buildableReference) }
+        let testableRefs = try (scheme.testAction?.testables ?? [])
+            .filter { !$0.skipped }
+            .map { try reference($0.buildableReference) }
+        if !testableRefs.isEmpty {
+            testTargets = testableRefs
+        } else {
+            testTargets = try (scheme.buildAction?.buildActionEntries ?? [])
+                .filter { $0.buildFor.contains(.testing) }
+                .map { try reference($0.buildableReference) }
+        }
         buildImplicitDependencies = scheme.buildAction?.buildImplicitDependencies ?? true
         if let runnable = scheme.launchAction?.runnable {
             guard runnable is XCScheme.BuildableProductRunnable, let target = runnable.buildableReference else {
@@ -124,7 +137,13 @@ public struct XcodeScheme: Sendable {
                 parallelizeBuild: true,
                 buildImplicitDependencies: buildImplicitDependencies,
             ),
-            testAction: XCScheme.TestAction(buildConfiguration: "Debug", macroExpansion: nil),
+            testAction: XCScheme.TestAction(
+                buildConfiguration: "Debug",
+                macroExpansion: nil,
+                testables: testTargets.map {
+                    XCScheme.TestableReference(skipped: false, buildableReference: reference($0))
+                }
+            ),
             launchAction: XCScheme.LaunchAction(runnable: runnable, buildConfiguration: "Debug"),
             profileAction: XCScheme.ProfileAction(runnable: runnable, buildConfiguration: "Release"),
             analyzeAction: XCScheme.AnalyzeAction(buildConfiguration: "Debug"),
