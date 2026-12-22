@@ -1,3 +1,5 @@
+import Dependencies
+import XInputTracking
 import Foundation
 import Crypto
 import XcodeProjects
@@ -25,6 +27,8 @@ struct XcodeSynchronizedFolder {
                 _ = try resolvePhase(exception.buildPhase)
             }
         }
+        @Dependency(\.inputRecorder) var inputRecorder
+        inputRecorder?.recordProbe(directory.path)
         guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
         return try references(at: directory, relativePath: "", ancestors: [])
     }
@@ -44,7 +48,7 @@ struct XcodeSynchronizedFolder {
             // Xcode treats a discovered Swift package as one opaque reference. Its
             // sources belong to the package graph, not the enclosing native target.
             if type == .file, isDirectory(url),
-               FileManager.default.fileExists(atPath: url.appending(path: "Package.swift").path) {
+               Self.fileExists(url.appending(path: "Package.swift")) {
                 type = .wrapper
             }
             if isDirectory(url), !isOpaque(path, type: type) {
@@ -129,9 +133,25 @@ struct XcodeSynchronizedFolder {
 
     private func contents(of directory: URL) throws -> [URL] {
         // Like hidden files, Xcode ignores backup files (`name~`).
-        try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
-            .filter { !$0.lastPathComponent.hasSuffix("~") }
-            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        let contents: [URL]
+        do {
+            contents = try FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles
+            ).filter { !$0.lastPathComponent.hasSuffix("~") }
+        } catch {
+            @Dependency(\.inputRecorder) var inputRecorder
+            inputRecorder?.recordListing(directory.path, filter: .synchronizedFolder, entries: nil)
+            throw error
+        }
+        @Dependency(\.inputRecorder) var inputRecorder
+        inputRecorder?.recordListing(directory.path, filter: .synchronizedFolder, entries: contents.map(\.lastPathComponent))
+        return contents.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    private static func fileExists(_ url: URL) -> Bool {
+        @Dependency(\.inputRecorder) var inputRecorder
+        inputRecorder?.recordProbe(url.path)
+        return FileManager.default.fileExists(atPath: url.path)
     }
 
     private func isDirectory(_ url: URL) -> Bool {
@@ -189,4 +209,16 @@ struct XcodeSynchronizedFolder {
     private func objectID(_ path: String, kind: String) -> XCSchema.ObjectID {
         .init("\(identifierPrefix)::SYNCHRONIZED:\(kind):\(path)")
     }
+}
+
+/// Includes entries that Xcode considers part of a synchronized folder: not hidden, and not backups (`name~`).
+struct SynchronizedFolderFilter: ListingFilter {
+    func includes(_ name: String) -> Bool {
+        !name.hasPrefix(".") && !name.hasSuffix("~")
+    }
+}
+
+extension ListingFilter where Self == SynchronizedFolderFilter {
+    /// Entries that Xcode considers part of a synchronized folder: not hidden, and not backups (`name~`).
+    static var synchronizedFolder: Self { Self() }
 }

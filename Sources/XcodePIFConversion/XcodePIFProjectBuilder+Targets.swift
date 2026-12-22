@@ -1,3 +1,5 @@
+import Dependencies
+import XInputTracking
 import Foundation
 import OrderedCollections
 import RegexBuilder
@@ -180,7 +182,7 @@ extension XcodePIFProjectBuilder {
         if case .string(let path) = settings["INFOPLIST_FILE"],
            let filePath = try? XCSchema.FilePath(base: .project, path: path),
            let url = loaded.xcodeProject.resolve(filePath, relativeTo: loaded.sourceRoot),
-           let data = try? Data(contentsOf: url),
+           let data = Self.readRecordingContents(url),
            let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
            let identifier = plist["CFBundleIdentifier"] as? String {
             return identifier
@@ -319,5 +321,14 @@ extension XcodePIFProjectBuilder {
         case .mainExecutable: .buildSetting("$(EXECUTABLE_PATH)")
         case .mainExecutableShallow: .buildSetting("$(EXECUTABLE_NAME)")
         }
+    }
+}
+
+extension XcodePIFProjectBuilder {
+    fileprivate static func readRecordingContents(_ url: URL) -> Data? {
+        let data = try? Data(contentsOf: url)
+        @Dependency(\.inputRecorder) var inputRecorder
+        inputRecorder?.recordContents(url.path, data: data)
+        return data
     }
 }
