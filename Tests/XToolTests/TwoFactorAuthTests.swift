@@ -11,7 +11,6 @@ struct TwoFactorAuthTests {
         try await validateCode(response: ["ec": 0, "em": ""])
     }
 
-    // We only need the message if there's an error.
     @Test func acceptedCodeWithoutMessage() async throws {
         try await validateCode(response: ["ec": 0])
     }
@@ -22,12 +21,18 @@ struct TwoFactorAuthTests {
         }
     }
 
-    @Test func otherError() async throws {
-        await #expect {
-            try await validateCode(response: ["ec": -1, "em": "Some error"])
-        } throws: {
-            ($0 as? GrandSlamOperationError)?.code == -1
+    @Test func incorrectCodeWithoutMessage() async throws {
+        await #expect(throws: GrandSlamTwoFactorAuthenticateOperation.Error.incorrectVerificationCode) {
+            try await validateCode(response: ["ec": -21669])
         }
+    }
+
+    @Test func otherError() async throws {
+        let error = await #expect(throws: GrandSlamOperationError.self) {
+            try await validateCode(response: ["ec": -1, "em": "Some error"])
+        }
+        #expect(error?.code == -1)
+        #expect(error?.message == "Some error")
     }
 
     private func validateCode(response: [String: any Sendable]) async throws {
