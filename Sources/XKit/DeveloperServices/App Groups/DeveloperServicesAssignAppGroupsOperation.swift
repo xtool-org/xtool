@@ -34,6 +34,15 @@ public struct DeveloperServicesAssignAppGroupsOperation: DeveloperServicesOperat
         self.client = DeveloperServicesClient(authData: authData)
     }
 
+    /// The team's existing app groups, keyed by sanitized ID.
+    private func fetchAppGroups() async throws -> [String: DeveloperServicesAppGroup] {
+        let groups = try await client.send(DeveloperServicesListAppGroupsRequest(
+            platform: .iOS, teamID: xcodeAuthData.teamID
+        ))
+        let sanitized = groups.map { (ProvisioningIdentifiers.sanitize(groupID: $0.groupID), $0) }
+        return Dictionary(sanitized, uniquingKeysWith: { $1 })
+    }
+
     private func getOrCreateAppGroup(
         _ groupID: DeveloperServicesAppGroup.GroupID,
         existingGroups: [String: DeveloperServicesAppGroup]
@@ -50,17 +59,20 @@ public struct DeveloperServicesAssignAppGroupsOperation: DeveloperServicesOperat
             name: name,
             groupID: groupID
         )
-        return try await client.send(request)
+        do {
+            return try await client.send(request)
+        } catch let error as DeveloperServicesAPIVersionLegacy.Error {
+            // An app and its extensions are registered concurrently and usually share a group, so
+            // another operation may have created this one after we fetched `existingGroups`.
+            guard let group = try await fetchAppGroups()[sanitized] else { throw error }
+            return group
+        }
     }
 
     public func perform() async throws -> [DeveloperServicesAppGroup.GroupID] {
-        let existing = try await client.send(DeveloperServicesListAppGroupsRequest(
-            platform: .iOS, teamID: xcodeAuthData.teamID
-        ))
-        let sanitized = existing.map { (ProvisioningIdentifiers.sanitize(groupID: $0.groupID), $0) }
-        let dict = Dictionary(sanitized, uniquingKeysWith: { $1 })
+        let existing = try await fetchAppGroups()
         let groups = try await groupIDs.concurrentMap { groupID in
-            try await getOrCreateAppGroup(groupID, existingGroups: dict)
+            try await getOrCreateAppGroup(groupID, existingGroups: existing)
         }
 
         _ = try await client.send(
