@@ -33,6 +33,18 @@ struct AssignAppGroupsTests {
         #expect(await server.assignments.isEmpty)
     }
 
+    @Test func creationErrorIsRethrownIfGroupsCannotBeRefetched() async throws {
+        let server = FakeAppGroupServer(simultaneousLists: 1, rejectsCreation: true, successfulLists: 1)
+        await withServer(server) {
+            await #expect {
+                try await operation(appID: "app").perform()
+            } throws: {
+                ($0 as? DeveloperServicesAPIVersionLegacy.Error)?.code == 35
+            }
+        }
+        #expect(await server.assignments.isEmpty)
+    }
+
     private func withServer(_ server: FakeAppGroupServer, _ body: () async throws -> Void) async rethrows {
         try await withDependencies {
             $0.httpClient = FakeHTTPClient(server: server)
@@ -58,12 +70,16 @@ private actor FakeAppGroupServer {
     private(set) var assignments: [String: [String]] = [:]
 
     private let rejectsCreation: Bool
+    private var remainingLists: Int
     private var pendingLists: Int
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
-    /// - Parameter simultaneousLists: Hold list responses until this many have been requested, so that
-    ///   every operation sees the same initial state.
-    init(simultaneousLists: Int, rejectsCreation: Bool = false) {
+    /// - Parameters:
+    ///   - simultaneousLists: Hold list responses until this many have been requested, so that
+    ///     every operation sees the same initial state.
+    ///   - successfulLists: Fail list requests after this many.
+    init(simultaneousLists: Int, rejectsCreation: Bool = false, successfulLists: Int = .max) {
+        self.remainingLists = successfulLists
         self.pendingLists = simultaneousLists
         self.rejectsCreation = rejectsCreation
     }
@@ -71,6 +87,10 @@ private actor FakeAppGroupServer {
     func respond(to path: String, parameters: [String: Any]) async throws -> Data {
         var response: [String: Any] = ["resultCode": 0]
         if path.contains("listApplicationGroups") {
+            guard remainingLists > 0 else {
+                return try encode(["resultCode": 1, "userString": "Could not list groups."])
+            }
+            remainingLists -= 1
             let snapshot = groups
             await waitForOtherLists()
             response["applicationGroupList"] = snapshot.enumerated().map { group(id: $0, identifier: $1) }
@@ -89,7 +109,11 @@ private actor FakeAppGroupServer {
         } else {
             Issue.record("Unexpected request: \(path)")
         }
-        return try PropertyListSerialization.data(fromPropertyList: response, format: .xml, options: 0)
+        return try encode(response)
+    }
+
+    private func encode(_ response: [String: Any]) throws -> Data {
+        try PropertyListSerialization.data(fromPropertyList: response, format: .xml, options: 0)
     }
 
     private func group(id: Int, identifier: String) -> [String: Any] {

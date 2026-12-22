@@ -64,7 +64,7 @@ public struct DeveloperServicesAssignAppGroupsOperation: DeveloperServicesOperat
         } catch let error as DeveloperServicesAPIVersionLegacy.Error {
             // An app and its extensions are registered concurrently and usually share a group, so
             // another operation may have created this one after we fetched `existingGroups`.
-            guard let group = try await fetchAppGroups()[sanitized] else { throw error }
+            guard let group = try? await fetchAppGroups()[sanitized] else { throw error }
             return group
         }
     }
