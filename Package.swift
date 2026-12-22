@@ -115,7 +115,9 @@ let package = Package(
         .target(
             name: "XcodePIFConversion",
             dependencies: [
+                "XInputTracking",
                 "XUtils",
+                .product(name: "Dependencies", package: "swift-dependencies"),
                 "XPIF",
                 "XcodeProjects",
                 "XToolMacros",
@@ -145,6 +147,16 @@ let package = Package(
                 .product(name: "OpenAPIRuntime", package: "swift-openapi-runtime"),
             ],
             exclude: ["openapi-generator-config.yaml", "patch.js"],
+            swiftSettings: swiftSettings,
+        ),
+        // records which files something (e.g. a project's PIF) was derived from
+        .target(
+            name: "XInputTracking",
+            dependencies: [
+                .product(name: "ConcurrencyExtras", package: "swift-concurrency-extras"),
+                .product(name: "Crypto", package: "swift-crypto"),
+                .product(name: "Dependencies", package: "swift-dependencies"),
+            ],
             swiftSettings: swiftSettings,
         ),
         // common utilities shared across xtool targets
@@ -208,6 +220,7 @@ let package = Package(
                 "XPIF",
                 "XcodePIFConversion",
                 "XcodeProjects",
+                "XInputTracking",
                 "XKit",
                 "XToolSupport",
                 "XCLIUtils",
@@ -236,6 +249,7 @@ let package = Package(
         .target(
             name: "XSwiftPM",
             dependencies: [
+                "XInputTracking",
                 "XUtils",
                 .product(name: "Dependencies", package: "swift-dependencies"),
                 .product(name: "SwiftPM-auto", package: "swift-package-manager"),
@@ -268,6 +282,7 @@ let package = Package(
         .target(
             name: "XToolSupport",
             dependencies: [
+                "XInputTracking",
                 "XPIF",
                 "XcodePIFConversion",
                 "XcodeProjects",
@@ -306,6 +321,8 @@ let package = Package(
         .target(
             name: "XcodeProjects",
             dependencies: [
+                "XInputTracking",
+                .product(name: "Dependencies", package: "swift-dependencies"),
                 .product(name: "XcodeProj", package: "XcodeProj"),
                 .product(name: "XcodeProjectFormat", package: "xcode-project-format"),
             ],

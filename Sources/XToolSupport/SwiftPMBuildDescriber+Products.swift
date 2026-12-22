@@ -1,3 +1,4 @@
+import XInputTracking
 import Foundation
 import XCLIUtils
 import XPIF
@@ -66,7 +67,10 @@ struct ProjectProduct {
     ) throws -> (contents: [String: Any], settings: XPIF.BuildSettings) {
         var plist: [String: Any] = [:]
         if let path = infoPath {
-            let data = try Data(contentsOf: URL(fileURLWithPath: path, relativeTo: root))
+            let url = URL(fileURLWithPath: path, relativeTo: root)
+            let contents = Result { try Data(contentsOf: url) }
+            d.inputRecorder?.recordContents(url.path, data: try? contents.get())
+            let data = try contents.get()
             plist = try (PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
                 .orThrow(Console.Error("Info.plist has invalid format: expected a dictionary."))
         }
