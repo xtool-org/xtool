@@ -17,18 +17,17 @@ struct AssignAppGroupsTests {
             let groups = try await [app, widget]
             #expect(groups.map { $0.map(\.rawValue) } == [["group.XTL-TEAM.com.example"], ["group.XTL-TEAM.com.example"]])
         }
-        #expect(await server.groups == ["group.XTL-TEAM.com.example"])
-        #expect(await server.assignments == ["app": ["id-0"], "widget": ["id-0"]])
+        #expect(await server.groups == ["group.com.unrelated", "group.XTL-TEAM.com.example"])
+        #expect(await server.assignments == ["app": ["id-1"], "widget": ["id-1"]])
     }
 
     @Test func creationErrorIsRethrownIfGroupDoesNotExist() async throws {
         let server = FakeAppGroupServer(simultaneousLists: 1, rejectsCreation: true)
         await withServer(server) {
-            await #expect {
+            let error = await #expect(throws: DeveloperServicesAPIVersionLegacy.Error.self) {
                 try await operation(appID: "app").perform()
-            } throws: {
-                ($0 as? DeveloperServicesAPIVersionLegacy.Error)?.code == 35
             }
+            #expect(error?.code == 35)
         }
         #expect(await server.assignments.isEmpty)
     }
@@ -36,11 +35,10 @@ struct AssignAppGroupsTests {
     @Test func creationErrorIsRethrownIfGroupsCannotBeRefetched() async throws {
         let server = FakeAppGroupServer(simultaneousLists: 1, rejectsCreation: true, successfulLists: 1)
         await withServer(server) {
-            await #expect {
+            let error = await #expect(throws: DeveloperServicesAPIVersionLegacy.Error.self) {
                 try await operation(appID: "app").perform()
-            } throws: {
-                ($0 as? DeveloperServicesAPIVersionLegacy.Error)?.code == 35
             }
+            #expect(error?.code == 35)
         }
         #expect(await server.assignments.isEmpty)
     }
@@ -66,13 +64,12 @@ struct AssignAppGroupsTests {
 
 /// Mimics the app group endpoints of Developer Services.
 private actor FakeAppGroupServer {
-    private(set) var groups: [String] = []
+    private(set) var groups = ["group.com.unrelated"]
     private(set) var assignments: [String: [String]] = [:]
 
     private let rejectsCreation: Bool
     private var remainingLists: Int
     private var pendingLists: Int
-    private var waiters: [CheckedContinuation<Void, Never>] = []
 
     /// - Parameters:
     ///   - simultaneousLists: Hold list responses until this many have been requested, so that
@@ -92,7 +89,7 @@ private actor FakeAppGroupServer {
             }
             remainingLists -= 1
             let snapshot = groups
-            await waitForOtherLists()
+            try await waitForOtherLists()
             response["applicationGroupList"] = snapshot.enumerated().map { group(id: $0, identifier: $1) }
         } else if path.contains("addApplicationGroup") {
             let identifier = try #require(parameters["identifier"] as? String)
@@ -120,14 +117,13 @@ private actor FakeAppGroupServer {
         ["applicationGroup": "id-\(id)", "name": "name", "identifier": identifier]
     }
 
-    private func waitForOtherLists() async {
-        guard pendingLists > 0 else { return }
+    // Uses a deadline so that the test fails, rather than hangs, if the operations aren't concurrent.
+    private func waitForOtherLists() async throws {
         pendingLists -= 1
-        if pendingLists == 0 {
-            waiters.forEach { $0.resume() }
-            waiters = []
-        } else {
-            await withCheckedContinuation { waiters.append($0) }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while pendingLists > 0 {
+            try #require(ContinuousClock.now < deadline, "Timed out waiting for the other operation")
+            try await Task.sleep(for: .milliseconds(1))
         }
     }
 }
