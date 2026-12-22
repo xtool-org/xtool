@@ -10,7 +10,17 @@ import Foundation
 
 struct GrandSlamValidateRequest: GrandSlamTwoFactorRequest {
     struct Decoder: GrandSlamDataDecoder {
-        static func decode(data: Data) throws {}
+        // Errors are reported in the body of a 200 response. Unlike with GrandSlamOperationRequest,
+        // the status is at the top level.
+        static func decode(data: Data) throws {
+            let status = try? PropertyListDecoder().decode(
+                GrandSlamOperationResponseStatusWrapper.Status.self,
+                from: data
+            )
+            if let status, status.errorCode != 0 {
+                throw GrandSlamOperationError(code: status.errorCode, message: status.errorMessage)
+            }
+        }
     }
 
     static let endpoint: GrandSlamEndpoint = .lookup(\.validateCode)

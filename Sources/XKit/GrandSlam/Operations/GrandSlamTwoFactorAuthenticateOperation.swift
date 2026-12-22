@@ -15,9 +15,26 @@ public protocol TwoFactorAuthDelegate: AnyObject, Sendable {
 
 struct GrandSlamTwoFactorAuthenticateOperation {
 
-    enum Error: Swift.Error {
+    enum Error: Swift.Error, LocalizedError {
         case incorrectVerificationCode
         case userCancelled
+
+        var errorDescription: String? {
+            switch self {
+            case .incorrectVerificationCode:
+                return NSLocalizedString(
+                    "apple_id_2fa.error.incorrect_code",
+                    value: "Incorrect verification code.",
+                    comment: ""
+                )
+            case .userCancelled:
+                return NSLocalizedString(
+                    "apple_id_2fa.error.user_cancelled",
+                    value: "Verification was cancelled.",
+                    comment: ""
+                )
+            }
+        }
     }
 
     let client: GrandSlamClient
