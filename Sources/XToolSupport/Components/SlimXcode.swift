@@ -62,42 +62,47 @@ enum SlimXcode {
     }
 
     /// Rules for the contents of Xcode.app. The first rule matching an entry applies.
-    static let rules: [Rule] = [
-        keep("Contents", [
-            keep(markerName),
-            keep("Info.plist"),
-            // read by XcodeInstallation.versionInfo
-            keep("version.plist"),
-            keep("Developer", [
-                keep("Toolchains/XcodeDefault.xctoolchain/usr/lib", [
-                    keep("swift", [
-                        any([
-                            // these are only usable by the exact compiler in Xcode
-                            drop("prebuilt-modules"),
-                            any(),
-                        ]),
-                    ]),
-                    keep("swift_static"),
-                    keep("clang"),
-                ]),
-                keep("Platforms", ["iPhoneOS", "iPhoneSimulator", "MacOSX"].map { platform in
-                    keep("\(platform).platform", [
-                        keep("Info.plist"),
-                        // swift-build reads ProductBuildVersion from this
-                        keep("version.plist"),
-                        keep("Developer", [
-                            keep("SDKs"),
-                            keep("Library", [
-                                keep("Frameworks"),
-                                keep("PrivateFrameworks"),
+    static let rules = makeRules(platforms: XcodePackageSDKDefaults.requiredPlatforms)
+    static let allPlatformsRules = makeRules(platforms: XcodePackageSDKDefaults.allPlatforms)
+
+    private static func makeRules(platforms: [String]) -> [Rule] {
+        [
+            keep("Contents", [
+                keep(markerName),
+                keep("Info.plist"),
+                // read by XcodeInstallation.versionInfo
+                keep("version.plist"),
+                keep("Developer", [
+                    keep("Toolchains/XcodeDefault.xctoolchain/usr/lib", [
+                        keep("swift", [
+                            any([
+                                // these are only usable by the exact compiler in Xcode
+                                drop("prebuilt-modules"),
+                                any(),
                             ]),
-                            keep("usr/lib"),
                         ]),
-                    ])
-                }),
+                        keep("swift_static"),
+                        keep("clang"),
+                    ]),
+                    keep("Platforms", platforms.map { platform in
+                        keep("\(platform).platform", [
+                            keep("Info.plist"),
+                            // swift-build reads ProductBuildVersion from this
+                            keep("version.plist"),
+                            keep("Developer", [
+                                keep("SDKs"),
+                                keep("Library", [
+                                    keep("Frameworks"),
+                                    keep("PrivateFrameworks"),
+                                ]),
+                                keep("usr/lib"),
+                            ]),
+                        ])
+                    }),
+                ]),
             ]),
-        ]),
-    ]
+        ]
+    }
 
     /// Determines whether the entry at `path` (relative to Xcode.app) is retained.
     static func match(_ path: some Sequence<String>, rules: [Rule] = Self.rules) -> Match {

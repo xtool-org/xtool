@@ -43,7 +43,7 @@ extension SwiftPMBuildDescriber {
             try FileManager.default.createDirectory(at: productDir, withIntermediateDirectories: true)
             try emptyText.write(to: productDir.appendingPathComponent("empty.c"))
 
-            let (plist, plistSettings) = try product.infoPlistConfiguration(at: root)
+            let (plist, plistSettings) = try product.infoPlistConfiguration(at: root, isWatchOS: false)
             let encodedPlist = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             try encodedPlist.write(to: productDir.appendingPathComponent("Info.plist"))
 
@@ -53,17 +53,14 @@ extension SwiftPMBuildDescriber {
                 case .array(let value): .array(value)
                 }
             }
+            if !product.isExtension, plist["WKWatchOnly"] == nil, plist["WKCompanionAppBundleIdentifier"] == nil {
+                // Generated Xcode projects target all supported platforms, so scope the default
+                // to watchOS SDKs instead of baking WKWatchOnly into the shared Info.plist.
+                buildSettings["INFOPLIST_KEY_WKWatchOnly[sdk=watch*]"] = .string("YES")
+            }
             buildSettings["INFOPLIST_FILE"] = .string("\(product.product)/Info.plist")
-            buildSettings["LD_RUNPATH_SEARCH_PATHS[sdk=iphone*]"] = .array(["$(inherited)", "@executable_path/Frameworks"])
-            buildSettings["LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]"] = .array(["$(inherited)", "@executable_path/../Frameworks"])
             if product.isExtension {
                 buildSettings["APPLICATION_EXTENSION_API_ONLY"] = .string("YES")
-                buildSettings["LD_RUNPATH_SEARCH_PATHS[sdk=iphone*]"] = .array([
-                    "$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks",
-                ])
-                buildSettings["LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]"] = .array([
-                    "$(inherited)", "@executable_path/../Frameworks", "@executable_path/../../../../Frameworks",
-                ])
             }
             if let entitlementsPath = product.entitlementsPath {
                 let path = (entitlementsPath as NSString).isAbsolutePath

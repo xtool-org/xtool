@@ -1,3 +1,6 @@
+#if !os(macOS)
+import ConcurrencyExtras
+#endif
 import Dependencies
 import Foundation
 import Testing
@@ -498,6 +501,59 @@ func installsSlimXcodeFromApp(method: XcodeInstaller.Method) async throws {
         let full = try await XcodeInstaller(input: .app(source), method: method).install()
         #expect(full.slimVersion == nil)
         #expect(full.app.appending(path: "Contents/Developer/Platforms/WatchOS.platform").dirExists)
+    }
+}
+
+@Test(arguments: [false, true])
+func allPlatformsXcodeIncludesOptionalSDKs(fromEnvironment: Bool) async throws {
+    try await withTemporaryHome { home in
+        let source = home.appending(path: "Source.app")
+        try makeFakeXcode(at: source)
+        let dev = source.appending(path: "Contents/Developer")
+        // Dangling optional symlinks and regular files must not count as installed SDKs.
+        let bogusWatch = dev.appending(path: "Platforms/WatchOS.platform/Developer/SDKs")
+        try FileManager.default.createDirectory(at: bogusWatch, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: bogusWatch.appending(path: "WatchOS.sdk").path,
+            withDestinationPath: "/nonexistent/WatchOS.sdk"
+        )
+        let bogusTV = dev.appending(path: "Platforms/AppleTVOS.platform/Developer/SDKs")
+        try FileManager.default.createDirectory(at: bogusTV, withIntermediateDirectories: true)
+        try Data("not a dir".utf8).write(to: bogusTV.appending(path: "AppleTVOS26.1.sdk"))
+        #expect(try XcodeInstaller.validate(developerDirectory: dev, quiet: true).count == 3)
+        try FileManager.default.removeItem(at: bogusWatch.appending(path: "WatchOS.sdk"))
+        try FileManager.default.removeItem(at: bogusTV.appending(path: "AppleTVOS26.1.sdk"))
+        let optional = [
+            ("AppleTVOS", "26.1.1"), ("AppleTVSimulator", "26.1"), ("WatchOS", ""),
+            ("WatchSimulator", "26.1"), ("XROS", "26.1"), ("XRSimulator", "26.1"),
+        ]
+        for (platform, version) in optional {
+            let path = "Platforms/\(platform).platform/Developer/SDKs/\(platform)\(version).sdk"
+            try FileManager.default.createDirectory(at: dev.appending(path: path), withIntermediateDirectories: true)
+        }
+        let app = home.appending(path: "Xcode.app")
+        let args = ["--slim", source.path, home.path] + (fromEnvironment ? [] : ["--all-platforms"])
+        let command = try XcodePrepareCommand.parse(args)
+        try await withDependencies {
+            $0.processEnvironment.variables = { fromEnvironment ? ["XTL_ALL_PLATFORMS": "1"] : [:] }
+        } operation: {
+            try await command.run()
+        }
+        let sdks = try XcodeInstaller.validate(developerDirectory: app.appending(path: "Contents/Developer"), quiet: true)
+        let required = ["iPhoneOS26.1.sdk", "iPhoneSimulator26.1.sdk", "MacOSX26.1.sdk"]
+        #expect(sdks == required + optional.map { "\($0.0)\($0.1).sdk" })
+        #if !os(macOS)
+        let output = LockIsolated("")
+        try await withDependencies {
+            $0.processEnvironment.variables = { ["XTL_XCODE_APP": app.path] }
+            $0.out.write = { data, _, _ in output.withValue { $0 += String(decoding: data, as: UTF8.self) } }
+        } operation: {
+            try await XcodeStatusCommand().run()
+        }
+        for sdk in sdks {
+            #expect(output.value.contains("- \(sdk)\n"))
+        }
+        #endif
     }
 }
 

@@ -82,7 +82,7 @@ enum XToolProject {
         switch self {
         case .swiftPM(let swiftPM):
             guard scheme == nil else { throw Console.Error("Scheme selection requires an Xcode project or workspace.") }
-            pif = try await SwiftPMBuildDescriber(project: swiftPM).describe()
+            pif = try await SwiftPMBuildDescriber(project: swiftPM, triple: triple).describe()
         case .xcode(let xcode):
             (pif, targetSelection) = try await XcodeBuildDescriber(project: xcode, scheme: scheme).describe()
         }
