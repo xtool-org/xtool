@@ -200,11 +200,29 @@ public struct DeveloperServicesAddAppOperation: DeveloperServicesOperation {
         let appID = try await upsertApp(bundleID: bundleID, entitlements: entitlements, isFreeTeam: isFreeTeam)
         let newBundleID = appID.attributes!.identifier!
 
+        // The keychain groups the app declares, before update(teamID:bundleID:)
+        // replaces them with the app's own group.
+        let declaredKeychainGroups = (try? entitlements.entitlements())?
+            .lazy.compactMap { $0 as? KeychainAccessGroupsEntitlement }.first?.rawValue ?? []
+
         let teamID = try signingInfo.certificate.teamID()
         try entitlements.update(
             teamID: .init(rawValue: teamID),
             bundleID: newBundleID
         )
+        if !declaredKeychainGroups.isEmpty {
+            let identityID = context.auth.identityID
+            let groups = ProvisioningIdentifiers.keychainGroups(
+                fromDeclared: declaredKeychainGroups,
+                appGroup: "\(teamID).\(newBundleID)",
+                teamID: teamID,
+                identityID: identityID
+            )
+            try entitlements.updateEntitlements { ents in
+                ents.removeAll { $0 is KeychainAccessGroupsEntitlement }
+                ents.append(KeychainAccessGroupsEntitlement(rawValue: groups))
+            }
+        }
         // set get-task-allow to YES, required for dev certs
         try entitlements.updateEntitlements { ents in
             if let getTaskAllow = ents.firstIndex(where: { $0 is GetTaskAllowEntitlement }) {
