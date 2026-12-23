@@ -120,13 +120,14 @@ struct TestRunSummary: Sendable, Equatable {
     var executedCount = 0
     var passedCount = 0
     var failedCount = 0
+    var suiteFailureCount = 0
     var skippedCount = 0
     var duration: Double = 0
     var failures: [TestFailureDetail] = []
     var runnerErrors: [String] = []
 
     var exitSuccess: Bool {
-        failedCount == 0 && executedCount > 0 && runnerErrors.isEmpty
+        failedCount == 0 && suiteFailureCount == 0 && executedCount > 0 && runnerErrors.isEmpty
     }
 }
 
@@ -154,6 +155,10 @@ struct TestRunAccumulator: Sendable {
         case .testFinished(let suite, let name, let status, let duration):
             recordFinished(suite: suite, name: name, status: status, duration: duration, out: out)
         case .suiteFinished(let name, let runCount, let failures, let skipped, let duration):
+            if failures > 0 {
+                summary.suiteFailureCount += failures
+                out.print("  [FAIL] Suite \(name) reported \(failures) failure(s)", stream: .stderr)
+            }
             let formatted = String(format: "%.3fs", duration)
             logVerbose(
                 "Suite '\(name)' finished: \(runCount) run, \(failures) failed, \(skipped) skipped (\(formatted))",
@@ -336,7 +341,10 @@ struct DeviceTestRunner: DependencyKey, Sendable {
         ) { execution in
             let decoder = JSONDecoder()
             // Split strictly on LF so U+0085/U+2028/U+2029 inside JSON strings don't break records.
-            for try await line in execution.standardOutput.strings(separatedBy: .unicodeScalarSequence(["\n"])) {
+            for try await line in execution.standardOutput.strings(
+                separatedBy: .unicodeScalarSequence(["\n"]),
+                bufferingPolicy: .maxLineLength(16 * 1024 * 1024),
+            ) {
                 if let event = Self.decodeEventLine(line, verbose: request.verbose, decoder: decoder) {
                     onEvent(event)
                 }

@@ -91,7 +91,8 @@ enum XToolProject {
             (pif, targetSelection) = try await XcodeBuildDescriber(
                 project: xcode,
                 scheme: scheme,
-                purpose: purpose
+                purpose: purpose,
+                configuration: configuration,
             ).describe()
         }
         return BuildDescription(

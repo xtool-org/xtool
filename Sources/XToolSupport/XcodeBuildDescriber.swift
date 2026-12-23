@@ -9,6 +9,14 @@ struct XcodeBuildDescriber {
     let project: XToolProject.Xcode
     var scheme: String?
     var purpose: BuildPurpose = .run
+    var configuration: BuildConfiguration = .debug
+
+    private var activeConfigurationName: String {
+        switch configuration {
+        case .debug: "Debug"
+        case .release: "Release"
+        }
+    }
 
     func describe() async throws -> (pif: XPIF.Container, targetSelection: BuildDescription.TargetSelection?) {
         let container = project.container
@@ -188,7 +196,7 @@ struct XcodeBuildDescriber {
         expectedAppBundles: Set<String>
     ) -> Bool? {
         var sawMatch = false
-        for config in target.common.buildConfigs {
+        for config in target.common.buildConfigs where config.name == activeConfigurationName {
             let testHost = config.settings[single: "TEST_HOST"]?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if let testHost, !testHost.isEmpty {
@@ -247,7 +255,7 @@ struct XcodeBuildDescriber {
         if app.productName.hasSuffix(".app") {
             names.insert(app.productName)
         }
-        for config in app.common.buildConfigs {
+        for config in app.common.buildConfigs where config.name == activeConfigurationName {
             if let productName = config.settings[.PRODUCT_NAME], !productName.isEmpty {
                 let resolved = productName
                     .replacingOccurrences(of: "$(TARGET_NAME)", with: app.common.name)

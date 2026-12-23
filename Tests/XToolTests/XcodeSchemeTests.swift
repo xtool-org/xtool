@@ -281,6 +281,38 @@ struct XcodeSchemeTests {
         #expect(primary.testTargets == nil)
     }
 
+    @Test(arguments: [true, false])
+    func roundTripsAbsentAndEmptyTestTargetsInScheme(shared: Bool) throws {
+        let temporary = try TemporaryDirectory(name: "SchemeAbsentAndEmptyTests")
+        let project = temporary.url.appending(path: "App.xcodeproj")
+        let appRef = XcodeScheme.TargetReference(
+            projectURL: project,
+            objectID: "A50000000000000000000001",
+            name: "App",
+            buildableName: "App.app",
+        )
+
+        let absent = XcodeScheme(
+            name: "AbsentTests",
+            buildTargets: [appRef],
+            testTargets: nil,
+            runnable: appRef,
+        )
+        try absent.write(in: project, shared: shared)
+        let loadedAbsent = try XcodeScheme(named: "AbsentTests", containers: [project])
+        #expect(loadedAbsent.testTargets == nil)
+
+        let empty = XcodeScheme(
+            name: "EmptyTests",
+            buildTargets: [appRef],
+            testTargets: [],
+            runnable: appRef,
+        )
+        try empty.write(in: project, shared: shared)
+        let loadedEmpty = try XcodeScheme(named: "EmptyTests", containers: [project])
+        #expect(loadedEmpty.testTargets?.isEmpty == true)
+    }
+
     // TODO: needs an installed Darwin SDK on Linux
     #if os(macOS)
     @Test(.requiresXcode) func configuresBuildServiceWithSchemeTargets() async throws {

@@ -154,7 +154,7 @@ def build_filter_identifiers(filters: list[str]) -> tuple[Optional[set[str]], Op
     for spec in clean_filters:
         parts = [p for p in spec.split("/") if p]
         if not parts:
-            continue
+            raise ValueError(f"Invalid test filter '{spec}'")
         if len(parts) == 1:
             # Swift Testing @Suite uses options=1 (IsContainer); XCTestCase uses options=3 (IsContainer | ClassAndMethodSemantics).
             identifiers.append(XCTTestIdentifier(components=parts, options=1))
@@ -172,7 +172,7 @@ def build_filter_identifiers(filters: list[str]) -> tuple[Optional[set[str]], Op
                 strings.add("/".join(with_parens))
 
     if not identifiers:
-        return None, None
+        raise ValueError(f"Invalid test filter(s): {', '.join(clean_filters)}")
     return strings, XCTTestIdentifierSet(identifiers=identifiers)
 
 
@@ -304,49 +304,78 @@ async def run_hosted_tests(provider: LockdownServiceProvider, config: RunnerConf
         async with ctrl_proxy, main_proxy, proc_ctrl:
             ctrl_daemon = cast(XCTestManager_DaemonConnectionInterface, ctrl_proxy.service.remote_service)
             main_daemon = cast(XCTestManager_DaemonConnectionInterface, main_proxy.service.remote_service)
-
-            await ctrl_daemon.init_ctrl_session(product_major)
-            await main_daemon.init_session(product_major, sid, xctest_config)
-
-            launch_args, launch_env, launch_options = build_hosted_launch_args(
-                product_major, sid, app_info, config, xctest_rel_path
-            )
-            pid = await proc_ctrl.service.launch_suspended_process(
-                "", config.app_bundle_id, launch_env, launch_args, launch_options
+            deadline = (
+                asyncio.get_running_loop().time() + config.timeout_seconds
+                if config.timeout_seconds > 0
+                else None
             )
 
-            if product_major < 17:
-                await asyncio.sleep(1.0)
+            def remaining_timeout() -> Optional[float]:
+                if deadline is None:
+                    return None
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError()
+                return remaining
 
-            authorized = await ctrl_daemon.authorize_test(product_major, pid)
-            if not authorized:
-                emit("error", message=f"testmanagerd failed to authorize test process pid={pid}")
-                return 1
+            try:
+                await asyncio.wait_for(ctrl_daemon.init_ctrl_session(product_major), timeout=remaining_timeout())
+                await asyncio.wait_for(
+                    main_daemon.init_session(product_major, sid, xctest_config),
+                    timeout=remaining_timeout(),
+                )
 
-            async with driver_ch:
-                driver_iface = driver_ch.remote_service
-                await driver_iface.start_executing_test_plan(XCODE_VERSION)
+                launch_args, launch_env, launch_options = build_hosted_launch_args(
+                    product_major, sid, app_info, config, xctest_rel_path
+                )
+                pid = await asyncio.wait_for(
+                    proc_ctrl.service.launch_suspended_process(
+                        "", config.app_bundle_id, launch_env, launch_args, launch_options
+                    ),
+                    timeout=remaining_timeout(),
+                )
 
-                done_fut = asyncio.create_task(test_done.wait(), name="test-done")
-                disc_fut = asyncio.create_task(main_tm.dtx.wait_disconnected(), name="test-disc")
-                try:
-                    done_set, _ = await asyncio.wait(
-                        {done_fut, disc_fut},
-                        timeout=config.timeout_seconds if config.timeout_seconds > 0 else None,
-                        return_when=asyncio.FIRST_COMPLETED,
+                if product_major < 17:
+                    await asyncio.wait_for(asyncio.sleep(1.0), timeout=remaining_timeout())
+
+                authorized = await asyncio.wait_for(
+                    ctrl_daemon.authorize_test(product_major, pid),
+                    timeout=remaining_timeout(),
+                )
+                if not authorized:
+                    emit("error", message=f"testmanagerd failed to authorize test process pid={pid}")
+                    return 1
+
+                async with driver_ch:
+                    driver_iface = driver_ch.remote_service
+                    await asyncio.wait_for(
+                        driver_iface.start_executing_test_plan(XCODE_VERSION),
+                        timeout=remaining_timeout(),
                     )
-                finally:
-                    done_fut.cancel()
-                    disc_fut.cancel()
-                    with suppress(asyncio.CancelledError, Exception):
-                        await asyncio.gather(done_fut, disc_fut, return_exceptions=True)
 
-                if not done_set:
-                    emit("error", message=f"Timed out waiting for tests after {config.timeout_seconds:.0f}s")
-                    return 1
-                if not test_done.is_set():
-                    emit("error", message="Device test session disconnected before finishing test plan")
-                    return 1
+                    done_fut = asyncio.create_task(test_done.wait(), name="test-done")
+                    disc_fut = asyncio.create_task(main_tm.dtx.wait_disconnected(), name="test-disc")
+                    try:
+                        done_set, _ = await asyncio.wait(
+                            {done_fut, disc_fut},
+                            timeout=remaining_timeout(),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        done_fut.cancel()
+                        disc_fut.cancel()
+                        with suppress(asyncio.CancelledError, Exception):
+                            await asyncio.gather(done_fut, disc_fut, return_exceptions=True)
+
+                    if not done_set:
+                        emit("error", message=f"Timed out waiting for tests after {config.timeout_seconds:.0f}s")
+                        return 1
+                    if not test_done.is_set():
+                        emit("error", message="Device test session disconnected before finishing test plan")
+                        return 1
+            except asyncio.TimeoutError:
+                emit("error", message=f"Timed out waiting for tests after {config.timeout_seconds:.0f}s")
+                return 1
 
     return 0
 

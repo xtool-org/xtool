@@ -214,6 +214,45 @@ struct DevTestCommandTests {
         }
     }
 
+    @Test func failsOutcomeOnSuiteLevelFailuresAfterPassingTests() throws {
+        let stderrLines = LockIsolated<[String]>([])
+        let out = CommandOutput(write: { data, stream, _ in
+            if stream == .stderr {
+                stderrLines.withValue { $0.append(String(decoding: data, as: UTF8.self)) }
+            }
+        })
+
+        var accumulator = TestRunAccumulator(verbose: false)
+        accumulator.consume(.testPlanStarted, out: out)
+        accumulator.consume(.testFinished(
+            suite: "TeardownSuite",
+            name: "testPasses",
+            status: .passed,
+            duration: 0.01,
+        ), out: out)
+        accumulator.consume(.suiteFinished(
+            name: "TeardownSuite",
+            runCount: 1,
+            failures: 1,
+            skipped: 0,
+            duration: 0.02,
+        ), out: out)
+        accumulator.consume(.testPlanFinished, out: out)
+
+        #expect(accumulator.summary.failedCount == 0)
+        #expect(accumulator.summary.suiteFailureCount == 1)
+        #expect(accumulator.summary.exitSuccess == false)
+        #expect(stderrLines.value.joined().contains("Suite TeardownSuite reported 1 failure(s)"))
+        #expect(throws: ExitCode.self) {
+            try DevTestCommand.validateOutcome(
+                runnerExitCode: 0,
+                summary: accumulator.summary,
+                didFinishPlan: accumulator.didFinishPlan,
+                out: out,
+            )
+        }
+    }
+
     @Test func failsOutcomeOnZeroExecutedTestsIncompletePlanOrRunnerDisconnect() throws {
         let stderrLines = LockIsolated<[String]>([])
         let out = CommandOutput(write: { data, stream, _ in
@@ -432,6 +471,33 @@ struct DevTestCommandTests {
         #expect(multiDesc.targetSelection?.unitTest == appTests.id)
     }
 
+    @Test func validatesTestHostOnlyForActiveConfiguration() async throws {
+        let temporary = try TemporaryDirectory(name: "ActiveConfigTestHost")
+        let projectURL = try createSampleProjectWithTests(
+            in: temporary.url,
+            unitTestCount: 1,
+            releaseTestHostOverride: "$(BUILT_PRODUCTS_DIR)/OtherApp.app/OtherApp",
+        )
+        let project = XToolProject.testXcode(projectURL)
+
+        let debugDesc = try await project.describe(
+            configuration: .debug,
+            triple: "arm64-apple-ios",
+            scheme: "App",
+            purpose: .test,
+        )
+        #expect(debugDesc.targetSelection?.unitTest != nil)
+
+        await #expect(throws: Console.Error.self) {
+            try await project.describe(
+                configuration: .release,
+                triple: "arm64-apple-ios",
+                scheme: "App",
+                purpose: .test,
+            )
+        }
+    }
+
     @Test func decodesEventLinesPreservingUnicodeLineSeparatorsInJSON() throws {
         let rawLine =
             #"{"type":"testFailure","suite":"MySuite","name":"testUnicode","message":"bad"#
@@ -488,6 +554,7 @@ struct DevTestCommandTests {
         unitTestCount: Int,
         testHostOverride: String? = nil,
         bundleLoaderOverride: String? = nil,
+        releaseTestHostOverride: String? = nil,
         extraTestHostOverride: String? = nil,
         extraDependencies: [String] = ["App"]
     ) throws -> URL {
@@ -500,6 +567,7 @@ struct DevTestCommandTests {
             unitTestCount: unitTestCount,
             testHostOverride: testHostOverride,
             bundleLoaderOverride: bundleLoaderOverride,
+            releaseTestHostOverride: releaseTestHostOverride,
             extraTestHostOverride: extraTestHostOverride,
             extraDependencies: extraDependencies,
         )
@@ -531,6 +599,7 @@ struct DevTestCommandTests {
         unitTestCount: Int,
         testHostOverride: String? = nil,
         bundleLoaderOverride: String? = nil,
+        releaseTestHostOverride: String? = nil,
         extraTestHostOverride: String? = nil,
         extraDependencies: [String] = ["App"]
     ) -> String {
@@ -542,13 +611,19 @@ struct DevTestCommandTests {
         )
         let testHost = testHostOverride ?? "$(BUILT_PRODUCTS_DIR)/App.app/App"
         let bundleLoader = bundleLoaderOverride ?? "$(TEST_HOST)"
+        let releaseConfigEntry = releaseTestHostOverride == nil
+            ? ""
+            : ", { \"id\": \"CF0000000000000000000002\", \"name\": \"Release\" }"
+        let releaseTestHostEntry = releaseTestHostOverride.map {
+            ",\n                \"TEST_HOST[config=Release]\": \"\($0)\""
+        } ?? ""
         return """
         {
           "id": "PR0000000000000000000001",
           "root-group-debug-id": "RG0000000000000000000001",
           "configuration-list-debug-id": "CL0000000000000000000001",
           "default-configuration": "Debug",
-          "configurations": [{ "id": "CF0000000000000000000001", "name": "Debug" }],
+          "configurations": [{ "id": "CF0000000000000000000001", "name": "Debug" }\(releaseConfigEntry)],
           "localizations": { "development": "en", "supported": [ "Base" ] },
           "files": [
             {
@@ -611,7 +686,7 @@ struct DevTestCommandTests {
                 "BUNDLE_LOADER": "\(bundleLoader)",
                 "PRODUCT_BUNDLE_IDENTIFIER": "sh.xtool.examples.AppTests",
                 "PRODUCT_NAME": "$(TARGET_NAME)",
-                "TEST_HOST": "\(testHost)"
+                "TEST_HOST": "\(testHost)"\(releaseTestHostEntry)
               }
             }\(extraTarget)
           ],
