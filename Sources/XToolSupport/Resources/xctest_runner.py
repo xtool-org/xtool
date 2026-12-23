@@ -280,8 +280,8 @@ async def run_hosted_tests(provider: LockdownServiceProvider, config: RunnerConf
 
     if product_major < 17:
         archived = archiver.archive(xctest_config)
-        with HouseArrestService(lockdown=provider, bundle_id=config.app_bundle_id) as ha:
-            ha.set_file_contents(xctest_rel_path, archived)
+        async with await HouseArrestService.create(provider, config.app_bundle_id) as ha:
+            await ha.set_file_contents(xctest_rel_path, archived)
 
     test_done = asyncio.Event()
     listener = StreamingTestListener(verbose=config.verbose)

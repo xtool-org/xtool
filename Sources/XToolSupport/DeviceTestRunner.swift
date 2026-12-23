@@ -291,6 +291,19 @@ struct DeviceTestRunner: DependencyKey, Sendable {
         """)
     }
 
+    static func decodeEventLine(
+        _ line: String,
+        verbose: Bool,
+        decoder: JSONDecoder = JSONDecoder()
+    ) -> TestRunEvent? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let trimmedData = trimmed.data(using: .utf8) else { return nil }
+        if let event = try? decoder.decode(TestRunEvent.self, from: trimmedData) {
+            return event
+        }
+        return verbose ? .log(message: trimmed) : nil
+    }
+
     private static func liveRun(
         request: TestRunRequest,
         onEvent: @escaping @Sendable (TestRunEvent) -> Void
@@ -322,13 +335,10 @@ struct DeviceTestRunner: DependencyKey, Sendable {
             error: .xtoolError(),
         ) { execution in
             let decoder = JSONDecoder()
-            for try await line in execution.standardOutput.strings() {
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty, let trimmedData = trimmed.data(using: .utf8) else { continue }
-                if let event = try? decoder.decode(TestRunEvent.self, from: trimmedData) {
+            // Split strictly on LF so U+0085/U+2028/U+2029 inside JSON strings don't break records.
+            for try await line in execution.standardOutput.strings(separatedBy: .unicodeScalarSequence(["\n"])) {
+                if let event = Self.decodeEventLine(line, verbose: request.verbose, decoder: decoder) {
                     onEvent(event)
-                } else if request.verbose {
-                    onEvent(.log(message: trimmed))
                 }
             }
         }

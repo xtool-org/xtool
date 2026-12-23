@@ -360,6 +360,93 @@ struct DevTestCommandTests {
         }
     }
 
+    @Test func rejectsSkippedSchemeTestableWithoutWorkspaceFallback() async throws {
+        let temporary = try TemporaryDirectory(name: "SkippedTestableDescribe")
+        let projectURL = try createSampleProjectWithTests(in: temporary.url, unitTestCount: 1)
+        let schemeURL = projectURL.appending(path: "xcshareddata/xcschemes/App.xcscheme")
+        let xml = try String(contentsOf: schemeURL, encoding: .utf8)
+            .replacingOccurrences(of: "skipped = \"NO\"", with: "skipped = \"YES\"")
+            .replacingOccurrences(of: "skipped=\"NO\"", with: "skipped=\"YES\"")
+        try xml.write(to: schemeURL, atomically: true, encoding: .utf8)
+
+        let project = XToolProject.testXcode(projectURL)
+        await #expect(throws: Console.Error.self) {
+            try await project.describe(
+                configuration: .debug,
+                triple: "arm64-apple-ios",
+                scheme: "App",
+                purpose: .test,
+            )
+        }
+    }
+
+    @Test func rejectsMismatchedTestHostAndBundleLoader() async throws {
+        let temporary = try TemporaryDirectory(name: "MismatchedTestHost")
+        let projectURL = try createSampleProjectWithTests(
+            in: temporary.url,
+            unitTestCount: 1,
+            testHostOverride: "$(BUILT_PRODUCTS_DIR)/OtherApp.app/OtherApp",
+        )
+        let project = XToolProject.testXcode(projectURL)
+        await #expect(throws: Console.Error.self) {
+            try await project.describe(
+                configuration: .debug,
+                triple: "arm64-apple-ios",
+                scheme: "App",
+                purpose: .test,
+            )
+        }
+
+        let loaderDir = temporary.url.appending(path: "LoaderMismatch")
+        try FileManager.default.createDirectory(at: loaderDir, withIntermediateDirectories: true)
+        let loaderProjectURL = try createSampleProjectWithTests(
+            in: loaderDir,
+            unitTestCount: 1,
+            bundleLoaderOverride: "$(BUILT_PRODUCTS_DIR)/OtherApp.app/OtherApp",
+        )
+        let loaderProject = XToolProject.testXcode(loaderProjectURL)
+        await #expect(throws: Console.Error.self) {
+            try await loaderProject.describe(
+                configuration: .debug,
+                triple: "arm64-apple-ios",
+                purpose: .test,
+            )
+        }
+
+        // Multiple unit test candidates where only AppTests matches App.app's TEST_HOST
+        let multiDir = temporary.url.appending(path: "MultiSelect")
+        try FileManager.default.createDirectory(at: multiDir, withIntermediateDirectories: true)
+        let multiProjectURL = try createSampleProjectWithTests(
+            in: multiDir,
+            unitTestCount: 2,
+            extraTestHostOverride: "$(BUILT_PRODUCTS_DIR)/OtherApp.app/OtherApp",
+            extraDependencies: [],
+        )
+        let multiDesc = try await XToolProject.testXcode(multiProjectURL).describe(
+            configuration: .debug,
+            triple: "arm64-apple-ios",
+            purpose: .test,
+        )
+        let multiTargets = multiDesc.basePIF.workspace.projects.flatMap(\.targets)
+        let appTests = try #require(multiTargets.first { $0.common.name == "AppTests" })
+        #expect(multiDesc.targetSelection?.unitTest == appTests.id)
+    }
+
+    @Test func decodesEventLinesPreservingUnicodeLineSeparatorsInJSON() throws {
+        let rawLine =
+            #"{"type":"testFailure","suite":"MySuite","name":"testUnicode","message":"bad"#
+            + "\u{0085}line\u{2028}and\u{2029}sep"
+            + #"","file":"/tmp/Test.swift","line":42}"#
+        let event = DeviceTestRunner.decodeEventLine(rawLine, verbose: false)
+        #expect(event == .testFailure(
+            suite: "MySuite",
+            name: "testUnicode",
+            message: "bad\u{0085}line\u{2028}and\u{2029}sep",
+            file: "/tmp/Test.swift",
+            line: 42,
+        ))
+    }
+
     @Test(.dependencies { $0.out.write = { _, _, _ in } })
     func rejectsTestPurposeForSwiftPackage() async throws {
         let temporary = try TemporaryDirectory(name: "SwiftPMTestReject")
@@ -396,13 +483,26 @@ struct DevTestCommandTests {
         #expect(resolvedVenv.string == defaultVenv)
     }
 
-    private func createSampleProjectWithTests(in directory: URL, unitTestCount: Int) throws -> URL {
+    private func createSampleProjectWithTests(
+        in directory: URL,
+        unitTestCount: Int,
+        testHostOverride: String? = nil,
+        bundleLoaderOverride: String? = nil,
+        extraTestHostOverride: String? = nil,
+        extraDependencies: [String] = ["App"]
+    ) throws -> URL {
         let projectURL = directory.appending(path: "Sample.xcodeproj")
         try FileManager.default.createDirectory(at: projectURL, withIntermediateDirectories: true)
         try Data("import Foundation\n".utf8).write(to: directory.appending(path: "App.swift"))
         try Data("import Testing\n".utf8).write(to: directory.appending(path: "AppTests.swift"))
 
-        let xcproj = sampleProjectSpec(unitTestCount: unitTestCount)
+        let xcproj = sampleProjectSpec(
+            unitTestCount: unitTestCount,
+            testHostOverride: testHostOverride,
+            bundleLoaderOverride: bundleLoaderOverride,
+            extraTestHostOverride: extraTestHostOverride,
+            extraDependencies: extraDependencies,
+        )
         try Data(xcproj.utf8).write(to: projectURL.appending(path: "project.xcproj"))
 
         let appRef = XcodeScheme.TargetReference(
@@ -427,9 +527,21 @@ struct DevTestCommandTests {
         return projectURL
     }
 
-    private func sampleProjectSpec(unitTestCount: Int) -> String {
+    private func sampleProjectSpec(
+        unitTestCount: Int,
+        testHostOverride: String? = nil,
+        bundleLoaderOverride: String? = nil,
+        extraTestHostOverride: String? = nil,
+        extraDependencies: [String] = ["App"]
+    ) -> String {
         let extraProduct = extraUnitTestProductJSON(count: unitTestCount)
-        let extraTarget = extraUnitTestTargetJSON(count: unitTestCount)
+        let extraTarget = extraUnitTestTargetJSON(
+            count: unitTestCount,
+            testHostOverride: extraTestHostOverride,
+            dependencies: extraDependencies,
+        )
+        let testHost = testHostOverride ?? "$(BUILT_PRODUCTS_DIR)/App.app/App"
+        let bundleLoader = bundleLoaderOverride ?? "$(TEST_HOST)"
         return """
         {
           "id": "PR0000000000000000000001",
@@ -496,10 +608,10 @@ struct DevTestCommandTests {
               "dependencies": [ "App" ],
               "build-phases": [{ "kind": "compile-sources", "id": "BP0000000000000000000002" }],
               "build-settings": {
-                "BUNDLE_LOADER": "$(TEST_HOST)",
+                "BUNDLE_LOADER": "\(bundleLoader)",
                 "PRODUCT_BUNDLE_IDENTIFIER": "sh.xtool.examples.AppTests",
                 "PRODUCT_NAME": "$(TARGET_NAME)",
-                "TEST_HOST": "$(BUILT_PRODUCTS_DIR)/App.app/App"
+                "TEST_HOST": "\(testHost)"
               }
             }\(extraTarget)
           ],
@@ -526,8 +638,14 @@ struct DevTestCommandTests {
         """
     }
 
-    private func extraUnitTestTargetJSON(count: Int) -> String {
+    private func extraUnitTestTargetJSON(
+        count: Int,
+        testHostOverride: String? = nil,
+        dependencies: [String] = ["App"]
+    ) -> String {
         guard count > 1 else { return "" }
+        let testHost = testHostOverride ?? "$(BUILT_PRODUCTS_DIR)/App.app/App"
+        let depsJSON = dependencies.map { "\"\($0)\"" }.joined(separator: ", ")
         return """
         , {
           "name": "ExtraTests",
@@ -535,7 +653,7 @@ struct DevTestCommandTests {
           "configuration-list-debug-id": "CL0000000000000000000004",
           "product": "id:P30000000000000000000003",
           "product-type": "bundle.unit-test",
-          "dependencies": [ "App" ],
+          "dependencies": [ \(depsJSON) ],
           "build-phases": [
             { "kind": "compile-sources", "id": "BP0000000000000000000003" }
           ],
@@ -543,7 +661,7 @@ struct DevTestCommandTests {
             "BUNDLE_LOADER": "$(TEST_HOST)",
             "PRODUCT_BUNDLE_IDENTIFIER": "sh.xtool.examples.ExtraTests",
             "PRODUCT_NAME": "$(TARGET_NAME)",
-            "TEST_HOST": "$(BUILT_PRODUCTS_DIR)/App.app/App"
+            "TEST_HOST": "\(testHost)"
           }
         }
         """

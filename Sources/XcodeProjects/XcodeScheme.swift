@@ -20,14 +20,14 @@ public struct XcodeScheme: Sendable {
 
     public let name: String
     public let buildTargets: [TargetReference]
-    public let testTargets: [TargetReference]
+    public let testTargets: [TargetReference]?
     public let runnable: TargetReference?
     public let buildImplicitDependencies: Bool
 
     public init(
         name: String,
         buildTargets: [TargetReference],
-        testTargets: [TargetReference] = [],
+        testTargets: [TargetReference]? = nil,
         runnable: TargetReference?,
         buildImplicitDependencies: Bool = true,
     ) {
@@ -89,15 +89,15 @@ public struct XcodeScheme: Sendable {
         buildTargets = try (scheme.buildAction?.buildActionEntries ?? [])
             .filter { $0.buildFor.contains(.running) }
             .map { try reference($0.buildableReference) }
-        let testableRefs = try (scheme.testAction?.testables ?? [])
-            .filter { !$0.skipped }
-            .map { try reference($0.buildableReference) }
-        if !testableRefs.isEmpty {
-            testTargets = testableRefs
-        } else {
-            testTargets = try (scheme.buildAction?.buildActionEntries ?? [])
-                .filter { $0.buildFor.contains(.testing) }
+        if let testables = scheme.testAction?.testables, !testables.isEmpty {
+            testTargets = try testables
+                .filter { !$0.skipped }
                 .map { try reference($0.buildableReference) }
+        } else {
+            let testingEntries = try (scheme.buildAction?.buildActionEntries ?? [])
+                .filter { $0.buildFor.contains(.testing) && !$0.buildFor.contains(.running) }
+                .map { try reference($0.buildableReference) }
+            testTargets = testingEntries.isEmpty ? nil : testingEntries
         }
         buildImplicitDependencies = scheme.buildAction?.buildImplicitDependencies ?? true
         if let runnable = scheme.launchAction?.runnable {
@@ -140,7 +140,7 @@ public struct XcodeScheme: Sendable {
             testAction: XCScheme.TestAction(
                 buildConfiguration: "Debug",
                 macroExpansion: nil,
-                testables: testTargets.map {
+                testables: (testTargets ?? []).map {
                     XCScheme.TestableReference(skipped: false, buildableReference: reference($0))
                 }
             ),
