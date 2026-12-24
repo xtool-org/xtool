@@ -4,3 +4,5 @@
 /Kotlin/build/
 /Kotlin/shared/build/
 /.sourcekit-lsp/
+/xtool/
+/.bsp/
