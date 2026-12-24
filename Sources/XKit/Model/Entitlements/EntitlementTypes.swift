@@ -13,6 +13,7 @@ import ProtoCodable
 
 extension EntitlementContainer {
     public static let supportedTypes: [ProtoCodable.Type] = [
+        IncreasedMemoryLimitEntitlement.self,
         ApplicationIdentifierEntitlement.self,
         TeamIdentifierEntitlement.self,
         KeychainAccessGroupsEntitlement.self,
@@ -201,6 +202,13 @@ public struct WiFiAwareEntitlement: Entitlement, RawRepresentable {
         var container = encoder.singleValueContainer()
         try container.encode(rawValue)
     }
+}
+
+public struct IncreasedMemoryLimitEntitlement: Entitlement, RawRepresentable {
+    public static let identifier = "com.apple.developer.kernel.increased-memory-limit"
+
+    public var rawValue: Bool
+    public init(rawValue: Bool) { self.rawValue = rawValue }
 }
 
 public struct HomeKitEntitlement: Entitlement, RawRepresentable {
