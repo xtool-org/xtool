@@ -45,3 +45,8 @@ xcrun simctl launch booted sh.xtool.examples.KotlinCounter
 
 Tap the button twice. Its label should change from “Tap to count” to
 “Kotlin on iOS · 1” and then “Kotlin on iOS · 2”.
+
+## Rendering UI in Kotlin
+
+The separate [Compose example](Compose/) embeds a Compose Multiplatform view
+controller in SwiftUI. It can be built independently of the counter.

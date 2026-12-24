@@ -16,5 +16,5 @@ Each demo is designed to make some assertions shortly after launching, and then 
 ## Standalone examples
 
 [Kotlin Multiplatform](KotlinMultiplatform/) shows how a SwiftUI app calls a
-local Kotlin XCFramework. It has a separate Gradle build step and runs
-interactively, so `test.sh` skips it.
+local Kotlin XCFramework. An optional variant renders Compose UI. Both examples
+require a separate Gradle build and run interactively, so `test.sh` skips them.

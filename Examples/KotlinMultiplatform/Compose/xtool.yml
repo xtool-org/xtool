@@ -1,0 +1,3 @@
+version: 1
+bundleID: sh.xtool.examples.ComposeDemo
+infoPath: Info.plist
