@@ -53,3 +53,37 @@ import Testing
     #expect(!FileManager.default.fileExists(atPath: temporaryURL.path))
     #expect(FileManager.default.fileExists(atPath: installedBundle.path))
 }
+
+// https://github.com/xtool-org/xtool/issues/559
+@Test func removesDarwinSDKWithReadOnlyDirectories() throws {
+    let bundle = FileManager.default.temporaryDirectory
+        .appendingPathComponent("DarwinSDKTests-\(UUID().uuidString)", isDirectory: true)
+        .appendingPathComponent("darwin.artifactbundle", isDirectory: true)
+    let parent = bundle.deletingLastPathComponent()
+    let outside = parent.appending(path: "outside")
+    let include = bundle.appending(path: "clang/include")
+    let nested = include.appending(path: "nested")
+    try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+    try Data().write(to: include.appending(path: "a.h"))
+    try Data().write(to: nested.appending(path: "b.h"))
+    try FileManager.default.createSymbolicLink(at: bundle.appending(path: "link"), withDestinationURL: outside)
+
+    let readOnly: [FileAttributeKey: Any] = [.posixPermissions: 0o555]
+    for directory in [nested, include, outside] {
+        try FileManager.default.setAttributes(readOnly, ofItemAtPath: directory.path)
+    }
+    defer {
+        for directory in [outside, include, nested] {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        }
+        try? FileManager.default.removeItem(at: parent)
+    }
+
+    try #require(DarwinSDK(bundle: bundle)).remove()
+
+    #expect(!FileManager.default.fileExists(atPath: bundle.path))
+    // symlinks out of the bundle must not be followed
+    let permissions = try FileManager.default.attributesOfItem(atPath: outside.path)[.posixPermissions] as? Int
+    #expect(permissions == 0o555)
+}

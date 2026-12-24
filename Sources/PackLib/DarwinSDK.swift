@@ -24,7 +24,7 @@ public struct DarwinSDK {
         }
 
         deinit {
-            try? FileManager.default.removeItem(at: url)
+            try? DarwinSDK.removeBundle(at: url)
         }
     }
 
@@ -92,7 +92,7 @@ public struct DarwinSDK {
         try FileManager.default.createDirectory(at: sdksDirectory, withIntermediateDirectories: true)
         let bundle = sdksDirectory.appendingPathComponent("darwin.artifactbundle.tmp", isDirectory: true)
         if FileManager.default.fileExists(atPath: bundle.path) {
-            try FileManager.default.removeItem(at: bundle)
+            try removeBundle(at: bundle)
         }
         return TemporaryBundle(url: bundle)
     }
@@ -127,6 +127,29 @@ public struct DarwinSDK {
     }
 
     public func remove() throws {
-        try FileManager.default.removeItem(at: bundle)
+        try Self.removeBundle(at: bundle)
+    }
+
+    private static func removeBundle(at url: URL) throws {
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch CocoaError.fileWriteNoPermission {
+            // the host toolchain's clang headers may live in read-only directories (eg on NixOS),
+            // and we preserve their permissions when copying them into the bundle.
+            try makeDirectoriesWritable(in: url)
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private static func makeDirectoriesWritable(in url: URL) throws {
+        let fileManager = FileManager.default
+        // attributesOfItem doesn't follow symlinks, so we only touch directories inside the bundle
+        guard try fileManager.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeDirectory else {
+            return
+        }
+        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        for child in try fileManager.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
+            try makeDirectoriesWritable(in: child)
+        }
     }
 }
