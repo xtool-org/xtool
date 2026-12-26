@@ -168,10 +168,10 @@ struct DispatchInputTests {
             expectNoDifference(chunk, Data("a".utf8))
             #expect(fcntl(descriptor.rawValue, F_GETFL) & O_NONBLOCK != 0)
         }
-        #expect(weakReader == nil)
-        // poll for channel.close() to finish
+        // Poll for channel.close() to finish. The callback that delivered the chunk might also still be
+        // running, in which case it's keeping the reader alive.
         let deadline = ContinuousClock.now + .seconds(30)
-        while fcntl(descriptor.rawValue, F_GETFL) != flags {
+        while weakReader != nil || fcntl(descriptor.rawValue, F_GETFL) != flags {
             try #require(ContinuousClock.now < deadline, "Timed out waiting for input operation")
             try await Task.sleep(for: .milliseconds(1))
         }
