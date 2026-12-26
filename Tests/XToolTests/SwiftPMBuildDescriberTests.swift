@@ -130,7 +130,7 @@ struct SwiftPMBuildDescriberTests {
             $0.out = .liveValue
         } operation: {
             let describer = describer(schema: .default, root: root)
-            let description = try await describer.describe()
+            let description = try await describer.describe().container
             let app = try #require(description.workspace.projects.flatMap(\.targets).first { $0.id == "xtool:main-app" })
             expectNoDifference(app.common.name, "Sample-App")
             return try await describer.writeXcodeProject()

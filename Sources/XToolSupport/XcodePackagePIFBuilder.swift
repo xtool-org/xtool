@@ -13,8 +13,8 @@ struct XcodePackagePIFBuilder {
     /// The xtool project's root directory, whose derived data holds package checkouts.
     let rootDirectory: URL
 
-    func build() async throws -> [XPIF.Project] {
-        guard !builder.packageReferences.isEmpty else { return [] }
+    func build() async throws -> (projects: [XPIF.Project], sources: SourceMetadata) {
+        guard !builder.packageReferences.isEmpty else { return ([], SourceMetadata()) }
         let references = builder.packageReferences
         let dependencies = try Self.dependencies(references: references)
         let rootPaths = Self.rootPaths(references)
@@ -22,9 +22,9 @@ struct XcodePackagePIFBuilder {
         try FileManager.default.createDirectory(at: swiftPMDirectory, withIntermediateDirectories: true)
         let defaults = try await XcodePackageSDKDefaults.load()
         @Dependency(\.swiftPMPIFDumper) var dumper
-        let pif = try await dumper.dump(
+        let dumped = try await dumper.dump(
             dependencies: dependencies,
-            scratchDirectory: BuildDescription.derivedDataDirectory(projectDirectory: rootDirectory)
+            scratchDirectory: XToolProject.derivedDataDirectory(projectDirectory: rootDirectory)
                 .appending(path: "SourcePackages"),
             resolvedFile: swiftPMDirectory.appending(path: "Package.resolved"),
             configurationDirectory: swiftPMDirectory.appending(path: "configuration"),
@@ -34,6 +34,7 @@ struct XcodePackagePIFBuilder {
                 versionMaps: defaults.versionMaps
             )
         )
+        let pif = dumped.container
         let allTargets = Dictionary(uniqueKeysWithValues: pif.workspace.projects.flatMap(\.targets).map { ($0.id, $0) })
         var pending = allTargets.values.compactMap { base -> XPIF.GUID? in
             guard case .target(let target) = base, target.id.value.hasPrefix("PACKAGE-PRODUCT:"),
@@ -46,7 +47,7 @@ struct XcodePackagePIFBuilder {
             pending += target.common.dependencies.map(\.targetId)
             if case .target(let target) = target, let dynamic = target.dynamicTargetVariantId { pending.append(dynamic) }
         }
-        return pif.workspace.projects.filter { $0.id != "AGGREGATE" }.map { project in
+        let projects = pif.workspace.projects.filter { $0.id != "AGGREGATE" }.map { project in
             var project = project
             // SwiftPM CLI includes test products; Xcode includes only the product dependency graph.
             project.targets.removeAll { !reachable.contains($0.id) }
@@ -61,6 +62,7 @@ struct XcodePackagePIFBuilder {
                 }
             return project
         }
+        return (projects, dumped.sources)
     }
 
     private static func rootPaths(_ references: [XcodePIFBuilder.PackageReference]) -> Set<String> {

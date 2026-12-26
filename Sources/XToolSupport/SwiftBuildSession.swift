@@ -5,16 +5,17 @@ import SwiftBuild
 import Foundation
 import Dependencies
 
-actor BuildSessionManager {
+/// A Swift Build service and session.
+///
+/// This knows nothing about xtool projects; see ``ConfiguredBuild`` for that.
+actor SwiftBuildSession {
     let service: SWBBuildService
-    let session: SWBBuildServiceSession
+    nonisolated let session: SWBBuildServiceSession
 
     #if !os(macOS)
     nonisolated let darwinToolchain: DarwinToolchain
     nonisolated let xcode: XcodeInstallation
     #endif
-
-    private let planningDelegate = PlanningOperationDelegate()
 
     private var hasCalledClose = false
 
@@ -86,7 +87,8 @@ actor BuildSessionManager {
         await service.close()
     }
 
-    func sendPIF(_ container: XPIF.Container) async throws {
+    /// Replaces the session's workspace with `container`.
+    func load(pif container: XPIF.Container) async throws {
         let serialized = try container.data()
         let propertyList = try JSONSerialization.jsonObject(with: serialized, options: [])
 
@@ -105,8 +107,11 @@ actor BuildSessionManager {
         )
     }
 
+    // Delegates are created per operation, so that they use the dependencies of the operation's
+    // caller rather than those of whoever created the session.
+
     func createBuildOperation(request: SWBBuildRequest) async throws -> SWBBuildOperation {
-        try await session.createBuildOperation(request: request, delegate: planningDelegate)
+        try await session.createBuildOperation(request: request, delegate: PlanningOperationDelegate())
     }
 
     /// Plans (but doesn't run) a build. The caller is responsible for releasing the
@@ -114,7 +119,7 @@ actor BuildSessionManager {
     func createRetainedBuildDescriptionOperation(request: SWBBuildRequest) async throws -> SWBBuildOperation {
         try await session.createBuildOperationForBuildDescriptionOnly(
             request: request,
-            delegate: planningDelegate,
+            delegate: PlanningOperationDelegate(),
             retainBuildDescription: true,
         )
     }
@@ -130,7 +135,7 @@ actor BuildSessionManager {
             targetID: targetID,
             sourceFile: sourceFile,
             thunkVariantSuffix: thunkVariantSuffix,
-            delegate: planningDelegate,
+            delegate: PlanningOperationDelegate(),
         )
     }
 }

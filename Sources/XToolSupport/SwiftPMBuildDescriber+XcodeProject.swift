@@ -7,7 +7,7 @@ import XUtils
 
 extension SwiftPMBuildDescriber {
     func writeXcodeProject() async throws -> ProjectBuildResult {
-        try await writeXcodeProject(basePIF: basePIF())
+        try await writeXcodeProject(basePIF: dump().container)
     }
 
     // swiftlint:disable:next function_body_length

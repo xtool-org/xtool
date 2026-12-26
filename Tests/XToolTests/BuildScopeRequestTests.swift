@@ -1,0 +1,106 @@
+import CustomDump
+import Dependencies
+import Foundation
+import SwiftBuild
+import Testing
+import XPIF
+import XUtils
+@testable import XToolSupport
+
+#if os(macOS)
+struct BuildScopeRequestTests {
+    @Test(.requiresXcode, arguments: [
+        ("arm64-apple-ios", "arm64", "iphoneos", nil, "IPHONEOS_DEPLOYMENT_TARGET", "16.0"),
+        ("arm64e-apple-ios17.0", "arm64e", "iphoneos", nil, "IPHONEOS_DEPLOYMENT_TARGET", "17.0"),
+        ("arm64-apple-ios17.2-simulator", "arm64", "iphonesimulator", nil, "IPHONEOS_DEPLOYMENT_TARGET", "17.2"),
+        ("x86_64-apple-ios17.0-simulator", "x86_64", "iphonesimulator", nil, "IPHONEOS_DEPLOYMENT_TARGET", "17.0"),
+        ("arm64-apple-ios17.0-macabi", "arm64", "macosx", "iosmac", "IPHONEOS_DEPLOYMENT_TARGET", "17.0"),
+        ("arm64-apple-macos14.0", "arm64", "macosx", nil, "MACOSX_DEPLOYMENT_TARGET", "14.0"),
+    ] as [(String, String, String, String?, String, String)])
+    func resolvesTriple(
+        triple: String, arch: String, platform: String, variant: String?, deploymentSetting: String, deployment: String
+    ) async throws {
+        let directory = try TemporaryDirectory(name: "BuildScopeRequestTests")
+        let snapshot = snapshot(root: directory.url)
+        try await withDependencies {
+            $0.out = .liveValue
+        } operation: {
+            try await snapshot.withConfiguredBuild(ConfiguredBuild.Parameters()) { build in
+                try await checkRequest(
+                    build: build, triple: triple, arch: arch, platform: platform, variant: variant,
+                    deploymentSetting: deploymentSetting, deployment: deployment
+                )
+            }
+        }
+    }
+
+    private func checkRequest(
+        build: ConfiguredBuild, triple: String, arch: String, platform: String, variant: String?,
+        deploymentSetting: String, deployment: String
+    ) async throws {
+        let parameters = try await build.baseRequest(for: .test(triple: triple)).parameters
+        let destination = try #require(parameters.activeRunDestination)
+        let expectedTarget = SWBRunDestinationInfo.SWBBuildTarget.toolchainSDK(
+            platform: platform, sdk: platform, sdkVariant: variant
+        )
+        expectNoDifference(diff(destination.buildTarget, expectedTarget), nil)
+        expectNoDifference(destination.targetArchitecture, arch)
+        expectNoDifference(parameters.activeArchitecture, arch)
+        let actualDeployment = try await build.swiftBuildSession.session.evaluateMacroAsString(
+            deploymentSetting, level: .project("project"), buildParameters: parameters, overrides: nil
+        )
+        expectNoDifference(actualDeployment, deployment)
+    }
+
+    @Test(.requiresXcode, arguments: ["arm64", "arm64-apple-ios-invalid-version", "arm64-apple-unrecognized"])
+    func rejectsInvalidTriples(triple: String) async throws {
+        let directory = try TemporaryDirectory(name: "InvalidTripleTests")
+        let snapshot = snapshot(root: directory.url)
+        await #expect(throws: (any Error).self) {
+            try await snapshot.withConfiguredBuild(ConfiguredBuild.Parameters()) { build in
+                _ = try await build.baseRequest(for: .test(triple: triple))
+            }
+        }
+    }
+
+    @Test(.requiresXcode) func servesScopesWithDifferentConfigurationsAndTriples() async throws {
+        let directory = try TemporaryDirectory(name: "BuildScopeRequestTests")
+        try await snapshot(root: directory.url).withConfiguredBuild(ConfiguredBuild.Parameters()) { build in
+            let device = try await build.baseRequest(
+                for: BuildScope(configuration: .debug, triple: "arm64-apple-ios")
+            ).parameters
+            let simulator = try await build.baseRequest(
+                for: BuildScope(configuration: .release, triple: "arm64-apple-ios-simulator")
+            ).parameters
+            expectNoDifference(device.configurationName, "Debug")
+            expectNoDifference(device.action, "build")
+            expectNoDifference(simulator.configurationName, "Release")
+            expectNoDifference(simulator.action, "install")
+            let deviceTarget = SWBRunDestinationInfo.SWBBuildTarget.toolchainSDK(
+                platform: "iphoneos", sdk: "iphoneos", sdkVariant: nil
+            )
+            let simulatorTarget = SWBRunDestinationInfo.SWBBuildTarget.toolchainSDK(
+                platform: "iphonesimulator", sdk: "iphonesimulator", sdkVariant: nil
+            )
+            expectNoDifference(diff(device.activeRunDestination?.buildTarget, deviceTarget), nil)
+            expectNoDifference(diff(simulator.activeRunDestination?.buildTarget, simulatorTarget), nil)
+        }
+    }
+
+    private func snapshot(root: URL) -> ProjectSnapshot {
+        var projectSettings = XPIF.BuildSettings()
+        projectSettings[.SDKROOT] = "auto"
+        projectSettings[.IPHONEOS_DEPLOYMENT_TARGET] = "16.0"
+        projectSettings[.MACOSX_DEPLOYMENT_TARGET] = "13.0"
+        let project = XPIF.Project(
+            id: "project", path: root.appending(path: "Package.swift").path, projectDir: root.path, name: "Package",
+            buildConfigs: [.init(id: "debug", name: "Debug", settings: projectSettings)]
+        )
+        let pif = XPIF.Container(workspace: .init(id: "workspace", name: "Package", path: root.path, projects: [project]))
+        let xtoolProject = XToolProject.swiftPM(.init(
+            base: .init(rootDirectory: root, schema: .default), manifest: root.appending(path: "Package.swift")
+        ))
+        return ProjectSnapshot(project: xtoolProject, basePIF: pif, schemes: .unsupported)
+    }
+}
+#endif

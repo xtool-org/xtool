@@ -48,18 +48,19 @@ struct XcodePIFBuilderTests {
     // TODO: needs an installed Darwin SDK on Linux
     #if os(macOS)
     @Test(.requiresXcode) func generatedWorkspaceIsAcceptedByBuildService() async throws {
-        let workspace = try XcodePIFBuilder(project: fixtureProject()).build()
-        let description = try BuildDescription(
-            directory: URL(filePath: "."),
-            basePIF: XcodeBuildDescriber(project: .init(
-                base: .init(rootDirectory: URL(filePath: "."), schema: .default), container: projectURL
-            )).describe(pif: .init(workspace: workspace)),
-            configuration: .debug,
-            triple: "arm64-apple-ios-simulator"
+        let builder = try XcodePIFBuilder(project: fixtureProject())
+        let project = XToolProject.testXcode(projectURL)
+        guard case .xcode(let xcode) = project else { return }
+        let snapshot = try ProjectSnapshot(
+            project: project,
+            basePIF: XcodeBuildDescriber(project: xcode).describe(pif: .init(workspace: builder.build())),
+            schemes: .xcode(builder.schemeResolver)
         )
-        let coordinator = try await BuildCoordinator(description: description)
-        #expect(try await coordinator.mainProductDetails().output.lastPathComponent == "CustomApp.app")
-        await coordinator.close()
+        let parameters = ConfiguredBuild.Parameters()
+        let product = try await snapshot.withConfiguredBuild(parameters) { build in
+            try await build.withScope(.test(triple: "arm64-apple-ios-simulator")) { try await $0.application() }
+        }
+        #expect(product.output.lastPathComponent == "CustomApp.app")
     }
     #endif
 
