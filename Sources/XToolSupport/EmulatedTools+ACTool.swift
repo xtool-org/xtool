@@ -2,20 +2,14 @@
 import AssetKit
 import Foundation
 import XCLIUtils
+import XUtils
 
 /// Compiles asset catalogs with AssetKit in place of Xcode's `actool`.
 struct AssetCatalogTool: EmulatedTool {
     var name: String { "actool" }
 
-    func execute(
-        commandLine: [String],
-        workingDirectory: String?,
-        environment: [String: String]
-    ) async throws -> EmulatedToolResult {
-        let directory = URL(
-            fileURLWithPath: workingDirectory ?? FileManager.default.currentDirectoryPath,
-            isDirectory: true,
-        )
+    func execute(commandLine: [String]) async throws -> EmulatedToolResult {
+        let directory = d.workingDirectory
         // Like actool, ACTool reports everything (including errors) on stdout.
         do {
             let tool = try ACTool(arguments: Array(commandLine.dropFirst()))

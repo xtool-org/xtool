@@ -3,27 +3,21 @@ import Foundation
 import SWBUtil
 import SwiftASN1
 import XCLIUtils
+import XUtils
 
 struct DerqTool: EmulatedTool {
     var name: String { "derq" }
 
-    func execute(
-        commandLine: [String],
-        workingDirectory: String?,
-        environment: [String: String]
-    ) async throws -> EmulatedToolResult {
+    func execute(commandLine: [String]) async throws -> EmulatedToolResult {
         do {
-            try await execute(commandLine: commandLine, workingDirectory: workingDirectory)
+            try await run(commandLine: commandLine)
             return .result(status: .exit(0), stdout: Data(), stderr: Data())
         } catch {
             return .result(status: .exit(1), stdout: Data(), stderr: Data("derq: \(error)\n".utf8))
         }
     }
 
-    private func execute(
-        commandLine: [String],
-        workingDirectory: String?,
-    ) async throws {
+    private func run(commandLine: [String]) async throws {
         guard commandLine.count >= 2, commandLine[1] == "query" else {
             throw Console.Error("Only `derq query` is supported")
         }
@@ -31,10 +25,7 @@ struct DerqTool: EmulatedTool {
         guard options.format == "xml", options.raw else {
             throw Console.Error("Only `derq query -f xml -i <plist> -o <der> --raw` is supported")
         }
-        let directory = URL(
-            fileURLWithPath: workingDirectory ?? FileManager.default.currentDirectoryPath,
-            isDirectory: true,
-        )
+        let directory = d.workingDirectory
         let input = URL(fileURLWithPath: options.input, relativeTo: directory)
         let output = URL(fileURLWithPath: options.output, relativeTo: directory)
         let encoded = try DerqEncoder().encodeEntitlements(Data(contentsOf: input))

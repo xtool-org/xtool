@@ -4,10 +4,10 @@ import OpenAPIRuntime
 import HTTPTypes
 
 struct LoggingMiddleware: ClientMiddleware {
-    static let regex: NSRegularExpression? = {
-        guard let pat = ProcessInfo.processInfo.environment["XTL_DEV_LOG"] else { return nil }
+    private static var regex: NSRegularExpression? {
+        guard let pat = d.configuration[.developerServicesLog] else { return nil }
         return try? NSRegularExpression(pattern: pat)
-    }()
+    }
 
     func intercept(
         _ request: HTTPRequest,

@@ -16,15 +16,18 @@ import WebSocketKit
 import OpenAPIRuntime
 import OpenAPIAsyncHTTPClient
 import Dependencies
+import XUtils
 
 extension HTTPClientDependencyKey: DependencyKey {
     public static let liveValue: HTTPClientProtocol = Client()
 }
 
 private struct Client: HTTPClientProtocol {
+    // Settings read here are read once per process, so they must be `.persistentConfig`.
+
     private static var proxyConfiguration: HTTPClient.Configuration.Proxy? {
         // e.g. `XTL_HTTP_PROXY=localhost:8080`
-        guard let value = ProcessInfo.processInfo.environment["XTL_HTTP_PROXY"],
+        guard let value = d.configuration[.httpProxy],
               let separator = value.lastIndex(of: ":"),
               let port = Int(value[value.index(after: separator)...]) else {
             return nil
@@ -42,7 +45,7 @@ private struct Client: HTTPClientProtocol {
         }
         var tlsConfiguration: TLSConfiguration = .makeClientConfiguration()
         tlsConfiguration.additionalTrustRoots = [.certificates(appleRoots)]
-        if ProcessInfo.processInfo.environment["XTL_DISABLE_TLS_VALIDATION"] == "1" {
+        if d.configuration[.disableTLSValidation] == "1" {
             tlsConfiguration.certificateVerification = .none
         }
         return tlsConfiguration

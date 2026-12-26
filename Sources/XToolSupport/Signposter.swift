@@ -4,14 +4,12 @@ import Foundation
 enum Signposter {
     static let start = Date()
 
-    static let isEnabled = ProcessInfo.processInfo.environment["XTL_SIGNPOST"] == "1"
-
     static func setup() {
         _ = start
     }
 
     static func track(_ message: @autoclosure () -> String) {
-        guard isEnabled else { return }
+        guard d.configuration[.signpost] == "1" else { return }
         let start = Self.start
         let now = Date()
         let elapsed = now.timeIntervalSince(start)

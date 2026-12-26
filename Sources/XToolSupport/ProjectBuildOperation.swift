@@ -41,7 +41,7 @@ struct ProjectBuildOperation {
 
         Signposter.track("Build completed")
 
-        let xtoolDir = URL(filePath: "xtool").absoluteURL
+        let xtoolDir = d.workingDirectory.appending(path: "xtool")
         let output = xtoolDir.appending(path: installedProduct.lastPathComponent)
         let staging = xtoolDir.appending(path: ".xtool-tmp/copy-stage")
         try FileManager.default.atomicallyCopyItem(at: installedProduct, to: output, via: staging)

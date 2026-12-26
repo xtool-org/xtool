@@ -6,7 +6,7 @@ import XUtils
 
 @Test func swiftPMDirectoryUsesXDGConfigHome() throws {
     let directory = try withDependencies {
-        $0.processEnvironment = ProcessEnvironment(variables: ["XDG_CONFIG_HOME": "/xdg/config"])
+        $0.rawCommandEnvironment = ProcessEnvironment(variables: ["XDG_CONFIG_HOME": "/xdg/config"])
         $0.systemDirectories.home = URL(fileURLWithPath: "/home/test")
     } operation: {
         try XcodeInstallation.swiftPMDirectory()
@@ -28,7 +28,7 @@ import XUtils
 @Test func swiftPMDirectoryRejectsRelativeXDGConfigHome() {
     #expect(throws: StringError.self) {
         try withDependencies {
-            $0.processEnvironment = ProcessEnvironment(variables: ["XDG_CONFIG_HOME": "relative/config"])
+            $0.rawCommandEnvironment = ProcessEnvironment(variables: ["XDG_CONFIG_HOME": "relative/config"])
             $0.systemDirectories.home = URL(fileURLWithPath: "/home/test")
         } operation: {
             try XcodeInstallation.swiftPMDirectory()
@@ -60,7 +60,7 @@ private func withTemporaryHome(
 /// Selects Xcode with the given environment variables.
 private func selectXcode(environment: [String: String] = [:]) throws -> XcodeInstallation? {
     try withDependencies {
-        $0.processEnvironment.variables = { environment }
+        $0.rawCommandEnvironment.variables = { environment }
     } operation: {
         try XcodeInstallation.selected()
     }
@@ -189,7 +189,7 @@ func migratesLegacyXcode(location: String) async throws {
         let legacyBundle = location == "darwin.xtoolsdk"
             ? home.appending(path: ".config/xtool/darwin.xtoolsdk")
             : try withDependencies {
-                $0.processEnvironment.variables = { environment }
+                $0.rawCommandEnvironment.variables = { environment }
             } operation: {
                 try XcodeInstallation.swiftPMDirectory()
             }.appending(path: "swift-sdks/darwin.artifactbundle")

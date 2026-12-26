@@ -1,5 +1,6 @@
 // swiftlint:disable prefer_dependency_print
 
+import ConcurrencyExtras
 import Dependencies
 import Foundation
 import CXKit
@@ -56,18 +57,65 @@ public struct CommandOutput: DependencyKey, Sendable {
     public static var testValue: Self { Self(write: unimplemented("CommandOutput.write")) }
 }
 
-extension CommandOutput {
-    /// Create a `FileDescriptor` for writing to the given `CommandOutput` stream.
-    public func makeDescriptor(for stream: Stream) throws -> FileDescriptor {
+/// Forwards whatever a subprocess writes to a file descriptor to a ``CommandOutput``.
+struct OutputForwarder: Sendable {
+    private struct Progress {
+        var chunks = 0
+        var isWriting = false
+    }
+
+    /// What the subprocess should write to. Close this after spawning it.
+    let descriptor: FileDescriptor
+    private let progress = LockIsolated(Progress())
+    /// Ends once everything has been forwarded, or we've given up waiting for that.
+    private let finished: AsyncStream<Never>
+    private let continuation: AsyncStream<Never>.Continuation
+
+    init(to output: CommandOutput, stream: CommandOutput.Stream) throws {
         let (readFD, writeFD) = try FileDescriptor.pipe()
-        let input = try DispatchInput(fileDesciptor: readFD)
-        // no need to keep a handle to the task, it'll terminate when writeFD is closed
-        Task {
-            while let next = try? await input.read() {
-                self.write(next, stream, false)
-            }
+        let input: DispatchInput
+        do {
+            input = try DispatchInput(fileDesciptor: readFD)
+        } catch {
+            try? readFD.close()
+            try? writeFD.close()
+            throw error
         }
-        return writeFD
+        descriptor = writeFD
+        (finished, continuation) = AsyncStream.makeStream(of: Never.self)
+        Task { [progress, continuation] in
+            while let next = try? await input.read() {
+                progress.withValue {
+                    $0.chunks += 1
+                    $0.isWriting = true
+                }
+                output.write(next, stream, false)
+                progress.withValue { $0.isWriting = false }
+            }
+            continuation.finish()
+            await input.close()
+            try? readFD.close()
+        }
+    }
+
+    /// Waits for everything that the subprocess wrote to be forwarded. Call this once it exits.
+    ///
+    /// Any processes that the subprocess left running could hold the descriptor open indefinitely, so this
+    /// stops waiting if nothing has been written for `gracePeriod`. Their output is still forwarded.
+    func finish(gracePeriod: Duration = .seconds(2)) async {
+        let timeout = Task {
+            var previous: Int?
+            while true {
+                let current = progress.value
+                if !current.isWriting, current.chunks == previous { break }
+                previous = current.chunks
+                try await Task.sleep(for: gracePeriod)
+            }
+            continuation.finish()
+        }
+        // an unstructured task, so that we still wait if we've been cancelled
+        await Task { for await _ in finished {} }.value
+        timeout.cancel()
     }
 }
 
