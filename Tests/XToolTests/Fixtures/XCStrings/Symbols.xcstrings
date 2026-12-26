@@ -1,0 +1,257 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "": {
+      "extractionState": "manual"
+    },
+    " ": {
+      "extractionState": "manual"
+    },
+    "%%escaped": {
+      "extractionState": "manual"
+    },
+    "1": {
+      "extractionState": "manual"
+    },
+    "123start": {
+      "extractionState": "manual"
+    },
+    "9lives": {
+      "extractionState": "manual"
+    },
+    "Dup": {
+      "extractionState": "manual"
+    },
+    "Key With Spaces-and_dashes": {
+      "extractionState": "manual"
+    },
+    "Type": {
+      "extractionState": "manual"
+    },
+    "UPPER_CASE": {
+      "extractionState": "manual"
+    },
+    "_leading": {
+      "extractionState": "manual"
+    },
+    "a b  c": {
+      "extractionState": "manual"
+    },
+    "auto": {},
+    "camelCaseKey": {
+      "extractionState": "manual"
+    },
+    "class": {
+      "extractionState": "manual"
+    },
+    "default": {
+      "extractionState": "manual"
+    },
+    "devvar": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "variations": {
+            "device": {
+              "mac": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Click %@"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Tap %@"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "dup": {
+      "extractionState": "manual"
+    },
+    "empty en": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": ""
+          }
+        }
+      }
+    },
+    "fr only": {
+      "extractionState": "manual",
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seulement %@"
+          }
+        }
+      }
+    },
+    "gap": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%3$u %1$@"
+          }
+        }
+      }
+    },
+    "migrated": {
+      "extractionState": "migrated"
+    },
+    "multi": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ vs %lld"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%2$lld %1$@ %3$d"
+          }
+        }
+      }
+    },
+    "plainManual": {
+      "comment": "A plain\nmanual string",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plain"
+          }
+        }
+      }
+    },
+    "plural.items": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld item"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld items"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "positional": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%2$@ then %1$@"
+          }
+        }
+      }
+    },
+    "quote": {
+      "comment": "Has \"quotes\" and \\backslash */ end",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "say \"hi\" \\ ☃\n\t"
+          }
+        }
+      }
+    },
+    "self": {
+      "extractionState": "manual"
+    },
+    "snake_case_key": {
+      "extractionState": "manual"
+    },
+    "sub": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ has %#@n@"
+          },
+          "substitutions": {
+            "n": {
+              "argNum": 2,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg n"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%arg ns"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "trailing_": {
+      "extractionState": "manual"
+    },
+    "types %ld %u %lu %llu %f %lf %g %d %@": {
+      "extractionState": "manual"
+    },
+    "unsupported %c": {
+      "extractionState": "manual"
+    },
+    "with args": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hello %@, you are %lld years and %.2f %d"
+          }
+        }
+      }
+    },
+    "with.dots.in.it": {
+      "extractionState": "manual"
+    },
+    "x-y": {
+      "extractionState": "manual"
+    },
+    "émoji 🎉 key": {
+      "extractionState": "manual"
+    }
+  },
+  "version": "1.0"
+}
