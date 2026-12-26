@@ -1,3 +1,5 @@
+import Dependencies
+import XInputTracking
 import Foundation
 import OrderedCollections
 import XcodeProjects
@@ -88,8 +90,11 @@ public struct XcodePIFBuilder: Sendable {
         }
         for project in projects.values {
             for reference in project.references {
-                guard case .file = reference.reference, let url = reference.url,
-                      FileManager.default.fileExists(atPath: url.appending(path: "Package.swift").path) else { continue }
+                guard case .file = reference.reference, let url = reference.url else { continue }
+                let manifest = url.appending(path: "Package.swift")
+                @Dependency(\.inputRecorder) var inputRecorder
+                inputRecorder?.recordProbe(manifest.path)
+                guard FileManager.default.fileExists(atPath: manifest.path) else { continue }
                 let path = url.standardizedFileURL.resolvingSymlinksInPath().path
                 if let index = localIndices[path] {
                     result[index].isRoot = true

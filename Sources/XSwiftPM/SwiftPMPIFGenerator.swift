@@ -1,5 +1,5 @@
 @_spi(SwiftPMInternal) internal import Basics
-internal import PackageGraph
+@preconcurrency internal import PackageGraph
 internal import PackageLoading
 internal import PackageModel
 internal import SPMBuildCore
@@ -9,6 +9,7 @@ internal import struct TSCUtility.Version
 internal import Workspace
 import Dependencies
 import Foundation
+import XInputTracking
 import XUtils
 
 /// A package graph's PIF, and information about it that the PIF doesn't capture.
@@ -23,6 +24,9 @@ package struct GeneratedPIF: Sendable {
 /// Resolves a package graph and generates its PIF using SwiftPM in-process.
 ///
 /// This is equivalent to `swift package dump-pif --experimental-build-dylibs-as-frameworks`.
+///
+/// If there's an input recorder (`@Dependency(\.inputRecorder)`), this records the files in
+/// local packages that the PIF depends on.
 package struct SwiftPMPIFGenerator: Sendable {
     /// Stands in for the directory containing host tools (e.g. executables used by build tool plugins).
     ///
@@ -92,8 +96,8 @@ package struct SwiftPMPIFGenerator: Sendable {
         location: Workspace.Location,
         xcode: XcodePackageIntegration? = nil
     ) async throws -> GeneratedPIF {
-        let fileSystem = Basics.localFileSystem
-        try fileSystem.createDirectory(location.scratchDirectory, recursive: true)
+        let localFileSystem = Basics.localFileSystem
+        try localFileSystem.createDirectory(location.scratchDirectory, recursive: true)
         let lock = try Self.lockScratchDirectory(location.scratchDirectory)
         defer { lock.unlock() }
 
@@ -109,12 +113,19 @@ package struct SwiftPMPIFGenerator: Sendable {
                 Basics.AbsolutePath(validating: swiftTool.deletingLastPathComponent().path),
                 environment: environment,
                 observabilityScope: scope,
-                fileSystem: fileSystem
+                fileSystem: localFileSystem
             ),
             environment: environment,
             observabilityScope: scope,
-            fileSystem: fileSystem
+            fileSystem: localFileSystem
         )
+
+        // Record into a separate recorder, so that we can drop files that don't belong to local packages.
+        @Dependency(\.inputRecorder) var outerRecorder
+        let recorder = outerRecorder.map { _ in InputRecorder() }
+        let fileSystem: any Basics.FileSystem = recorder.map {
+            RecordingFileSystem(base: localFileSystem, recorder: $0)
+        } ?? localFileSystem
 
         let context = Context(
             fileSystem: fileSystem,
@@ -126,16 +137,26 @@ package struct SwiftPMPIFGenerator: Sendable {
             xcode: xcode
         )
 
+        var graph: ModulesGraph?
+        defer {
+            if let recorder {
+                outerRecorder?.merge(Self.localInputs(
+                    recorder.inputs, rootInput: rootInput, graph: graph, location: location
+                ))
+            }
+        }
+
         // the workspace only holds a weak reference to its delegate
         let workspaceDelegate = WorkspaceOutputDelegate()
-        let graph = try await context.makeWorkspace(delegate: workspaceDelegate).loadPackageGraph(
+        let loadedGraph = try await context.makeWorkspace(delegate: workspaceDelegate).loadPackageGraph(
             rootInput: rootInput,
             observabilityScope: scope
         )
         withExtendedLifetime(workspaceDelegate) {}
+        graph = loadedGraph
         try Self.checkErrors(scope, "Failed to load package graph.")
 
-        let result = try await context.generatePIF(graph: graph)
+        let result = try await context.generatePIF(graph: loadedGraph)
         try Self.checkErrors(scope, "Failed to generate package PIF.")
         var headers: [String: Set<String>] = [:]
         var doccCatalogs: [String: Set<String>] = [:]
@@ -149,6 +170,88 @@ package struct SwiftPMPIFGenerator: Sendable {
             }
         }
         return GeneratedPIF(pif: Data(result.pif.utf8), headers: headers, doccCatalogs: doccCatalogs)
+    }
+
+    /// The inputs that belong to local packages: the ones a user might edit.
+    ///
+    /// Remote packages only change when they're re-resolved, which changes the resolved file.
+    /// But their checkouts can be deleted, so the inputs also record that they exist.
+    private static func localInputs(
+        _ inputs: RecordedInputs,
+        rootInput: PackageGraphRootInput,
+        graph: ModulesGraph?,
+        location: Workspace.Location
+    ) -> RecordedInputs {
+        let packages = PackageLocations(rootInput: rootInput, graph: graph, location: location)
+        let scratch = location.scratchDirectory
+        let edits = location.editsDirectory
+        func isDownloaded(_ path: Basics.AbsolutePath) -> Bool {
+            path.isDescendantOfOrEqual(to: scratch) && !path.isDescendantOfOrEqual(to: edits)
+        }
+        let manifestFilter = PackageManifestFilter()
+        // A local package that fails to load isn't in the graph, but fixing it should trigger a reload.
+        // If it's missing altogether, SwiftPM only looks for its manifests.
+        let manifests = (Array(inputs.contents.keys) + inputs.probes.keys)
+            .compactMap { try? Basics.AbsolutePath(validating: $0) }
+            .filter { manifestFilter.includes($0.basename) && !isDownloaded($0) }
+        let roots = packages.roots.union(manifests.map(\.parentDirectory))
+        var result = inputs.filter { pathString in
+            guard let path = try? Basics.AbsolutePath(validating: pathString) else { return false }
+            if path == location.resolvedVersionsFile { return true }
+            if isDownloaded(path) { return false }
+            return roots.contains { path.isDescendantOfOrEqual(to: $0) }
+        }
+        // SwiftPM lists the package root to find version-specific manifests. Unless a module lives
+        // in the root, those are the only entries that matter.
+        for root in roots where !packages.rootsWithModules.contains(root) {
+            let listing = RecordedInputs.Listing(path: root.pathString, filter: .visible)
+            guard let entries = result.listings.removeValue(forKey: listing) else { continue }
+            let manifests = RecordedInputs.Listing(path: root.pathString, filter: manifestFilter)
+            // not a subscript, which would drop the listing if the directory couldn't be listed (`nil`)
+            result.listings.updateValue(entries.map { $0.filter(manifestFilter.includes) }, forKey: manifests)
+        }
+        for path in packages.downloads where result.probes[path.pathString] == nil {
+            result.probes[path.pathString] = RecordedInputs.PathKind(path: path.pathString)
+        }
+        result.removeRedundantProbes()
+        return result
+    }
+
+    /// Where the packages in a graph live.
+    private struct PackageLocations {
+        /// Local packages: the ones a user might edit.
+        var roots: Set<Basics.AbsolutePath>
+        /// Local packages with a module in their root directory.
+        var rootsWithModules: Set<Basics.AbsolutePath> = []
+        /// Downloaded files that the PIF refers to: remote package checkouts and binary artifacts.
+        ///
+        /// The resolved file pins their contents, but they can still be deleted (e.g. along with the
+        /// scratch directory).
+        var downloads: Set<Basics.AbsolutePath> = []
+
+        init(rootInput: PackageGraphRootInput, graph: ModulesGraph?, location: Workspace.Location) {
+            roots = Set(rootInput.packages)
+            for dependency in rootInput.dependencies {
+                if case .fileSystem(let settings) = dependency { roots.insert(settings.path) }
+            }
+            for package in graph?.packages ?? [] {
+                for module in package.modules {
+                    if let binary = module.underlying as? BinaryModule { downloads.insert(binary.artifactPath) }
+                    if module.underlying.path == package.path { rootsWithModules.insert(package.path) }
+                }
+                switch package.manifest.packageKind {
+                case .root, .fileSystem:
+                    roots.insert(package.path)
+                case .localSourceControl, .remoteSourceControl, .registry:
+                    // edited packages are checked out into the edits directory
+                    if package.path.isDescendantOfOrEqual(to: location.editsDirectory) {
+                        roots.insert(package.path)
+                    } else {
+                        downloads.insert(package.path)
+                    }
+                }
+            }
+        }
     }
 
     /// Mirrors the configuration that the SwiftPM CLI (`SwiftCommandState`) uses by default.

@@ -1,3 +1,4 @@
+import XInputTracking
 import Foundation
 import SwiftBuild
 import XcodePIFConversion
@@ -70,6 +71,12 @@ struct ProjectSnapshot: Sendable {
     let basePIF: XPIF.Container
     let schemes: Schemes
     var sources = SourceMetadata()
+    /// Increases with each snapshot of a project that ``ProjectModel`` loads.
+    var generation = 0
+    /// The files that the snapshot was loaded from.
+    ///
+    /// If any of them change, the snapshot is stale.
+    var inputs = RecordedInputs()
 
     var directory: URL { project.base.rootDirectory }
 

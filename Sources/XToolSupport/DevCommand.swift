@@ -76,15 +76,12 @@ struct PackOperation {
 
         await project.tryEnsureLSPConfig()
 
-        let snapshot = try await withDependencies {
-            $0.swiftPMPIFDumper.disableManifestSandbox = buildOptions.disableSandbox
-        } operation: {
-            try await project.load()
-        }
-        let build = try await ConfiguredBuild(
-            snapshot: snapshot, parameters: ConfiguredBuild.Parameters(hotReloadable: hotReloadable)
+        @Dependency(\.projectStore) var projectStore
+        let model = try await projectStore.model(
+            directory: directory,
+            options: ProjectModel.Options(disableSandbox: buildOptions.disableSandbox)
         )
-        defer { await build.close() }
+        let build = try await model.configuredBuild(for: ConfiguredBuild.Parameters(hotReloadable: hotReloadable))
         let result = try await build.withScope(scope) { scoped in
             try await ProjectBuildOperation(build: scoped, verbose: buildOptions.verbose).run()
         }

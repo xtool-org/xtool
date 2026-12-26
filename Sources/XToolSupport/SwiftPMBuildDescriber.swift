@@ -1,3 +1,4 @@
+import XInputTracking
 import XCLIUtils
 import XPIF
 import Foundation
@@ -49,7 +50,7 @@ struct SwiftPMBuildDescriber {
         let temporaryDirectory = root.appending(path: "xtool/.xtool-tmp")
         try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
         let source = temporaryDirectory.appending(path: "empty.c")
-        try writeIfChanged(Data(), to: source)
+        try writeGeneratedFile(Data(), to: source)
 
         for product in products {
             if product.packageProduct.productType == .staticArchive {
@@ -129,7 +130,8 @@ struct SwiftPMBuildDescriber {
             let directory = root.appending(path: "xtool/.xtool-tmp/\(product.targetName)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let infoPath = directory.appending(path: "Info.plist")
-            try writeIfChanged(PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0), to: infoPath)
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try writeGeneratedFile(data, to: infoPath)
             settings[.INFOPLIST_FILE] = infoPath.path
         }
         // Swift Build specializes the app or extension for the build request's run destination.
@@ -169,6 +171,7 @@ struct SwiftPMBuildDescriber {
             let url = URL(fileURLWithPath: path, relativeTo: root).standardizedFileURL
             guard visited.insert(url.path).inserted else { return nil }
             var isDirectory: ObjCBool = false
+            d.inputRecorder?.recordProbe(url.path)
             _ = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
             let id: XPIF.GUID = "\(product.targetGUID):resource:\(index)"
             let reference = project.mainGroup.addFileReference { _ in
@@ -179,7 +182,11 @@ struct SwiftPMBuildDescriber {
         }
     }
 
-    private func writeIfChanged(_ data: Data, to url: URL) throws {
+    /// Writes a file that the PIF refers to, unless it's already up to date.
+    private func writeGeneratedFile(_ data: Data, to url: URL) throws {
+        // If the file is deleted (e.g. along with the rest of the output directory), the project has to be
+        // reloaded to generate it again.
+        d.inputRecorder?.recordContents(url.path, data: data)
         guard (try? Data(contentsOf: url)) != data else { return }
         try data.write(to: url)
     }

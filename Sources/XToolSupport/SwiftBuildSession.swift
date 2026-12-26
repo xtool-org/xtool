@@ -5,12 +5,12 @@ import SwiftBuild
 import Foundation
 import Dependencies
 
-/// A Swift Build service and session.
+/// A Swift Build session, on the process's shared service (see ``SwiftBuildServiceProvider``).
 ///
 /// This knows nothing about xtool projects; see ``ConfiguredBuild`` for that.
 actor SwiftBuildSession {
-    let service: SWBBuildService
     nonisolated let session: SWBBuildServiceSession
+    private let serviceProvider: SwiftBuildServiceProvider
 
     #if !os(macOS)
     nonisolated let darwinToolchain: DarwinToolchain
@@ -38,10 +38,18 @@ actor SwiftBuildSession {
         }
         #endif
 
-        self.service = try await SWBBuildService(
-            connectionMode: .xtool,
-        )
+        @Dependency(\.swiftBuildServiceProvider) var serviceProvider
+        self.serviceProvider = serviceProvider
+        let service = try await serviceProvider.acquire()
+        do {
+            self.session = try await Self.createSession(service: service)
+        } catch {
+            await serviceProvider.release()
+            throw error
+        }
+    }
 
+    private static func createSession(service: SWBBuildService) async throws -> SWBBuildServiceSession {
         Signposter.track("Creating build session")
 
         #if os(macOS)
@@ -70,7 +78,7 @@ actor SwiftBuildSession {
                 d.out.print(diagnostic)
             }
         }
-        self.session = try result.get()
+        return try result.get()
     }
 
     /// Must call this before deinit. Idempotent.
@@ -84,7 +92,7 @@ actor SwiftBuildSession {
             d.out.print("Error closing build session: \(error)")
         }
 
-        await service.close()
+        await serviceProvider.release()
     }
 
     /// Replaces the session's workspace with `container`.
