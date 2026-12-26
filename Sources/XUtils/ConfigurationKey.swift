@@ -44,6 +44,7 @@ package struct ConfigurationKey: Hashable, Sendable, CustomStringConvertible {
     // Read when creating HTTP clients, which are shared by the whole process.
     package static let disableTLSValidation = Self("XTL_DISABLE_TLS_VALIDATION", kind: .persistentConfig)
     package static let httpProxy = Self("XTL_HTTP_PROXY", kind: .persistentConfig)
+    package static let idleTimeout = Self("XTL_IDLE_TIMEOUT", kind: .persistentConfig)
     package static let oamTarball = Self("XTL_OAM_TARBALL", kind: .transientConfig)
     package static let omnisetteURL = Self("XTL_OMNISETTE_URL", kind: .transientConfig)
     package static let signpost = Self("XTL_SIGNPOST", kind: .transientConfig)
@@ -53,6 +54,11 @@ package struct ConfigurationKey: Hashable, Sendable, CustomStringConvertible {
     package static let xtoolTemporaryDirectory = Self("XTL_TMPDIR", kind: .transientConfig)
 
     // Part of the build environment used by SWB and other dependencies
+    #if os(macOS)
+    // Selects the Xcode to build with. Not on Linux, where Swift Build would search it for platforms
+    // (duplicating ours) and tools (which are Mach-Os).
+    package static let developerDirectory = Self("DEVELOPER_DIR", kind: .build)
+    #endif
     package static let home = Self("HOME", kind: .build)
     package static let logName = Self("LOGNAME", kind: .build)
     package static let temporaryDirectory = Self("TMPDIR", kind: .build)

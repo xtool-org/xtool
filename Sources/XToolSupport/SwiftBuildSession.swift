@@ -27,15 +27,7 @@ actor SwiftBuildSession {
         and then install it with
           xtool xcode install <path to Xcode.xip or Xcode.app>
         """))
-        let toolsetPath = darwinToolchain.binDirectory.path
-        // swb looks here for tools first...
-        setenv("__XCODE_BUILT_PRODUCTS_DIR_PATHS", toolsetPath, 1)
-        // ...but also provide PATH as a fallback for nested tool invocations
-        setenv("PATH", "\(toolsetPath):\(d.rawProcessEnvironment["PATH"] ?? "")", 1)
-        setenv("XCODE_EXTRA_PLATFORM_FOLDERS", xcode.platformsDirectory.path, 1)
-        if let executablePath = Bundle.main.executablePath {
-            setenv("XTL_LOOPBACK_PATH", executablePath, 1)
-        }
+        DarwinBuildEnvironment.apply(toolchain: darwinToolchain, xcode: xcode)
         #endif
 
         @Dependency(\.swiftBuildServiceProvider) var serviceProvider

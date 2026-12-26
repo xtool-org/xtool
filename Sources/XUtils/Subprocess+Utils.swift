@@ -67,6 +67,16 @@ nonisolated(nonsending) public func withXToolOutput<R>(
     )
 }
 
+extension Executable {
+    /// Finds this executable in the `PATH` that the current command was invoked with.
+    ///
+    /// Use this for tools that the user chooses. The process's own `PATH` might be the one that builds use.
+    package func resolveInCommandPath() async throws -> FilePath {
+        @Dependency(\.rawCommandEnvironment) var environment
+        return try await resolveExecutablePath(in: environment.subprocessEnvironment)
+    }
+}
+
 extension ProcessEnvironment {
     /// These variables, as the whole environment of a subprocess.
     package var subprocessEnvironment: Environment {
