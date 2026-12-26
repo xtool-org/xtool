@@ -20,17 +20,20 @@ public struct XcodeScheme: Sendable {
 
     public let name: String
     public let buildTargets: [TargetReference]
+    public let testTargets: [TargetReference]?
     public let runnable: TargetReference?
     public let buildImplicitDependencies: Bool
 
     public init(
         name: String,
         buildTargets: [TargetReference],
+        testTargets: [TargetReference]? = nil,
         runnable: TargetReference?,
         buildImplicitDependencies: Bool = true,
     ) {
         self.name = name
         self.buildTargets = buildTargets
+        self.testTargets = testTargets
         self.runnable = runnable
         self.buildImplicitDependencies = buildImplicitDependencies
     }
@@ -86,6 +89,19 @@ public struct XcodeScheme: Sendable {
         buildTargets = try (scheme.buildAction?.buildActionEntries ?? [])
             .filter { $0.buildFor.contains(.running) }
             .map { try reference($0.buildableReference) }
+        let hasTestAction = Self.hasTestActionElement(in: url)
+        if let testables = scheme.testAction?.testables, !testables.isEmpty {
+            testTargets = try testables
+                .filter { !$0.skipped }
+                .map { try reference($0.buildableReference) }
+        } else if hasTestAction {
+            testTargets = []
+        } else {
+            let testingEntries = try (scheme.buildAction?.buildActionEntries ?? [])
+                .filter { $0.buildFor.contains(.testing) && !$0.buildFor.contains(.running) }
+                .map { try reference($0.buildableReference) }
+            testTargets = testingEntries.isEmpty ? nil : testingEntries
+        }
         buildImplicitDependencies = scheme.buildAction?.buildImplicitDependencies ?? true
         if let runnable = scheme.launchAction?.runnable {
             guard runnable is XCScheme.BuildableProductRunnable, let target = runnable.buildableReference else {
@@ -124,7 +140,15 @@ public struct XcodeScheme: Sendable {
                 parallelizeBuild: true,
                 buildImplicitDependencies: buildImplicitDependencies,
             ),
-            testAction: XCScheme.TestAction(buildConfiguration: "Debug", macroExpansion: nil),
+            testAction: testTargets.map { targets in
+                XCScheme.TestAction(
+                    buildConfiguration: "Debug",
+                    macroExpansion: nil,
+                    testables: targets.map {
+                        XCScheme.TestableReference(skipped: false, buildableReference: reference($0))
+                    }
+                )
+            },
             launchAction: XCScheme.LaunchAction(runnable: runnable, buildConfiguration: "Debug"),
             profileAction: XCScheme.ProfileAction(runnable: runnable, buildConfiguration: "Release"),
             analyzeAction: XCScheme.AnalyzeAction(buildConfiguration: "Debug"),
@@ -152,6 +176,14 @@ public struct XcodeScheme: Sendable {
         let common = zip(baseComponents, components).prefix { $0 == $1 }.count
         let parents = Array(repeating: "..", count: baseComponents.count - common)
         return (parents + components.dropFirst(common)).joined(separator: "/")
+    }
+
+    /// Distinguishes an absent `<TestAction>` from an explicitly present (possibly empty) one.
+    /// `XCScheme` unconditionally constructs `testAction` even when the element is missing in XML.
+    private static func hasTestActionElement(in url: URL) -> Bool {
+        guard let xml = try? String(contentsOf: url, encoding: .utf8) else { return false }
+        let withoutComments = xml.replacing(/<!--[\s\S]*?-->/, with: "")
+        return withoutComments.contains(/<TestAction(?:\s|>|\/)/)
     }
 
     public struct SchemeError: Error, CustomStringConvertible {

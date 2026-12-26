@@ -184,7 +184,133 @@ struct XcodeSchemeTests {
     @Test func parsesCLIOptions() throws {
         expectNoDifference(try DevBuildCommand.parse(["--scheme", "Secondary"]).packOptions.scheme, "Secondary")
         expectNoDifference(try DevRunCommand.parse(["--scheme", "Primary"]).packOptions.scheme, "Primary")
+        expectNoDifference(try DevTestCommand.parse(["--scheme", "Primary"]).packOptions.scheme, "Primary")
         expectNoDifference(try DevBSPCommand.parse(["--scheme", "Secondary"]).scheme, "Secondary")
+    }
+
+    @Test(arguments: [true, false])
+    func roundTripsTestTargetsInScheme(shared: Bool) throws {
+        let temporary = try TemporaryDirectory(name: "SchemeTestTargets")
+        let project = temporary.url.appending(path: "App.xcodeproj")
+        let appRef = XcodeScheme.TargetReference(
+            projectURL: project,
+            objectID: "A50000000000000000000001",
+            name: "App",
+            buildableName: "App.app",
+        )
+        let testRef = XcodeScheme.TargetReference(
+            projectURL: project,
+            objectID: "A50000000000000000000002",
+            name: "AppTests",
+            buildableName: "AppTests.xctest",
+        )
+        let original = XcodeScheme(
+            name: "WithTests",
+            buildTargets: [appRef],
+            testTargets: [testRef],
+            runnable: appRef,
+        )
+        try original.write(in: project, shared: shared)
+        let loaded = try XcodeScheme(named: "WithTests", containers: [project])
+        expectNoDifference(loaded.testTargets?.map(\.objectID), ["A50000000000000000000002"])
+        expectNoDifference(loaded.testTargets?.map(\.buildableName), ["AppTests.xctest"])
+    }
+
+    @Test func distinguishesAllSkippedTestablesFromAbsentTestConfiguration() throws {
+        let temporary = try TemporaryDirectory(name: "SchemeSkippedTests")
+        let project = temporary.url.appending(path: "App.xcodeproj")
+        let sharedDir = project.appending(path: "xcshareddata/xcschemes")
+        try FileManager.default.createDirectory(at: sharedDir, withIntermediateDirectories: true)
+
+        let skippedXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <Scheme version="1.7">
+          <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES">
+            <BuildActionEntries>
+              <BuildActionEntry buildForRunning="YES" buildForTesting="YES">
+                <BuildableReference
+                  BuildableIdentifier="primary"
+                  BlueprintIdentifier="A50000000000000000000001"
+                  BuildableName="App.app"
+                  BlueprintName="App"
+                  ReferencedContainer="container:App.xcodeproj"/>
+              </BuildActionEntry>
+              <BuildActionEntry buildForRunning="NO" buildForTesting="YES">
+                <BuildableReference
+                  BuildableIdentifier="primary"
+                  BlueprintIdentifier="A50000000000000000000002"
+                  BuildableName="AppTests.xctest"
+                  BlueprintName="AppTests"
+                  ReferencedContainer="container:App.xcodeproj"/>
+              </BuildActionEntry>
+            </BuildActionEntries>
+          </BuildAction>
+          <TestAction buildConfiguration="Debug">
+            <Testables>
+              <TestableReference skipped="YES">
+                <BuildableReference
+                  BuildableIdentifier="primary"
+                  BlueprintIdentifier="A50000000000000000000002"
+                  BuildableName="AppTests.xctest"
+                  BlueprintName="AppTests"
+                  ReferencedContainer="container:App.xcodeproj"/>
+              </TestableReference>
+            </Testables>
+          </TestAction>
+          <LaunchAction buildConfiguration="Debug">
+            <BuildableProductRunnable runnableDebuggingMode="0">
+              <BuildableReference
+                BuildableIdentifier="primary"
+                BlueprintIdentifier="A50000000000000000000001"
+                BuildableName="App.app"
+                BlueprintName="App"
+                ReferencedContainer="container:App.xcodeproj"/>
+            </BuildableProductRunnable>
+          </LaunchAction>
+        </Scheme>
+        """
+        try skippedXML.write(to: sharedDir.appending(path: "SkippedTests.xcscheme"), atomically: true, encoding: .utf8)
+
+        let skipped = try XcodeScheme(named: "SkippedTests", containers: [project])
+        #expect(skipped.testTargets?.isEmpty == true)
+
+        let primary = try XcodeScheme(
+            named: "Primary",
+            containers: [projects().appending(path: "App.xcodeproj")],
+        )
+        #expect(primary.testTargets == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func roundTripsAbsentAndEmptyTestTargetsInScheme(shared: Bool) throws {
+        let temporary = try TemporaryDirectory(name: "SchemeAbsentAndEmptyTests")
+        let project = temporary.url.appending(path: "App.xcodeproj")
+        let appRef = XcodeScheme.TargetReference(
+            projectURL: project,
+            objectID: "A50000000000000000000001",
+            name: "App",
+            buildableName: "App.app",
+        )
+
+        let absent = XcodeScheme(
+            name: "AbsentTests",
+            buildTargets: [appRef],
+            testTargets: nil,
+            runnable: appRef,
+        )
+        try absent.write(in: project, shared: shared)
+        let loadedAbsent = try XcodeScheme(named: "AbsentTests", containers: [project])
+        #expect(loadedAbsent.testTargets == nil)
+
+        let empty = XcodeScheme(
+            name: "EmptyTests",
+            buildTargets: [appRef],
+            testTargets: [],
+            runnable: appRef,
+        )
+        try empty.write(in: project, shared: shared)
+        let loadedEmpty = try XcodeScheme(named: "EmptyTests", containers: [project])
+        #expect(loadedEmpty.testTargets?.isEmpty == true)
     }
 
     // TODO: needs an installed Darwin SDK on Linux

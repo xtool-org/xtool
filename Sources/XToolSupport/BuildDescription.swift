@@ -2,6 +2,11 @@ import Foundation
 import SwiftBuild
 import XPIF
 
+enum BuildPurpose: Sendable, Equatable {
+    case run
+    case test
+}
+
 struct BuildDescription {
     var directory: URL
     /// The project's PIF, before any adjustments that depend on the build service.
@@ -10,10 +15,12 @@ struct BuildDescription {
     var basePIF: XPIF.Container
     var configuration: BuildConfiguration
     var triple: String
+    var purpose: BuildPurpose = .run
     var hotReloadable = false
 
     struct TargetSelection {
         var application: XPIF.GUID
+        var unitTest: XPIF.GUID?
         var buildTargets: [XPIF.GUID]
         var buildImplicitDependencies: Bool
     }
