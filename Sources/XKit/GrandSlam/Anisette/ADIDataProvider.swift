@@ -241,7 +241,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
     }
 
     private static var providerID: String? {
-        "mac-omnisette"
+        "mac-omnisette-v2"
     }
 
     public var providerID: String? { Self.providerID }

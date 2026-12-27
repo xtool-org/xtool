@@ -4,7 +4,7 @@ import Dependencies
 struct OmnisetteADIProvider: RawADIProvider {
     @Dependency(\.httpClient) private var client
 
-    private static let baseDefaultURL = URL(string: "https://ani.sidestore.io")!
+    private static let baseDefaultURL = URL(string: "https://mac-ani.jkcoxson.com")!
     private static var defaultURL: URL {
         if let url = ProcessInfo.processInfo.environment["XTL_OMNISETTE_URL"], let baseURL = URL(string: url) {
             return baseURL
@@ -45,7 +45,7 @@ struct OmnisetteADIProvider: RawADIProvider {
         ).body
         let clientInfo = try Self.decoder.decode(ClientInfo.self, from: body)
         return ClientInfoWithUserAgent(
-            clientInfo: clientInfo.clientInfo,
+            clientInfo: clientInfo.clientInfo.replacing("<macOS;", with: "<Mac OS X;"),
             akdUserAgent: clientInfo.userAgent,
         )
     }
@@ -92,11 +92,32 @@ struct OmnisetteADIProvider: RawADIProvider {
             adiPb: provisioningInfo
         ))
         let response = try await client.makeRequest(request, body: body).body
-        let decoded = try Self.decoder.decode(Response.self, from: response)
+        let decoded: Response
+        do {
+            decoded = try Self.decoder.decode(Response.self, from: response)
+        } catch {
+            throw DecodeError(
+                original: error,
+                response: String(data: response, encoding: .utf8) ?? "<bad response>"
+            )
+        }
         if let rinfo = UInt64(decoded.rinfo) {
             routingInfo = rinfo
         }
         return (decoded.machineID, decoded.otp)
+    }
+
+    struct DecodeError: Error, CustomStringConvertible {
+        let original: Error
+        let response: String
+
+        var description: String {
+            """
+            Failed to decode Omnisette response
+              Underlying: \(original)
+              Body: \(response)
+            """
+        }
     }
 }
 

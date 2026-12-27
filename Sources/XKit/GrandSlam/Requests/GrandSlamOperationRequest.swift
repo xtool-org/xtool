@@ -81,6 +81,7 @@ extension GrandSlamOperationRequest {
             "pbe": false,
             "prkgen": true,
             "svct": "iCloud",
+            "capp": "Xcode",
             "loc": Locale.current.identifier
         ]
         clientData.merge(anisetteData.dictionary) { _, b in b }
