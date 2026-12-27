@@ -20,6 +20,9 @@ public protocol AnisetteDataProvider: Sendable {
 
     // This is a suggestion and not a requirement.
     func resetProvisioning() async
+    /// Discards the current anisette identity entirely so that the next
+    /// fetch provisions a new one. Defaults to `resetProvisioning()`.
+    func resetIdentity() async
     func provisioningData() -> ProvisioningData?
 
     func deviceInfo() async throws -> DeviceInfo
@@ -37,6 +40,7 @@ extension AnisetteDataProvider {
     public var providerID: String? { nil }
     public func provisioningData() -> ProvisioningData? { nil }
     public func resetProvisioning() async {}
+    public func resetIdentity() async { await resetProvisioning() }
 }
 
 extension DependencyValues {

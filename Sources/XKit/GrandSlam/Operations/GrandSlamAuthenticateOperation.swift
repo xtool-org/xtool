@@ -8,6 +8,7 @@
 
 import Foundation
 import Crypto
+import Dependencies
 
 struct GrandSlamAuthenticateOperation {
 
@@ -72,7 +73,7 @@ struct GrandSlamAuthenticateOperation {
 
         let publicKey = srpClient.publicKey()
         let initRequest = GrandSlamAuthInitRequest(username: username, publicKey: publicKey)
-        let initResponse = try await client.send(initRequest)
+        let initResponse = try await sendInit(initRequest)
 
         srpClient.add(string: "|")
         srpClient.add(string: initResponse.selectedProtocol.rawValue)
@@ -124,6 +125,33 @@ struct GrandSlamAuthenticateOperation {
 
     func authenticate() async throws -> GrandSlamLoginData {
         try await authenticate(isRetry: false)
+    }
+
+    /// How many anisette identities to offer Apple before giving up on -29004.
+    /// Since late December 2026 Apple refuses most freshly provisioned
+    /// identities at `init` with -29004 ("possible environment mismatch"),
+    /// before looking at the account, and never changes its mind about one.
+    /// The only way on is another identity (cf. SideInstaller v2.7.1, which
+    /// offers 20 per server). An accepted identity is kept for later logins.
+    private static let maxIdentities = 20
+
+    private func sendInit(
+        _ request: GrandSlamAuthInitRequest
+    ) async throws -> GrandSlamAuthInitRequest.Value {
+        @Dependency(\.anisetteDataProvider) var anisetteDataProvider
+        var identity = 1
+        while true {
+            do {
+                return try await client.send(request)
+            } catch let error as GrandSlamOperationError
+                where error.code == -29004 && identity < Self.maxIdentities {
+                identity += 1
+                FileHandle.standardError.write(Data(
+                    "Apple refused this anisette identity (-29004); trying a new one (\(identity)/\(Self.maxIdentities))...\n".utf8
+                ))
+                await anisetteDataProvider.resetIdentity()
+            }
+        }
     }
 
 }

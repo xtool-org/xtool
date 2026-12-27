@@ -82,8 +82,15 @@ public struct ADIDataProvider: AnisetteDataProvider {
     @Dependency(\.httpClient) var httpClient
 
     private let lookupManager = GrandSlamLookupManager()
-    private let localUserUID: UUID
-    private let localUserID: String
+    // Shared between copies so that `resetIdentity()` takes effect everywhere.
+    private let localUser: LockIsolated<UUID>
+    private var localUserUID: UUID { localUser.value }
+    // localUserID = SHA256(local user UID)
+    private var localUserID: String {
+        SHA256.hash(data: Data(localUserUID.uuidString.utf8))
+            .map { String(format: "%02X", $0) }
+            .joined()
+    }
 
     private let _clientInfo = LockIsolated<ClientInfoWithUserAgent?>(nil)
 
@@ -92,16 +99,12 @@ public struct ADIDataProvider: AnisetteDataProvider {
 
         if let localUserUIDString = try? storage.string(forKey: Self.localUserUIDKey),
            let localUserUID = UUID(uuidString: localUserUIDString) {
-            self.localUserUID = localUserUID
+            self.localUser = LockIsolated(localUserUID)
         } else {
             let localUserUID = UUID()
             try? storage.setString(localUserUID.uuidString, forKey: Self.localUserUIDKey)
-            self.localUserUID = localUserUID
+            self.localUser = LockIsolated(localUserUID)
         }
-        // localUserID = SHA256(local user UID)
-        self.localUserID = SHA256.hash(data: Data(localUserUID.uuidString.utf8))
-            .map { String(format: "%02X", $0) }
-            .joined()
 
         if (try? storage.string(forKey: Self.providerIDKey)) != Self.providerID {
             self.resetProvisioning()
@@ -238,6 +241,15 @@ public struct ADIDataProvider: AnisetteDataProvider {
     public func resetProvisioning() {
         try? storage.setData(nil, forKey: Self.provisioningKey)
         try? storage.setString(nil, forKey: Self.routingInfoKey)
+    }
+
+    /// Forgets the provisioning data and picks a new local user UID, so that
+    /// the next request is provisioned as a brand-new anisette identity.
+    public func resetIdentity() {
+        resetProvisioning()
+        let newUID = UUID()
+        try? storage.setString(newUID.uuidString, forKey: Self.localUserUIDKey)
+        localUser.setValue(newUID)
     }
 
     private static var providerID: String? {
