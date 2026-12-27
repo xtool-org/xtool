@@ -67,6 +67,15 @@ public actor IntegratedInstaller {
         }
     }
 
+    private func flushQueuedUpdates() async {
+        while let pending = updateTask.withValue({ $0 }) {
+            await pending.value
+            if updateTask.withValue({ $0 }) == pending {
+                break
+            }
+        }
+    }
+
     private func updateStage(
         to stage: String,
         initialProgress: Double? = 0
@@ -197,6 +206,32 @@ public actor IntegratedInstaller {
         udid: String,
         lookupMode: LookupMode,
         configureDevice: Bool,
+        installWatchApps: Bool = true,
+    ) async throws -> String {
+        let bundleID: String
+        do {
+            bundleID = try await performInstall(
+                app: app,
+                udid: udid,
+                lookupMode: lookupMode,
+                configureDevice: configureDevice,
+                installWatchApps: installWatchApps
+            )
+        } catch {
+            await self.flushQueuedUpdates()
+            throw error
+        }
+        await self.flushQueuedUpdates()
+        try Task.checkCancellation()
+        return bundleID
+    }
+
+    private func performInstall(
+        app: URL,
+        udid: String,
+        lookupMode: LookupMode,
+        configureDevice: Bool,
+        installWatchApps: Bool,
     ) async throws -> String {
         try await self.updateStage(to: "Unpacking app", initialProgress: nil)
 
@@ -286,7 +321,67 @@ public actor IntegratedInstaller {
                 }
             }
         )
+        if installWatchApps {
+            try await installEmbeddedWatchApps(
+                in: appDir,
+                phoneDevice: device,
+                phoneLockdown: lockdownClient
+            )
+        }
         return bundleID
+    }
+
+    private func installEmbeddedWatchApps(
+        in appDir: URL,
+        phoneDevice: Device,
+        phoneLockdown: LockdownClient
+    ) async throws {
+        do {
+            let watchOutcome = try await WatchAppInstaller.installEmbeddedWatchApps(
+                in: appDir,
+                phoneDevice: phoneDevice,
+                phoneLockdown: phoneLockdown,
+                status: { stage in
+                    self.queueUpdateTask {
+                        $0.updateStageIgnoringCancellation(to: stage)
+                    }
+                },
+                progress: { progress in
+                    self.queueUpdateTask {
+                        $0.updateProgressIgnoringCancellation(to: progress)
+                    }
+                }
+            )
+            await self.flushQueuedUpdates()
+            if watchOutcome == .noPairedWatch {
+                try await self.updateStage(
+                    to: "No paired Apple Watch detected; skipping direct watch install.",
+                    initialProgress: nil
+                )
+            }
+        } catch is CancellationError {
+            await self.flushQueuedUpdates()
+            throw CancellationError()
+        } catch {
+            await self.flushQueuedUpdates()
+            throw WatchInstallError(underlyingError: error)
+        }
+    }
+
+    public struct WatchInstallError: LocalizedError, CustomStringConvertible, Sendable {
+        public let underlyingError: any Swift.Error
+
+        public var errorDescription: String? {
+            let detail = (underlyingError as? LocalizedError)?.errorDescription
+                ?? String(describing: underlyingError)
+            return "iPhone app installed successfully, but Apple Watch installation failed: "
+                + "\(detail) "
+                + "(pass `--skip-watch` to skip direct Apple Watch deployment)"
+        }
+
+        public var description: String {
+            errorDescription ?? String(describing: underlyingError)
+        }
     }
 
     @discardableResult

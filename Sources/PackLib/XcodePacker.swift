@@ -51,11 +51,16 @@ public struct XcodePacker {
                 "PRODUCT_BUNDLE_IDENTIFIER": .string(product.bundleID),
                 "PRODUCT_NAME": .string(product.targetName),
                 "TARGETED_DEVICE_FAMILY": .string(families.map(String.init).joined(separator: ",")),
-                "IPHONEOS_DEPLOYMENT_TARGET": .string(product.deploymentTarget),
                 "INFOPLIST_FILE": .string("\(product.product)/Info.plist"),
                 "LD_RUNPATH_SEARCH_PATHS": .array(["$(inherited)", "@executable_path/Frameworks"]),
             ]
-            if product.type == .appExtension {
+            if product.type.isWatchTarget {
+                buildSettings["SDKROOT"] = .string("watchos")
+                buildSettings["WATCHOS_DEPLOYMENT_TARGET"] = .string(product.deploymentTarget)
+            } else {
+                buildSettings["IPHONEOS_DEPLOYMENT_TARGET"] = .string(product.deploymentTarget)
+            }
+            if product.type.isExtension {
                 buildSettings["APPLICATION_EXTENSION_API_ONLY"] = .string("YES")
                 buildSettings["LD_RUNPATH_SEARCH_PATHS"] = .array([
                     "$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks",
@@ -105,11 +110,18 @@ public struct XcodePacker {
                 children: [.fileReference(source), .fileReference(info)] + resources,
             )))
 
-            let productFilename = "\(product.targetName).\(product.type == .application ? "app" : "appex")"
+            let productExt = (product.type == .application || product.type == .watchApplication) ? "app" : "appex"
+            let productFilename = "\(product.targetName).\(productExt)"
+            let hostTargetName: String = switch product.type {
+            case .watchAppExtension:
+                plan.watchApp?.targetName ?? plan.app.targetName
+            default:
+                plan.app.targetName
+            }
             let productFile = XCSchema.FileReference(
                 objectID: nil,
                 path: try .init(base: .buildProducts, path: productFilename),
-                explicitFileType: .init(fileTypeID: product.type == .application ? "wrapper.application" : "wrapper.app-extension"),
+                explicitFileType: .init(fileTypeID: product.type.xcodeFileType),
                 expectedSignature: nil,
                 textEncoding: nil,
                 lineEnding: nil,
@@ -117,9 +129,9 @@ public struct XcodePacker {
                 buildFiles: index == 0 ? [] : [.init(
                     objectID: nil,
                     buildPhase: .named(
-                        target: .init(targetName: plan.app.targetName),
+                        target: .init(targetName: hostTargetName),
                         kind: .copy,
-                        name: "Embed App Extensions",
+                        name: product.type.xcodeEmbedPhaseName,
                     ),
                     properties: buildFileProperties(removeHeadersOnCopy: true),
                 )],
@@ -159,11 +171,34 @@ public struct XcodePacker {
                     scope: .always,
                 )))
             }
-            let dependencies: [XCSchema.TargetDependency] = index == 0
-                ? plan.extensions.map {
-                    .localTarget(XCSchema.LocalTargetReference(targetName: $0.targetName), [])
-                }
-                : []
+            if index == 0, plan.watchApp != nil {
+                phases.append(.copy(.init(
+                    objectID: nil,
+                    name: Plan.ProductType.watchApplication.xcodeEmbedPhaseName,
+                    bundleBasePath: .productDir,
+                    relativePath: "$(CONTENTS_FOLDER_PATH)/Watch",
+                    scope: .always,
+                )))
+            }
+            if product.type.isWatchApplication && !plan.watchExtensions.isEmpty {
+                phases.append(.copy(.init(
+                    objectID: nil,
+                    name: "Embed Watch App Extensions",
+                    bundleBasePath: .plugInsDir,
+                    relativePath: "",
+                    scope: .always,
+                )))
+            }
+            let embeddedProducts: [Plan.Product] = if index == 0 {
+                plan.extensions + (plan.watchApp.map { [$0] } ?? [])
+            } else if product.type.isWatchApplication {
+                plan.watchExtensions
+            } else {
+                []
+            }
+            let dependencies: [XCSchema.TargetDependency] = embeddedProducts.map {
+                .localTarget(XCSchema.LocalTargetReference(targetName: $0.targetName), [])
+            }
             targets.append(.native(XCSchema.CommonTargetProperties(
                 name: product.targetName,
                 objectID: targetIDs[index],
@@ -175,9 +210,7 @@ public struct XcodePacker {
                 buildSettings: buildSettings,
                 product: .namePath(.init(components: [.child("Products"), .child(productFilename)])),
                 productTypeID: XCSchema.ProductTypeID(
-                    abbreviatedRepresentation: product.type == .application
-                    ? "application"
-                    : "app-extension"
+                    abbreviatedRepresentation: product.type.xcodeProductType
                 ),
                 testHostTarget: nil,
                 legacyProvisioningStyle: nil,
@@ -288,5 +321,28 @@ public struct XcodePacker {
                 codeGenerationVisibility: nil,
             ),
         )
+    }
+}
+extension Plan.ProductType {
+    fileprivate var xcodeFileType: String {
+        switch self {
+        case .application, .watchApplication: "wrapper.application"
+        case .appExtension, .watchAppExtension: "wrapper.app-extension"
+        }
+    }
+
+    fileprivate var xcodeProductType: String {
+        switch self {
+        case .application, .watchApplication: "application"
+        case .appExtension, .watchAppExtension: "app-extension"
+        }
+    }
+
+    fileprivate var xcodeEmbedPhaseName: String {
+        switch self {
+        case .application, .appExtension: "Embed App Extensions"
+        case .watchApplication: "Embed Watch Content"
+        case .watchAppExtension: "Embed Watch App Extensions"
+        }
     }
 }

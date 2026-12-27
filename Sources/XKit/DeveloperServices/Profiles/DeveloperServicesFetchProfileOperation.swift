@@ -127,7 +127,8 @@ public struct DeveloperServicesFetchProfileOperation: DeveloperServicesOperation
 extension Components.Schemas.Device.AttributesPayload.DeviceClassPayload.Value1Payload {
     fileprivate var supportsIOSApps: Bool {
         switch self {
-        case .ipad, .iphone, .ipod: true
+        // watchOS apps use IOS_APP_DEVELOPMENT profiles and require registered Apple Watch UDIDs.
+        case .ipad, .iphone, .ipod, .appleWatch: true
         default: false
         }
     }
