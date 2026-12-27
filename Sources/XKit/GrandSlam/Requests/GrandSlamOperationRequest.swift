@@ -61,17 +61,36 @@ protocol GrandSlamOperationRequest: GrandSlamRequest
 
     static var operation: String { get }
 
+    /// Whether the request names the client app (see `GrandSlamClientApp`).
+    static var namesClientApp: Bool { get }
+
     var username: String { get }
     var parameters: [String: Any] { get }
+}
+
+/// Since 2026-12-25 Apple answers a GrandSlam `init` that names no client app
+/// with -20970 ("Your account information was entered incorrectly"), before
+/// looking at the account. Any non-empty name in either header is enough.
+/// Only the SRP exchange (`init`, `complete`) sends them, as SideInstaller
+/// v2.7.1 / isideload do; app token requests stay as before.
+enum GrandSlamClientApp {
+    static let bundleID = "sh.xtool.xtool"
+    static let name = "xtool"
 }
 
 extension GrandSlamOperationRequest {
 
     static var endpoint: GrandSlamEndpoint { .lookup(\.gsService) }
 
+    static var namesClientApp: Bool { false }
+
     func configure(request: inout HTTPRequest, anisetteData: AnisetteData) {
         request.headerFields[.accept] = "*/*"
         request.headerFields[.userAgent] = anisetteData.deviceInfo.akdUserAgent
+        if Self.namesClientApp {
+            request.headerFields[.init("X-Apple-I-Client-Bundle-Id")!] = GrandSlamClientApp.bundleID
+            request.headerFields[.init("X-Apple-Client-App-Name")!] = GrandSlamClientApp.name
+        }
     }
 
     func content(anisetteData: AnisetteData) -> GrandSlamRequestContent {

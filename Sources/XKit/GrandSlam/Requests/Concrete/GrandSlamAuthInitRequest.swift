@@ -28,6 +28,7 @@ struct GrandSlamAuthInitRequest: GrandSlamOperationRequest {
     }
 
     static let operation = "init"
+    static let namesClientApp = true
 
     static let protocols: [String] =  GrandSlamAuthProtocol.allCases.map { $0.rawValue }
 

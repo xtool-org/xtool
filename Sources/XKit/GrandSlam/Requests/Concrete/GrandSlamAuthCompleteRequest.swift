@@ -26,6 +26,7 @@ struct GrandSlamAuthCompleteRequest: GrandSlamOperationRequest {
     }
 
     static let operation = "complete"
+    static let namesClientApp = true
 
     let username: String
     let cookie: String
