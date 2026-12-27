@@ -117,6 +117,12 @@ extension HomeKitEntitlement: EntitlementWithCapability {
     }
 }
 
+extension IncreasedMemoryLimitEntitlement: EntitlementWithCapability {
+    var capability: DeveloperServicesCapability {
+        DeveloperServicesCapability(rawName: "INCREASED_MEMORY_LIMIT", isFree: true)
+    }
+}
+
 extension InterAppAudioEntitlement: EntitlementWithCapability {
     var capability: DeveloperServicesCapability {
         DeveloperServicesCapability(.interAppAudio, isFree: true)
