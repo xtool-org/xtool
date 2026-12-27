@@ -99,6 +99,12 @@ extension AssociatedDomainsEntitlement: EntitlementWithCapability {
     }
 }
 
+extension AutoFillCredentialProviderEntitlement: EntitlementWithCapability {
+    var capability: DeveloperServicesCapability {
+        DeveloperServicesCapability(.autofillCredentialProvider, isFree: false)
+    }
+}
+
 extension HealthKitEntitlement: EntitlementWithCapability {
     var capability: DeveloperServicesCapability {
         DeveloperServicesCapability(.healthkit, isFree: true)
