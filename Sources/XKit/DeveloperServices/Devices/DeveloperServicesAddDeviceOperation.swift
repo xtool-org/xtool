@@ -1,5 +1,6 @@
 import Foundation
 import DeveloperAPI
+import XUtils
 
 public struct DeveloperServicesAddDeviceOperation: DeveloperServicesOperation {
     public let context: SigningContext
@@ -24,7 +25,16 @@ public struct DeveloperServicesAddDeviceOperation: DeveloperServicesOperation {
 
         // we get a 409 CONFLICT if the device was already registered.
         // handle this by returning gracefully.
-        if (try? response.conflict) != nil {
+        if let conflict = try? response.conflict {
+            // Already registered is the usual case (ENTITY_ERROR, "A device with number '…' already exists on this
+            // team."). Report any other conflict (e.g. the team's device limit): provisioning fails later without it.
+            if case let .json(body) = conflict.body {
+                let other = (body.errors ?? []).filter { !$0.detail.contains("already exists") }
+                if !other.isEmpty {
+                    let why = other.map { "\($0.code): \($0.detail)" }.joined(separator: "; ")
+                    stderrPrint("warning: registering device \(targetDevice.udid) returned 409: \(why)")
+                }
+            }
             return
         }
 
