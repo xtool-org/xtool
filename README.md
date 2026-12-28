@@ -67,7 +67,7 @@ Note: while we aim to uphold semver semantics on the CLI interface (breaking cha
 
 ```swift
 // package dependency:
-.package(url: "https://github.com/xtool-org/xtool", .upToNextMinor(from: "1.2.0"))
+.package(url: "https://github.com/xtool-org/xtool", .upToNextMinor(from: "1.24.0"))
 // target dependency:
 .product(name: "XKit", package: "xtool")
 ```
