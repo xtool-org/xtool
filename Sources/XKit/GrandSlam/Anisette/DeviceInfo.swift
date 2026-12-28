@@ -18,6 +18,12 @@ public struct DeviceInfo: Codable, Sendable {
 
     public let akdUserAgent: String
 
+    public init(deviceID: String, clientInfo: String, akdUserAgent: String) {
+        self.deviceID = deviceID
+        self.clientInfo = clientInfo
+        self.akdUserAgent = akdUserAgent
+    }
+
     public var dictionary: [String: String] {
         [
             Self.clientInfoKey: clientInfo,
