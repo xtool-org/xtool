@@ -185,8 +185,8 @@ extension SWBBuildRequest {
     fileprivate mutating func setDerivedDataPath(_ derivedDataPath: URL) {
         let arenaInfo = SWBArenaInfo(
             derivedDataPath: derivedDataPath.path,
-            buildProductsPath: derivedDataPath.appendingPathComponent("Products").path,
-            buildIntermediatesPath: derivedDataPath.appendingPathComponent("Intermediates.noindex").path,
+            buildProductsPath: derivedDataPath.appending(path: "Build/Products").path,
+            buildIntermediatesPath: derivedDataPath.appending(path: "Build/Intermediates.noindex").path,
             pchPath: derivedDataPath.path,
             indexRegularBuildProductsPath: nil,
             indexRegularBuildIntermediatesPath: nil,
