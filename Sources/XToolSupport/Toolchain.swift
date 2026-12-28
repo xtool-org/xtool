@@ -86,6 +86,7 @@ public struct ToolchainProvider: DependencyKey, Sendable {
             throw Console.Error("Unexpected toolchain resource path: \(runtimeResourcePath)")
         }
         let toolchainRoot = FilePath(trimmed.isEmpty ? "/" : String(trimmed))
+        Signposter.track("Resolved toolchain")
 
         return Toolchain(
             toolchainRoot: toolchainRoot,

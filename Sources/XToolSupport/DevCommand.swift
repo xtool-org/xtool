@@ -42,6 +42,10 @@ struct PackOperation {
             self.scheme = scheme
             self.disableSandbox = disableSandbox
         }
+
+        var targets: BuildScope.Targets {
+            scheme.map(BuildScope.Targets.scheme) ?? .automatic
+        }
     }
 
     static let defaultTriple = "arm64-apple-ios"
@@ -50,37 +54,41 @@ struct PackOperation {
     var buildOptions = BuildOptions(configuration: .debug)
     var hotReloadable = false
 
+    var scope: BuildScope {
+        BuildScope(
+            targets: buildOptions.targets,
+            configuration: buildOptions.configuration,
+            triple: triple ?? Self.defaultTriple
+        )
+    }
+
     @discardableResult
     func run() async throws -> ProjectBuildResult {
         try await run { result, _ in result }
     }
 
-    /// Builds the project, then invokes `body` while the build coordinator is still alive.
+    /// Builds the project, then invokes `body` while the configured build is still alive.
     func run<R>(
-        _ body: (ProjectBuildResult, BuildCoordinator) async throws -> R
+        _ body: (ProjectBuildResult, ConfiguredBuild) async throws -> R
     ) async throws -> R {
         let directory = d.workingDirectory
         let project = try await XToolProject.discover(start: directory)
 
         await project.tryEnsureLSPConfig()
 
-        var description = try await withDependencies {
+        let snapshot = try await withDependencies {
             $0.swiftPMPIFDumper.disableManifestSandbox = buildOptions.disableSandbox
         } operation: {
-            try await project.describe(
-                configuration: buildOptions.configuration,
-                triple: triple ?? Self.defaultTriple,
-                scheme: buildOptions.scheme
-            )
+            try await project.load()
         }
-        description.hotReloadable = hotReloadable
-        let coordinator = try await BuildCoordinator(description: description)
-        defer { await coordinator.close() }
-        let result = try await ProjectBuildOperation(
-            buildCoordinator: coordinator,
-            verbose: buildOptions.verbose
-        ).run()
-        return try await body(result, coordinator)
+        let build = try await ConfiguredBuild(
+            snapshot: snapshot, parameters: ConfiguredBuild.Parameters(hotReloadable: hotReloadable)
+        )
+        defer { await build.close() }
+        let result = try await build.withScope(scope) { scoped in
+            try await ProjectBuildOperation(build: scoped, verbose: buildOptions.verbose).run()
+        }
+        return try await body(result, build)
     }
 }
 
@@ -253,9 +261,11 @@ struct DevRunCommand: AsyncParsableCommand {
         #if os(macOS)
         if simulator {
             if watch {
-                // keep the coordinator alive: the hot reloader uses it to get compiler args
-                try await operation.run { output, coordinator in
-                    let hotReloader = try await HotReloader(coordinator: coordinator, xloadPath: xloadPath)
+                // keep the configured build alive: the hot reloader uses it to get compiler args
+                try await operation.run { output, build in
+                    let hotReloader = try await HotReloader(
+                        build: build, scope: operation.scope, xloadPath: xloadPath
+                    )
                     try await SimInstallOperation(
                         path: output.url,
                         bundleID: output.bundleID,
