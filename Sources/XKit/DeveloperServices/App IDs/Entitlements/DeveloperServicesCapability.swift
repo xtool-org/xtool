@@ -99,6 +99,12 @@ extension AssociatedDomainsEntitlement: EntitlementWithCapability {
     }
 }
 
+extension AutoFillCredentialProviderEntitlement: EntitlementWithCapability {
+    var capability: DeveloperServicesCapability {
+        DeveloperServicesCapability(.autofillCredentialProvider, isFree: false)
+    }
+}
+
 extension HealthKitEntitlement: EntitlementWithCapability {
     var capability: DeveloperServicesCapability {
         DeveloperServicesCapability(.healthkit, isFree: true)
@@ -108,6 +114,12 @@ extension HealthKitEntitlement: EntitlementWithCapability {
 extension HomeKitEntitlement: EntitlementWithCapability {
     var capability: DeveloperServicesCapability {
         DeveloperServicesCapability(.homekit, isFree: true)
+    }
+}
+
+extension IncreasedMemoryLimitEntitlement: EntitlementWithCapability {
+    var capability: DeveloperServicesCapability {
+        DeveloperServicesCapability(rawName: "INCREASED_MEMORY_LIMIT", isFree: true)
     }
 }
 
