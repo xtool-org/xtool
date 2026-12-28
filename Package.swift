@@ -296,6 +296,7 @@ let package = Package(
                 // Makes sure we get an xtool_XToolSupport.bundle. in release builds
                 // we copy the Darwin toolchain into there.
                 .copy("Resources/README.md"),
+                .copy("Resources/xctest_runner.py"),
             ],
             cSettings: cSettings,
             swiftSettings: swiftSettings,

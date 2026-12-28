@@ -110,9 +110,16 @@ public actor BuildCoordinator {
             parameters.action = "build"
         case .release:
             parameters.configurationName = "Release"
-            parameters.action = "install"
-            overrides["DSTROOT"] = xtoolDir.appending(path: ".xtool-tmp/Install/\(description.triple)").path
-            overrides["INSTALL_PATH"] = "/"
+            if description.purpose == .test {
+                parameters.action = "build"
+            } else {
+                parameters.action = "install"
+                overrides["DSTROOT"] = xtoolDir.appending(path: ".xtool-tmp/Install/\(description.triple)").path
+                overrides["INSTALL_PATH"] = "/"
+            }
+        }
+        if description.purpose == .test {
+            overrides["ENABLE_TESTABILITY[__destination_platform=YES]"] = "YES"
         }
 
         #if !os(macOS)
@@ -229,10 +236,40 @@ public actor BuildCoordinator {
         )
     }
 
+    func unitTestProductDetails() async throws -> (productName: String, bundleID: String, fullProductName: String, output: URL)? {
+        guard let unitTestGUID = description.targetSelection?.unitTest else { return nil }
+        let guid = unitTestGUID.value
+        let fullProductName = try await sessionManager.session.evaluateMacroAsString(
+            "FULL_PRODUCT_NAME", level: .target(guid),
+            buildParameters: buildRequest.parameters,
+            overrides: nil,
+        )
+        let bundleID = try await sessionManager.session.evaluateMacroAsString(
+            "PRODUCT_BUNDLE_IDENTIFIER", level: .target(guid),
+            buildParameters: buildRequest.parameters,
+            overrides: nil,
+        )
+        let targetBuildDirectory = try await sessionManager.session.evaluateMacroAsString(
+            "TARGET_BUILD_DIR", level: .target(guid),
+            buildParameters: buildRequest.parameters,
+            overrides: nil,
+        )
+        return (
+            productName: fullProductName.withoutSuffix(".xctest"),
+            bundleID: bundleID,
+            fullProductName: fullProductName,
+            output: URL(filePath: targetBuildDirectory).appending(path: fullProductName)
+        )
+    }
+
     func mainBuildRequest() throws -> SWBBuildRequest {
         var request = buildRequest
         if request.configuredTargets.isEmpty {
-            request.configuredTargets = [SWBConfiguredTarget(guid: try mainProductGUID())]
+            var targets = [SWBConfiguredTarget(guid: try mainProductGUID())]
+            if let unitTest = description.targetSelection?.unitTest {
+                targets.append(SWBConfiguredTarget(guid: unitTest.value))
+            }
+            request.configuredTargets = targets
         }
         return request
     }

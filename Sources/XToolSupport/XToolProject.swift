@@ -74,7 +74,8 @@ enum XToolProject {
     func describe(
         configuration: BuildConfiguration,
         triple: String,
-        scheme: String? = nil
+        scheme: String? = nil,
+        purpose: BuildPurpose = .run
     ) async throws -> BuildDescription {
         let scheme = scheme ?? base.schema.scheme
         let pif: XPIF.Container
@@ -82,15 +83,24 @@ enum XToolProject {
         switch self {
         case .swiftPM(let swiftPM):
             guard scheme == nil else { throw Console.Error("Scheme selection requires an Xcode project or workspace.") }
+            guard purpose == .run else {
+                throw Console.Error("`xtool dev test` requires an Xcode project or workspace with a unit test target.")
+            }
             pif = try await SwiftPMBuildDescriber(project: swiftPM).describe()
         case .xcode(let xcode):
-            (pif, targetSelection) = try await XcodeBuildDescriber(project: xcode, scheme: scheme).describe()
+            (pif, targetSelection) = try await XcodeBuildDescriber(
+                project: xcode,
+                scheme: scheme,
+                purpose: purpose,
+                configuration: configuration,
+            ).describe()
         }
         return BuildDescription(
             directory: base.rootDirectory,
             basePIF: pif,
             configuration: configuration,
             triple: triple,
+            purpose: purpose,
             targetSelection: targetSelection,
         )
     }
