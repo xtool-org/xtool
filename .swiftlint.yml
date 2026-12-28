@@ -58,7 +58,7 @@ custom_rules:
     regex: '(?<=\.)\s*currentStandard(?:Output|Error)\b'
     match_kinds:
       - identifier
-    message: "Use .xtoolOutput() or .xtoolError() instead of .currentStandardOutput or .currentStandardError, respectively."
+    message: "Use the outputs provided by withXToolOutput instead of .currentStandardOutput and .currentStandardError."
     severity: error
   spaces_not_tabs:
     name: "Spaces not Tabs"

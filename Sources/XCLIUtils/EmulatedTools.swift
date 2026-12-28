@@ -11,20 +11,15 @@ package struct EmulatedTools: Sendable, TestDependencyKey {
         )
     }
 
-    package func execute(
-        commandLine: [String],
-        workingDirectory: String?,
-        environment: [String: String]
-    ) async throws -> EmulatedToolResult {
+    /// Runs the tool that `commandLine` invokes, if it's emulated.
+    ///
+    /// The tool runs in `d.workingDirectory`, with the environment `d.rawCommandEnvironment`.
+    package func execute(commandLine: [String]) async throws -> EmulatedToolResult {
         guard let toolPath = commandLine.first else { return .deferred }
         let toolURL = URL(fileURLWithPath: toolPath)
         let toolName = toolURL.lastPathComponent
         guard let tool = tools[toolName] else { return .deferred }
-        return try await tool.execute(
-            commandLine: commandLine,
-            workingDirectory: workingDirectory,
-            environment: environment,
-        )
+        return try await tool.execute(commandLine: commandLine)
     }
 
     package static let testValue = Self([])
@@ -40,11 +35,10 @@ extension DependencyValues {
 package protocol EmulatedTool: Sendable {
     var name: String { get }
 
-    func execute(
-        commandLine: [String],
-        workingDirectory: String?,
-        environment: [String: String]
-    ) async throws -> EmulatedToolResult
+    /// Runs the tool.
+    ///
+    /// It runs in `d.workingDirectory`, with the environment `d.rawCommandEnvironment`.
+    func execute(commandLine: [String]) async throws -> EmulatedToolResult
 }
 
 package enum EmulatedToolResult: Sendable {

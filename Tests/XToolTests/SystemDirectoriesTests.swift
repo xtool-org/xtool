@@ -26,7 +26,7 @@ private let cacheDirectoryName = "sh.xtool"
 @Test func cacheDirectoryRespectsXTLTmpdir() {
     withDependencies {
         $0.systemDirectories.caches = URL(fileURLWithPath: "/caches")
-        $0.processEnvironment = ProcessEnvironment(variables: ["XTL_TMPDIR": "/tmpdir"])
+        $0.rawCommandEnvironment = ProcessEnvironment(variables: ["XTL_TMPDIR": "/tmpdir"])
     } operation: {
         #expect(d.cacheDirectory.path == "/tmpdir/sh.xtool")
     }

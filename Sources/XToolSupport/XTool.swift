@@ -8,6 +8,7 @@ import Dependencies
 
 public enum XTool {
     public static func run(arguments: [String]? = nil) async throws {
+        ProcessEnvironment.captureLaunchEnvironment()
         configureLogging()
         TemporaryDirectory.prepare()
         await XToolCommand.cancellableMain(arguments)
@@ -79,7 +80,7 @@ extension ParsableCommand where Self: SendableMetatype {
                 d.out.print("Cancelled.", stream: .stderr)
                 self.exit()
             } catch {
-                if ProcessInfo.processInfo.environment["XTL_DEBUG_ERRORS"] != nil {
+                if d.configuration[.debugErrors] != nil {
                     d.out.print("ERROR DETAILS:")
                     d.out.print(String(reflecting: error))
                 }

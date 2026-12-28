@@ -2,6 +2,7 @@ import XUtils
 import XCLIUtils
 import ArgumentParser
 import Foundation
+import Dependencies
 
 struct NewCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
@@ -167,11 +168,11 @@ struct NewCommand: AsyncParsableCommand {
             try "\(contents)\n".write(to: url, atomically: true, encoding: .utf8)
         }
 
-        await LSPConfig.tryEnsure(
-            using: .default,
-            quiet: true,
-            currentDirectory: baseURL,
-        )
+        await withDependencies {
+            $0.workingDirectory = baseURL
+        } operation: {
+            await LSPConfig.tryEnsure(using: .default, quiet: true)
+        }
 
         d.out.print("\nFinished generating project \(name). Next steps:")
         d.out.print("- Enter the directory with `cd \(name)`")

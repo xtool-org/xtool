@@ -34,12 +34,12 @@ actor HotReloader {
         self.coordinator = coordinator
 
         self.xloadPath = if let xloadPath {
-            URL(filePath: xloadPath).absoluteURL.path
+            URL(filePath: xloadPath, relativeTo: d.workingDirectory).absoluteURL.path
         } else {
             try await Self.fetchXLoad(platform: "iphonesimulator").path
         }
 
-        let scratch = URL(filePath: "xtool/.xtool-tmp/HotReload").absoluteURL
+        let scratch = d.workingDirectory.appending(path: "xtool/.xtool-tmp/HotReload")
         try? FileManager.default.removeItem(at: scratch)
         stagingDirectory = scratch.appending(path: "Staging")
         outputDirectory = scratch.appending(path: "Products")
@@ -68,7 +68,7 @@ actor HotReloader {
     /// Watches for changes until cancelled.
     func watch() async throws {
         // TODO: handle files being added or removed
-        let events = try await d.fileSystemMonitor.watch(FilePath(FileManager.default.currentDirectoryPath))
+        let events = try await d.fileSystemMonitor.watch(FilePath(d.workingDirectory.path))
         d.out.print("Watching for changes...")
         for await event in events {
             guard let path = Self.canonicalPath(event.file.string), let file = files[path] else { continue }
@@ -95,32 +95,37 @@ actor HotReloader {
         let start = ContinuousClock.now
 
         let command = try await recompileCommand(path: path, source: source)
-        try await Subprocess.run(
-            .path(FilePath(command.commandLine[0])),
-            arguments: Arguments(Array(command.commandLine.dropFirst())),
-            output: .xtoolOutput(),
-            error: .xtoolError(),
-        )
-        .checkSuccess()
+        try await withXToolOutput { output, error in
+            try await Subprocess.run(
+                .path(FilePath(command.commandLine[0])),
+                arguments: Arguments(Array(command.commandLine.dropFirst())),
+                output: output,
+                error: error,
+            )
+            .checkSuccess()
+        }
         try MachOSymbolExporter.exportHiddenSwiftSymbols(in: URL(filePath: command.objectFile))
 
         let dylibName = "lib\(url.deletingPathExtension().lastPathComponent).\(counter).dylib"
         let stagedDylib = stagingDirectory.appending(path: dylibName)
-        try await Subprocess.run(
-            .path(swiftc(for: source)),
-            arguments: [
-                command.objectFile,
-                "-emit-library",
-                "-sdk", command.sdk,
-                "-target", command.target,
-                // resolve references to the rest of the app at load time
-                "-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup",
-                "-o", stagedDylib.path,
-            ],
-            output: .xtoolOutput(),
-            error: .xtoolError(),
-        )
-        .checkSuccess()
+        let swiftc = try await swiftc(for: source)
+        try await withXToolOutput { output, error in
+            try await Subprocess.run(
+                .path(swiftc),
+                arguments: [
+                    command.objectFile,
+                    "-emit-library",
+                    "-sdk", command.sdk,
+                    "-target", command.target,
+                    // resolve references to the rest of the app at load time
+                    "-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup",
+                    "-o", stagedDylib.path,
+                ],
+                output: output,
+                error: error,
+            )
+            .checkSuccess()
+        }
 
         let elapsed = (ContinuousClock.now - start)
             .formatted(.units(allowed: [.seconds, .milliseconds], width: .narrow))
