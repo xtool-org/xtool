@@ -89,13 +89,16 @@ struct DevXcodeCommand: AsyncParsableCommand {
         abstract: "Generate Xcode project"
     )
 
+    @Option(help: "Target triple for platform-specific Info.plist defaults")
+    var triple: String?
+
     func run() async throws {
         let project = try await XToolProject.discover(start: URL(filePath: "."))
         guard case .swiftPM(let swiftPM) = project else {
             throw Console.Error("generate-xcode-project requires a SwiftPM-based project")
         }
 
-        let result = try await SwiftPMBuildDescriber(project: swiftPM).writeXcodeProject()
+        let result = try await SwiftPMBuildDescriber(project: swiftPM, triple: triple).writeXcodeProject()
 
         d.out.print("Wrote to \(result.url.path)")
     }
@@ -104,9 +107,9 @@ struct DevXcodeCommand: AsyncParsableCommand {
 struct DevBuildCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "build",
-        abstract: "Build iOS app",
+        abstract: "Build an app for an Apple platform",
         discussion: """
-        This command builds the Swift package or Xcode iOS app in the current directory
+        This command builds the Swift package or Xcode app in the current directory
         """
     )
 
@@ -128,6 +131,14 @@ struct DevBuildCommand: AsyncParsableCommand {
             discussion: "Defaults to '\(PackOperation.defaultTriple)'"
         )
     ) var triple: String?
+
+    @Flag(help: "Build both macOS slices, or both watchOS device slices with --triple arm64-apple-watchos")
+    var universal = false
+
+    mutating func validate() throws {
+        guard universal || triple?.hasPrefix("universal-") == true else { return }
+        triple = try UniversalDestination(triple ?? "arm64-apple-macosx").triple
+    }
 
     func run() async throws {
         let signingAuthToken: AuthToken?

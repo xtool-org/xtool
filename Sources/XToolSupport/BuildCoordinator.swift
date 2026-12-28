@@ -10,6 +10,7 @@ public actor BuildCoordinator {
     let description: BuildDescription
     let sessionManager: BuildSessionManager
     let targetInfo: SWBBuildTargetInfo
+    let runDestination: SWBRunDestinationInfo
     let runtimeResourcePath: FilePath
 
     lazy private(set) var buildRequest: SWBBuildRequest = makeBuildRequest()
@@ -32,7 +33,9 @@ public actor BuildCoordinator {
             let hostInfo = try await sessionManager.session.buildTargetInfo(triple: d.toolchain.hostTriple)
             Signposter.track("Sending PIF to build service")
             try await sessionManager.sendPIF(description.pif(buildTargetInfo: hostInfo))
-            self.targetInfo = try await sessionManager.session.buildTargetInfo(triple: description.triple)
+            (self.targetInfo, self.runDestination) = try await Self.resolveDestination(
+                triple: description.triple, session: sessionManager.session
+            )
             self.runtimeResourcePath = try await d.toolchain.runtimeResourcePath
         } catch {
             await sessionManager.close()
@@ -40,34 +43,57 @@ public actor BuildCoordinator {
         }
     }
 
-    func makeBuildRequest() -> SWBBuildRequest {
-        // buildTargetInfo validates the triple's structure. Like SwiftPM's archName,
-        // preserve the architecture spelling from its first component.
-        let arch = String(description.triple.prefix { $0 != "-" })
-        var parameters = SWBBuildParameters()
-        parameters.activeRunDestination = SWBRunDestinationInfo(
-            buildTarget: .toolchainSDK(
-                platform: targetInfo.platformName,
-                sdk: targetInfo.sdkName,
-                sdkVariant: targetInfo.sdkVariant,
-            ),
-            targetArchitecture: arch,
-            supportedArchitectures: [arch],
-            disableOnlyActiveArch: false,
+    static func resolveDestination(
+        triple: String, session: SWBBuildServiceSession
+    ) async throws -> (SWBBuildTargetInfo, SWBRunDestinationInfo) {
+        let primaryTriple: String
+        let architectures: [String]
+        if triple.hasPrefix("universal-") {
+            let universal = try UniversalDestination(triple)
+            primaryTriple = universal.primaryTriple
+            architectures = universal.architectures
+        } else {
+            primaryTriple = triple
+            // Preserve the architecture spelling, including arm64_32.
+            architectures = [String(triple.prefix { $0 != "-" })]
+        }
+        let info = try await session.buildTargetInfo(triple: primaryTriple)
+        let destination = SWBRunDestinationInfo(
+            buildTarget: .toolchainSDK(platform: info.platformName, sdk: info.sdkName, sdkVariant: info.sdkVariant),
+            targetArchitecture: architectures[0],
+            supportedArchitectures: architectures,
+            disableOnlyActiveArch: architectures.count > 1,
         )
-        parameters.activeArchitecture = arch
+        return (info, destination)
+    }
 
-        var overrides: [String: String] = [:]
+    static func architectureOverrides(for destination: SWBRunDestinationInfo) -> [String: String] {
+        // A simulator or watchOS device architecture must never leak into a host macro build.
+        let archs = destination.supportedArchitectures.joined(separator: " ")
+        var overrides = [
+            "ONLY_ACTIVE_ARCH": destination.disableOnlyActiveArch ? "NO" : "YES",
+            "ARCHS[__destination_platform=YES]": archs,
+        ]
+        if destination.disableOnlyActiveArch {
+            // Ensure project-level EXCLUDED_ARCHS / VALID_ARCHS cannot silently drop a requested universal slice.
+            overrides["EXCLUDED_ARCHS[__destination_platform=YES]"] = ""
+            overrides["VALID_ARCHS[__destination_platform=YES]"] = archs
+        }
+        return overrides
+    }
+
+    func makeBuildRequest() -> SWBBuildRequest {
+        var parameters = SWBBuildParameters()
+        parameters.activeRunDestination = runDestination
+        parameters.activeArchitecture = runDestination.targetArchitecture
+
+        var overrides = Self.architectureOverrides(for: runDestination)
         var targetLinkerFlags = "$(inherited)"
         var targetSwiftFlags = "$(inherited)"
 
         let xtoolDir = description.directory.appending(path: "xtool")
         // projects can check this to determine that they're being built with xtool
         overrides["XTL_BUILD"] = "YES"
-        // if you have a macOS Xcode project with a package dependency, and build in debug
-        // mode, the Xcode targets will use [arm64, x86_64] but the package targets will
-        // only declare [arm64], causing the build to fail
-        overrides["ONLY_ACTIVE_ARCH"] = "YES"
         // force ad-hoc signing during the build process. we'll provision & re-sign
         // with the proper identity later.
         #if os(macOS)

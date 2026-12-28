@@ -10,6 +10,65 @@ import XUtils
 @testable import XToolSupport
 
 struct SwiftPMBuildDescriberTests {
+    @Test(arguments: [
+        ("arm64-apple-ios", nil, nil),
+        ("arm64-apple-watchos-simulator", nil, true),
+        ("universal-apple-watchos11.0", nil, true),
+        ("arm64_32-apple-watchos", "WKWatchOnly", false),
+        ("arm64-apple-watchos", "WKCompanionAppBundleIdentifier", nil),
+    ] as [(String, String?, Bool?)])
+    func watchOnlySettingsAreScopedToWatchApps(triple: String, key: String?, expected: Bool?) throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var plist: [String: Any] = ["CFBundleVersion": "42"]
+        if key == "WKWatchOnly" { plist["WKWatchOnly"] = false }
+        if key == "WKCompanionAppBundleIdentifier" { plist["WKCompanionAppBundleIdentifier"] = "org.example.phone" }
+        try writePlist(plist, to: root.appending(path: "App.plist"))
+        try writePlist(["NSExtension": [:]], to: root.appending(path: "Widget.plist"))
+        let schema = try PackSchema(validating: .init(
+            version: .v1, bundleID: "org.example.watch", product: "Watch", infoPath: "App.plist",
+            extensions: [.init(product: "Widget", infoPath: "Widget.plist")]
+        ))
+        let describer = describer(schema: schema, root: root, triple: triple)
+        let base = pif(root: root, products: ["Watch", "Widget"])
+        _ = try describer.writeXcodeProject(basePIF: base)
+        let description = try describer.describe(basePIF: base)
+        let targets = description.workspace.projects.flatMap(\.targets)
+        let project = try XcodeProject(url: root.appending(path: "xtool/.xtool-tmp/Watch.xcodeproj")).project
+        let xcodeTargets = project.targets.compactMap { target -> XCSchema.CommonTargetProperties? in
+            guard case .native(let properties) = target else { return nil }
+            return properties
+        }
+        let appXcodeTarget = try #require(xcodeTargets.first { $0.name == "Watch-App" })
+        let widgetXcodeTarget = try #require(xcodeTargets.first { $0.name == "Widget-Extension" })
+        #expect(
+            appXcodeTarget.buildSettings["INFOPLIST_KEY_WKWatchOnly[sdk=watch*]"]
+                == (key == nil ? .string("YES") : nil)
+        )
+        #expect(widgetXcodeTarget.buildSettings["INFOPLIST_KEY_WKWatchOnly[sdk=watch*]"] == nil)
+
+        for (product, id) in [("Watch", "xtool:main-app"), ("Widget", "xtool:extension:Widget")] {
+            let target = try #require(targets.first { $0.id.value == id })
+            let settings = try #require(target.common.buildConfigs.first?.settings)
+            #expect(settings[single: "INFOPLIST_KEY_WKWatchOnly[sdk=watch*]"] == nil)
+            #expect(settings[single: "INFOPLIST_KEY_WKWatchOnly"] == nil)
+            #expect(settings[single: "TARGETED_DEVICE_FAMILY[sdk=watch*]"] == "4")
+            #expect(settings[single: "TARGETED_DEVICE_FAMILY[sdk=appletv*]"] == "3")
+            #expect(settings[single: "TARGETED_DEVICE_FAMILY[sdk=xr*]"] == "7")
+            #expect(Set(settings[.SUPPORTED_PLATFORMS] ?? []) == [
+                "macosx", "iphoneos", "iphonesimulator", "appletvos", "appletvsimulator",
+                "watchos", "watchsimulator", "xros", "xrsimulator",
+            ])
+            let path = try #require(settings[.INFOPLIST_FILE])
+            let buildInfo = try readPlist(URL(filePath: path))
+            #expect(buildInfo["WKWatchOnly"] as? Bool == (product == "Watch" ? expected : nil))
+            let generated = root.appending(path: "xtool/.xtool-tmp/\(product)/Info.plist")
+            let generatedInfo = try readPlist(generated)
+            let expectedInSharedPlist: Bool? = (product == "Watch" && key == "WKWatchOnly") ? false : nil
+            #expect(generatedInfo["WKWatchOnly"] as? Bool == expectedInSharedPlist)
+        }
+    }
+
     @Test(arguments: [nil, "org.example.widget"] as [String?])
     func generatesAppAndExtensionWithSchemaSettings(extensionBundleID: String?) async throws {
         let root = try temporaryDirectory()
@@ -66,6 +125,9 @@ struct SwiftPMBuildDescriberTests {
         #expect(app.buildSettings["PRODUCT_BUNDLE_IDENTIFIER"] == .string("org.example.custom"))
         #expect(widget.buildSettings["PRODUCT_BUNDLE_IDENTIFIER"]
             == .string(extensionBundleID ?? "org.example.custom.Widget"))
+        #expect(app.buildSettings["INFOPLIST_KEY_WKWatchOnly[sdk=watch*]"] == .string("YES"))
+        #expect(widget.buildSettings["INFOPLIST_KEY_WKWatchOnly[sdk=watch*]"] == nil)
+        #expect(project.buildSettings["SUPPORTED_PLATFORMS"] == .array(SwiftPMBuildDescriber.supportedPlatforms))
         #expect(app.buildSettings["TARGETED_DEVICE_FAMILY[sdk=iphone*]"] == .string("2"))
         #expect(project.buildSettings["IPHONEOS_DEPLOYMENT_TARGET[config=Debug]"] == .string("16.0"))
         #expect(app.buildSettings["CODE_SIGN_ENTITLEMENTS"] == .string("../../App.entitlements"))
@@ -77,6 +139,7 @@ struct SwiftPMBuildDescriberTests {
         let appPlist = try readPlist(projectDir.appending(path: "App/Info.plist"))
         #expect(appPlist["CFBundleVersion"] as? String == "42")
         #expect(appPlist["CFBundleExecutable"] == nil)
+        #expect(appPlist["WKWatchOnly"] == nil)
         expectNoDifference(app.buildSettings["PRODUCT_NAME"], .string("App"))
         expectNoDifference(widget.buildSettings["PRODUCT_NAME"], .string("Widget"))
         expectNoDifference(app.product, .namePath(.init(components: [.child("Products"), .child("App.app")])))
@@ -276,11 +339,11 @@ struct SwiftPMBuildDescriberTests {
         return directory
     }
 
-    private func describer(schema: PackSchema, root: URL) -> SwiftPMBuildDescriber {
+    private func describer(schema: PackSchema, root: URL, triple: String? = nil) -> SwiftPMBuildDescriber {
         SwiftPMBuildDescriber(project: .init(
             base: .init(rootDirectory: root, schema: schema),
             manifest: root.appending(path: "Package.swift")
-        ))
+        ), triple: triple)
     }
 
     private func pif(root: URL, products: [String]) -> XPIF.Container {

@@ -62,6 +62,11 @@ struct XcodeInstaller {
     var method: Method = .copy
     /// Whether to only retain the parts of Xcode described by ``SlimXcode``.
     var slim = false
+    var allPlatforms = false
+    private let keepAllPlatforms = d.processEnvironment["XTL_ALL_PLATFORMS"] == "1"
+    private var rules: [SlimXcode.Rule] {
+        allPlatforms || keepAllPlatforms ? SlimXcode.allPlatformsRules : SlimXcode.rules
+    }
 
     private static let expectedXcodeChildren = ["Info.plist", "version.plist", "Developer"]
 
@@ -110,7 +115,7 @@ struct XcodeInstaller {
             try cleanUpXcode(app)
             if slim {
                 d.out.print("[Trimming Xcode]")
-                try Self.prune(app, path: [])
+                try Self.prune(app, path: [], rules: rules)
             }
         case (.xip, .symlink), (.xip, .hardlink):
             throw Console.Error("--\(method.rawValue) requires an Xcode.app, not an Xcode.xip.")
@@ -141,18 +146,26 @@ struct XcodeInstaller {
     @discardableResult
     static func validate(developerDirectory dev: URL, quiet: Bool = false) throws -> [String] {
         func sdk(platform: String) throws -> String {
-            let regex = try NSRegularExpression(pattern: #"^\#(platform)\d+\.\d+\.sdk$"#)
+            let regex = try NSRegularExpression(pattern: #"^\#(platform)\d+\.\d+(?:\.\d+)?\.sdk$"#)
             let dir = dev.appendingPathComponent("Platforms/\(platform).platform/Developer/SDKs")
             let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
             guard let name = names.first(where: {
                 regex.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil
+                    && dir.appendingPathComponent($0).dirExists
             }) else {
+                let unversioned = "\(platform).sdk"
+                if XcodePackageSDKDefaults.optionalPlatforms.contains(platform),
+                   names.contains(unversioned),
+                   dir.appendingPathComponent(unversioned).dirExists {
+                    return unversioned
+                }
                 throw Console.Error("Could not find the \(platform) SDK in '\(dev.path)'")
             }
             return name
         }
 
-        let sdks = try ["iPhoneOS", "iPhoneSimulator", "MacOSX"].map(sdk(platform:))
+        let sdks = try XcodePackageSDKDefaults.requiredPlatforms.map(sdk(platform:))
+            + XcodePackageSDKDefaults.optionalPlatforms.compactMap { try? sdk(platform: $0) }
         if !quiet {
             d.out.print(sdks.map { "- \($0)" }.joined(separator: "\n"))
         }
@@ -199,7 +212,7 @@ struct XcodeInstaller {
         transfer: (URL, URL) async throws -> Void
     ) async throws {
         try Task.checkCancellation()
-        switch slim ? SlimXcode.match(path) : .all {
+        switch slim ? SlimXcode.match(path, rules: rules) : .all {
         case .none:
             break
         case .all:
@@ -231,12 +244,12 @@ struct XcodeInstaller {
     ///
     /// - Parameter path: The path of `url` relative to Xcode.app.
     /// - Important: ONLY call this if we own `url`, lest we delete files from the user's Xcode.
-    static func prune(_ url: URL, path: [String]) throws {
+    static func prune(_ url: URL, path: [String], rules: [SlimXcode.Rule] = SlimXcode.rules) throws {
         let children = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
         for child in children {
             try Task.checkCancellation()
             let childPath = path + [child.lastPathComponent]
-            switch SlimXcode.match(childPath) {
+            switch SlimXcode.match(childPath, rules: rules) {
             case .none:
                 try FileManager.default.removeItem(at: child)
             case .all:
@@ -244,7 +257,7 @@ struct XcodeInstaller {
             case .some:
                 // don't follow symlinks: we don't own their destinations
                 if try fileType(child) == .typeDirectory {
-                    try prune(child, path: childPath)
+                    try prune(child, path: childPath, rules: rules)
                 }
             }
         }

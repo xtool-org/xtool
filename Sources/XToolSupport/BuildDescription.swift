@@ -1,6 +1,7 @@
 import Foundation
 import SwiftBuild
 import XPIF
+import XUtils
 
 struct BuildDescription {
     var directory: URL
@@ -32,6 +33,26 @@ struct BuildDescription {
     ///   which determines where host tools (e.g. those used by build tool plugins) are built.
     func pif(buildTargetInfo: SWBBuildTargetInfo) -> XPIF.Container {
         basePIF.relocatingPluginTools(hostSuffix: buildTargetInfo.buildProductsDirectorySuffix)
+    }
+}
+
+/// Both slices of a universal build use the first slice's platform and SDK.
+struct UniversalDestination {
+    let architectures: [String]
+    private let platform: String
+
+    var triple: String { "universal-apple-\(platform)" }
+    var primaryTriple: String { "arm64-apple-\(platform)" }
+
+    init(_ triple: String) throws {
+        // SwiftBuild can fall back to the device platform for unknown environments.
+        let invalid = Console.Error("Universal builds require a macOS or watchOS device triple")
+        guard let match = triple.wholeMatch(of: /([^-]+)-apple-(macosx?|watchos)(\d+(?:\.\d+)*)?/),
+              match.1 != "universal" || match.2 != "macos" else { throw invalid }
+        let watch = match.2 == "watchos"
+        architectures = watch ? ["arm64", "arm64_32"] : ["arm64", "x86_64"]
+        guard match.1 == "universal" || architectures.contains(String(match.1)) else { throw invalid }
+        platform = (watch ? "watchos" : "macosx") + (match.3 ?? "")
     }
 }
 
