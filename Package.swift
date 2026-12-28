@@ -173,6 +173,9 @@ let package = Package(
                 .product(name: "X509", package: "swift-certificates"),
                 .product(name: "CustomDump", package: "swift-custom-dump"),
             ],
+            resources: [
+                .process("Resources"),
+            ],
             swiftSettings: swiftSettings,
         ),
         .target(

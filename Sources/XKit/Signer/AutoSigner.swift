@@ -33,12 +33,16 @@ public struct AutoSigner {
     }
 
     public let context: SigningContext
+    /// A user-supplied identity to use instead of creating a new certificate.
+    public let signingInfo: SigningInfo?
     public let confirmRevocation: @Sendable ([DeveloperServicesCertificate]) async -> Bool
     public init(
         context: SigningContext,
+        signingInfo: SigningInfo? = nil,
         confirmRevocation: @escaping @Sendable ([DeveloperServicesCertificate]) async -> Bool
     ) {
         self.context = context
+        self.signingInfo = signingInfo
         self.confirmRevocation = confirmRevocation
     }
 
@@ -52,6 +56,7 @@ public struct AutoSigner {
         let response = try await DeveloperServicesProvisioningOperation(
             context: context,
             app: app,
+            signingInfo: signingInfo,
             confirmRevocation: confirmRevocation,
             progress: progress
         ).perform()

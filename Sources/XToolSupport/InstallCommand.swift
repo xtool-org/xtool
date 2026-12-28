@@ -11,13 +11,19 @@ struct InstallCommand: AsyncParsableCommand {
     )
 
     @OptionGroup var connectionOptions: ConnectionOptions
+    @OptionGroup var identity: IdentityOptions
 
     @Argument(
         help: "The path to a custom app/ipa to install"
     ) var path: String
 
+    func validate() throws {
+        try identity.validate()
+    }
+
     func run() async throws {
         let token = try AuthToken.saved()
+        let signingInfo = try await identity.signingInfo()
 
         let client = try await connectionOptions.client()
 
@@ -26,7 +32,8 @@ struct InstallCommand: AsyncParsableCommand {
         let installDelegate = XToolInstallerDelegate()
         let installer = IntegratedInstaller(
             auth: token.authData(),
-            delegate: installDelegate
+            delegate: installDelegate,
+            signingInfo: signingInfo
         )
 
         do {
