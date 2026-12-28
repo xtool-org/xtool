@@ -10,7 +10,28 @@ import Foundation
 
 struct GrandSlamValidateRequest: GrandSlamTwoFactorRequest {
     struct Decoder: GrandSlamDataDecoder {
-        static func decode(data: Data) throws {}
+        // Errors are reported in the body of a 200 response. Unlike with GrandSlamOperationRequest,
+        // the status is at the top level.
+        private struct Status: Decodable {
+            let errorCode: Int
+            let errorMessage: String?
+
+            private enum CodingKeys: String, CodingKey {
+                case errorCode = "ec"
+                case errorMessage = "em"
+            }
+        }
+
+        static func decode(data: Data) throws {
+            // If we can't parse the response, let the subsequent login decide whether the code was valid.
+            guard let status = try? PropertyListDecoder().decode(Status.self, from: data),
+                  status.errorCode != 0
+            else { return }
+            throw GrandSlamOperationError(
+                code: status.errorCode,
+                message: status.errorMessage ?? "Unknown error"
+            )
+        }
     }
 
     static let endpoint: GrandSlamEndpoint = .lookup(\.validateCode)
