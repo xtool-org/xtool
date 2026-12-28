@@ -87,7 +87,9 @@ struct BuildServerInitializationTests {
                 expectNoDifference(options?.workingDirectory, root.path)
 
                 let indexData = try #require(SourceKitInitializeBuildResponseData(fromLSPAny: response.data))
-                #expect(indexData.indexStorePath?.hasPrefix(root.path + "/") == true)
+                let index = ProjectLayout(project: root).derivedData.path + "/Index.noindex"
+                expectNoDifference(indexData.indexStorePath, index + "/DataStore")
+                expectNoDifference(indexData.indexDatabasePath, index + "/UniDB/\(root.lastPathComponent).xcindex")
                 await #expect(throws: ResponseError.self) {
                     try await connection.send(initialize(root))
                 }

@@ -16,6 +16,13 @@ package struct TemporaryDirectory: ~Copyable {
         _ = TemporaryDirectoryRoot.current()
     }
 
+    /// A directory inside `directory` that belongs to this process.
+    ///
+    /// It's deleted the next time that a process calls this after we exit.
+    static func claimProcessDirectory(in directory: URL) throws -> URL {
+        try TemporaryDirectoryRoot(directory: directory).url
+    }
+
     /// Creates a temporary directory where `lastPathComponent` is exactly `name`.
     ///
     /// The directory is deleted on deinit or (if the object never deinits) on next launch.
@@ -87,7 +94,7 @@ private struct TemporaryDirectoryRoot {
         }
     }
 
-    private init(directory url: URL) {
+    fileprivate init(directory url: URL) {
         Self.pruneOrphans(in: url)
 
         self._url = Result {
@@ -193,16 +200,5 @@ private struct TemporaryDirectoryRoot {
                 "Could not claim temporary directory in '\(url.path)'"
             }
         }
-    }
-}
-
-extension FileDescriptor {
-    /// Whether this descriptor refers to the file currently at `path`.
-    fileprivate func isLinked(at path: String) -> Bool {
-        // unqualified `stat` would refer to FileDescriptor.stat(), which needs a newer OS
-        var opened = Foundation::stat()
-        var linked = Foundation::stat()
-        guard fstat(rawValue, &opened) == 0, Foundation::stat(path, &linked) == 0 else { return false }
-        return opened.st_dev == linked.st_dev && opened.st_ino == linked.st_ino
     }
 }

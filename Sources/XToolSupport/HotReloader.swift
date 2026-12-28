@@ -41,7 +41,7 @@ actor HotReloader {
             try await Self.fetchXLoad(platform: "iphonesimulator").path
         }
 
-        let scratch = d.workingDirectory.appending(path: "xtool/.xtool-tmp/HotReload")
+        let scratch = ProjectLayout(project: build.projectDirectory).hotReload
         try? FileManager.default.removeItem(at: scratch)
         stagingDirectory = scratch.appending(path: "Staging")
         outputDirectory = scratch.appending(path: "Products")

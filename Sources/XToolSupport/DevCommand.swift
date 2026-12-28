@@ -381,6 +381,41 @@ struct DevRunCommand: ProjserverCommand {
     }
 }
 
+struct DevCleanCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "clean",
+        abstract: "Delete the project's build cache",
+        discussion: """
+        This also shuts down the project server, which cancels any commands that are using it.
+
+        Finished products in ./xtool are left alone.
+
+        Projects share some caches, like compiled SDK modules. Use --all to delete those too, along with \
+        every other project's caches.
+        """
+    )
+
+    @Flag(help: "Delete every project's individual caches, alongside shared caches") var all = false
+
+    func run() async throws {
+        let directory = d.workingDirectory
+        // servers keep their projects loaded, and rely on their build output
+        let serverOptions = ProjserverServerOptions()
+        if all {
+            try await ProjserverClient.shutdownAll(options: serverOptions)
+        } else {
+            try await ProjserverClient(options: serverOptions).shutdown()
+        }
+        let removedLegacyOutput = ProjectLayout(project: directory).removeLegacyBuildOutput()
+        let removedOutput = try all ? SharedCache.cleanAll() : ProjectCache(project: directory).clean()
+        guard removedOutput || removedLegacyOutput else {
+            d.out.print("Nothing to clean")
+            return
+        }
+        d.out.print(all ? "Cleaned all caches" : "Cleaned project cache")
+    }
+}
+
 struct DevCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "dev",
@@ -389,6 +424,7 @@ struct DevCommand: AsyncParsableCommand {
             DevXcodeCommand.self,
             DevBuildCommand.self,
             DevRunCommand.self,
+            DevCleanCommand.self,
             DevBSPCommand.self,
         ],
         defaultSubcommand: DevRunCommand.self

@@ -46,10 +46,15 @@ extension SystemDirectories: DependencyKey {
         #if os(macOS)
         // Not the system temporary directory: it's behind a symlink (/var -> /private/var)
         // and paths under /private aren't handled consistently by tools that resolve symlinks.
-        URL.cachesDirectory.appending(path: "xtool-tests", directoryHint: .isDirectory)
+        let parent = URL.cachesDirectory
         #else
-        FileManager.default.temporaryDirectory.appending(path: "xtool-tests", directoryHint: .isDirectory)
+        let parent = FileManager.default.temporaryDirectory
         #endif
+        let tests = parent.appending(path: "xtool-tests", directoryHint: .isDirectory)
+        // Tests leave things like build output in here. Give each process its own directory, so that it's
+        // eventually deleted.
+        let process = (try? TemporaryDirectory.claimProcessDirectory(in: tests)) ?? tests
+        return process.appending(path: "caches", directoryHint: .isDirectory)
     }
 }
 

@@ -111,6 +111,10 @@ actor XToolBuildServer: QueueBasedMessageHandler {
             response.displayName = "xtool Build Server"
             if var data = SourceKitInitializeBuildResponseData(fromLSPAny: response.data) {
                 data.watchers = Self.watchers
+                // Swift Build's defaults don't account for normal builds having index data that we can use
+                let layout = ProjectLayout(project: directory)
+                data.indexStorePath = layout.indexStore.path
+                data.indexDatabasePath = layout.indexDatabase.path
                 response.data = data.encodeToLSPAny()
             }
             state = .initialized

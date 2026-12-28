@@ -74,7 +74,7 @@ struct SwiftPMBuildDescriberTests {
         #expect(app.dependencies == [.localTarget(.init(targetName: "Widget-Extension"), [])])
         #expect(app.packageProductTargetMembers.map { $0.packageProduct.productName } == ["App"])
         #expect(widget.packageProductTargetMembers.map { $0.packageProduct.productName } == ["Widget"])
-        let appPlist = try readPlist(projectDir.appending(path: "App/Info.plist"))
+        let appPlist = try readPlist(projectDir.appending(path: "App-App/Info.plist"))
         #expect(appPlist["CFBundleVersion"] as? String == "42")
         #expect(appPlist["CFBundleExecutable"] == nil)
         expectNoDifference(app.buildSettings["PRODUCT_NAME"], .string("App"))
@@ -83,7 +83,7 @@ struct SwiftPMBuildDescriberTests {
         expectNoDifference(widget.product, .namePath(.init(components: [.child("Products"), .child("Widget.appex")])))
         #expect(appPlist["CFBundleIconFile"] as? String == "Icon")
         #expect(appPlist["UIDeviceFamily"] == nil)
-        let widgetPlist = try readPlist(projectDir.appending(path: "Widget/Info.plist"))
+        let widgetPlist = try readPlist(projectDir.appending(path: "Widget-Extension/Info.plist"))
         #expect((widgetPlist["NSExtension"] as? [String: String])?["NSExtensionPointIdentifier"]
             == "com.apple.widgetkit-extension")
         let projectText = try String(contentsOf: projectDir.appending(path: "App.xcodeproj/project.pbxproj"), encoding: .utf8)
@@ -106,6 +106,57 @@ struct SwiftPMBuildDescriberTests {
         #expect(runnable.projectURL.path == projectURL.resolvingSymlinksInPath().path)
         #expect(scheme.buildTargets.map(\.name) == ["App-App"])
         #expect(scheme.buildImplicitDependencies)
+    }
+
+    /// Files go with `xtool.yml`, even if the package is somewhere else.
+    @Test(arguments: ["Nested/Package", "../Package"])
+    func supportsPackagesInOtherDirectories(path: String) throws {
+        let temporary = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let root = temporary.appending(path: "App", directoryHint: .isDirectory)
+        let package = root.appending(path: path, directoryHint: .isDirectory).standardizedFileURL
+        for directory in [root, package] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        try writePlist(["CFBundleVersion": "42"], to: package.appending(path: "App.plist"))
+        try Data().write(to: package.appending(path: "Asset.txt"))
+        let schema = try PackSchema(validating: .init(
+            version: .v1, orgID: "com.example", infoPath: "App.plist", entitlementsPath: "App.entitlements",
+            resources: ["Asset.txt"]
+        ))
+        let describer = SwiftPMBuildDescriber(project: .init(
+            base: .init(rootDirectory: root, schema: schema), manifest: package.appending(path: "Package.swift")
+        ))
+        let layout = ProjectLayout(project: root)
+
+        let description = try describer.describe(basePIF: pif(root: package, products: ["App"]))
+        let app = try #require(description.workspace.projects[0].targets.first { $0.id == "xtool:main-app" })
+        let infoPlist = layout.generated.appending(path: "App-App/Info.plist")
+        #expect(app.common.buildConfigs[0].settings[.INFOPLIST_FILE] == infoPlist.path)
+        for file in [infoPlist, layout.generated.appending(path: "empty.c")] {
+            #expect(FileManager.default.fileExists(atPath: file.path))
+        }
+
+        let result = try describer.writeXcodeProject(basePIF: pif(root: package, products: ["App"]))
+        #expect(result.url == layout.output.appending(path: "App.xcworkspace"))
+        #expect(try XcodeWorkspace(url: result.url).children == [
+            .file(.init(base: .container, path: "../\(path)")),
+            .file(.init(base: .group, path: ".xtool-tmp/App.xcodeproj")),
+        ])
+        let project = try XcodeProject(url: layout.scratch.appending(path: "App.xcodeproj")).project
+        #expect(project.packages.map(\.location) == [.local(.init(path: "../../\(path)"))])
+        guard case .native(let target) = project.targets.first else {
+            Issue.record("Expected a native target")
+            return
+        }
+        #expect(target.buildSettings["CODE_SIGN_ENTITLEMENTS"] == .string("../../\(path)/App.entitlements"))
+        let projectText = try String(
+            contentsOf: layout.scratch.appending(path: "App.xcodeproj/project.pbxproj"), encoding: .utf8
+        )
+        #expect(projectText.contains("../../\(path)/Asset.txt"))
+
+        #expect(!ProjectLayout(project: package).output.fileOrSymlinkExists)
+        #expect(!ProjectLayout(project: package).cache.fileOrSymlinkExists)
     }
 
     @Test func dumpsPIFAndGeneratesProjectForSwiftPackage() async throws {
@@ -138,7 +189,7 @@ struct SwiftPMBuildDescriberTests {
         #expect(result.bundleID == "com.example.Sample")
         let project = try XcodeProject(url: root.appending(path: "xtool/.xtool-tmp/Sample.xcodeproj"))
         #expect(project.project.targets.count == 1)
-        let plist = try readPlist(root.appending(path: "xtool/.xtool-tmp/Sample/Info.plist"))
+        let plist = try readPlist(root.appending(path: "xtool/.xtool-tmp/Sample-App/Info.plist"))
         #expect(plist["MinimumOSVersion"] == nil)
         #expect(plist["UILaunchScreen"] == nil)
         #expect(project.project.buildSettings["IPHONEOS_DEPLOYMENT_TARGET"] == .string("15.0"))
