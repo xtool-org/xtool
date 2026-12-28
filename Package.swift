@@ -77,6 +77,7 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-openapi-generator", from: "1.6.0"),
         .package(url: "https://github.com/apple/swift-openapi-runtime", from: "1.0.0"),
         .package(url: "https://github.com/apple/swift-openapi-urlsession", from: "1.0.0"),
+        .package(url: "https://github.com/apple/swift-nio", from: "2.77.0"),
         .package(url: "https://github.com/apple/swift-collections", from: "1.7.1"),
         .package(url: "https://github.com/apple/xcode-project-format.git", .upToNextMinor(from: "0.1.0")),
 
@@ -166,6 +167,7 @@ let package = Package(
                 "CXKit",
                 "XToolMacros",
                 .product(name: "ConcurrencyExtras", package: "swift-concurrency-extras"),
+                .product(name: "Crypto", package: "swift-crypto"),
                 .product(name: "Dependencies", package: "swift-dependencies"),
                 .product(name: "SystemPackage", package: "swift-system"),
                 .product(
@@ -223,6 +225,7 @@ let package = Package(
                 "XInputTracking",
                 "XKit",
                 "XToolSupport",
+                "Projserver",
                 "XCLIUtils",
                 "XSwiftPM",
                 "StringCatalogs",
@@ -231,6 +234,7 @@ let package = Package(
                 .product(name: "DependenciesTestSupport", package: "swift-dependencies"),
                 .product(name: "CustomDump", package: "swift-custom-dump"),
                 .product(name: "SwiftBuild", package: "swift-build"),
+                .product(name: "NIOEmbedded", package: "swift-nio"),
             ],
             exclude: ["Fixtures"],
             swiftSettings: swiftSettings,
@@ -280,6 +284,20 @@ let package = Package(
             swiftSettings: swiftSettings,
         ),
         .target(
+            name: "Projserver",
+            dependencies: [
+                "XCLIUtils",
+                "XUtils",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "Dependencies", package: "swift-dependencies"),
+                .product(name: "ConcurrencyExtras", package: "swift-concurrency-extras"),
+                .product(name: "Crypto", package: "swift-crypto"),
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
+            ],
+            swiftSettings: swiftSettings,
+        ),
+        .target(
             name: "XToolSupport",
             dependencies: [
                 "XInputTracking",
@@ -289,6 +307,7 @@ let package = Package(
                 "FileSystemMonitoring",
                 "SwiftyMobileDevice",
                 "XKit",
+                "Projserver",
                 "XCLIUtils",
                 "XSwiftPM",
                 "XUtils",

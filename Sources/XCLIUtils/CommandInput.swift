@@ -1,3 +1,4 @@
+import ConcurrencyExtras
 import Dependencies
 import Foundation
 import XUtils
@@ -19,6 +20,21 @@ package struct CommandInput: DependencyKey, Sendable {
     package func read(upTo limit: DataChannel.Limit = .unlimited) async throws -> Data? {
         try Task.checkCancellation()
         return try await readImpl(limit)
+    }
+
+    /// This input with `data`, which was already read from it, put back at the start.
+    package func prepending(_ data: Data) -> Self {
+        let prefix = LockIsolated(data)
+        return Self { limit in
+            let chunk = try prefix.withValue { prefix -> Data? in
+                guard !prefix.isEmpty else { return nil }
+                let count = min(try limit.limit(prefix), prefix.count)
+                defer { prefix.removeFirst(count) }
+                return prefix.prefix(count)
+            }
+            if let chunk { return chunk }
+            return try await self.read(upTo: limit)
+        }
     }
 
     /// Cancellation discards bytes already consumed for this line.
