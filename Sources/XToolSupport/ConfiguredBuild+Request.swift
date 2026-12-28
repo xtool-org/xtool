@@ -23,6 +23,9 @@ extension ConfiguredBuild {
         targets: BuildScope.ResolvedTargets
     ) async throws -> SWBBuildRequest {
         var request = try await baseRequest(for: scope)
+        if let configurationName = targets.configurationName {
+            request.parameters.configurationName = configurationName
+        }
         request.useImplicitDependencies = targets.buildImplicitDependencies
         request.configuredTargets = targets.buildTargets.map { SWBConfiguredTarget(guid: $0.value) }
         return request

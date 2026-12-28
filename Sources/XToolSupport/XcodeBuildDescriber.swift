@@ -35,7 +35,8 @@ struct XcodeBuildDescriber {
     static func resolve(
         scheme: String,
         schemes: XcodeSchemeResolver,
-        workspace: XPIF.Workspace
+        workspace: XPIF.Workspace,
+        configuration: BuildConfiguration
     ) throws -> BuildScope.ResolvedTargets {
         // TODO: swb: use bona fide scheme request
         let selection = try schemes.scheme(named: scheme)
@@ -64,16 +65,51 @@ struct XcodeBuildDescriber {
         guard reachable.contains(app.id) else {
             throw Console.Error("Scheme '\(scheme)' does not build its runnable application for running.")
         }
+        let schemeConfiguration = switch configuration {
+        case .debug: selection.launchConfiguration
+        case .release: selection.archiveConfiguration
+        }
+        try validateConfiguration(schemeConfiguration ?? configuration.swiftBuildValue, for: targets, in: workspace)
         return BuildScope.ResolvedTargets(
-            application: app.id, buildTargets: targets, buildImplicitDependencies: selection.buildImplicitDependencies
+            application: app.id,
+            buildTargets: targets,
+            buildImplicitDependencies: selection.buildImplicitDependencies,
+            configurationName: schemeConfiguration
         )
+    }
+
+    /// Rejects configurations missing from non-package Xcode targets instead of letting
+    /// Swift Build silently fall back to `defaultConfigurationName`.
+    static func validateConfiguration(
+        _ name: String,
+        for targetIDs: [XPIF.GUID],
+        in workspace: XPIF.Workspace
+    ) throws {
+        let selected = Set(targetIDs)
+        for project in workspace.projects where !project.isPackage {
+            let projectConfigs = project.buildConfigs.map(\.name)
+            for target in project.targets where selected.contains(target.id) {
+                let targetConfigs = target.common.buildConfigs.map(\.name)
+                let available = targetConfigs.isEmpty ? projectConfigs : targetConfigs
+                guard available.isEmpty || available.contains(name) else {
+                    throw Console.Error(
+                        "Build configuration '\(name)' does not exist in target '\(target.common.name)'. "
+                            + "Available configurations: \(available.joined(separator: ", "))."
+                    )
+                }
+            }
+        }
     }
 
     func describe(pif: XPIF.Container) throws -> XPIF.Container {
         var pif = pif
         let projectIndex = try pif.workspace.projects.indices.first
             .orThrow(Console.Error("Xcode workspace contains no projects."))
-        try pif.workspace.addUmbrellaTarget(toProjectAt: projectIndex)
+        let configurations = pif.workspace.projects[projectIndex].buildConfigs.map(\.name)
+        try pif.workspace.addUmbrellaTarget(
+            toProjectAt: projectIndex,
+            configurations: configurations.isEmpty ? ["Debug", "Release"] : configurations
+        )
         return pif
     }
 }

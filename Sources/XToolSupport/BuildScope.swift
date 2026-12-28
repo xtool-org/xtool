@@ -27,18 +27,25 @@ struct BuildScope: Hashable, Sendable, Codable {
         var application: XPIF.GUID?
         var buildTargets: [XPIF.GUID]
         var buildImplicitDependencies: Bool
+        /// The build configuration name selected by the scheme, if any.
+        var configurationName: String?
     }
 
     func resolveTargets(in snapshot: ProjectSnapshot) throws -> ResolvedTargets {
         switch targets {
         case .automatic:
             if let scheme = snapshot.project.base.schema.scheme {
-                return try Self.resolve(scheme: scheme, in: snapshot)
+                return try Self.resolve(scheme: scheme, configuration: configuration, in: snapshot)
             }
             let app = try Self.soleApplication(in: snapshot)
+            if case .xcode = snapshot.schemes {
+                try XcodeBuildDescriber.validateConfiguration(
+                    configuration.swiftBuildValue, for: [app], in: snapshot.basePIF.workspace
+                )
+            }
             return ResolvedTargets(application: app, buildTargets: [app], buildImplicitDependencies: true)
         case .scheme(let scheme):
-            return try Self.resolve(scheme: scheme, in: snapshot)
+            return try Self.resolve(scheme: scheme, configuration: configuration, in: snapshot)
         case .all:
             return ResolvedTargets(
                 application: nil,
@@ -48,13 +55,15 @@ struct BuildScope: Hashable, Sendable, Codable {
         }
     }
 
-    private static func resolve(scheme: String, in snapshot: ProjectSnapshot) throws -> ResolvedTargets {
+    private static func resolve(
+        scheme: String, configuration: BuildConfiguration, in snapshot: ProjectSnapshot
+    ) throws -> ResolvedTargets {
         switch snapshot.schemes {
         case .unsupported:
             throw Console.Error("Scheme selection requires an Xcode project or workspace.")
         case .xcode(let schemes):
             return try XcodeBuildDescriber.resolve(
-                scheme: scheme, schemes: schemes, workspace: snapshot.basePIF.workspace
+                scheme: scheme, schemes: schemes, workspace: snapshot.basePIF.workspace, configuration: configuration
             )
         }
     }

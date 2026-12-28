@@ -86,6 +86,8 @@ struct XcodeSchemeTests {
         expectNoDifference(written.buildTargets.map(\.buildableName), original.buildTargets.map(\.buildableName))
         expectNoDifference(written.runnable?.objectID, original.runnable?.objectID)
         expectNoDifference(written.buildImplicitDependencies, original.buildImplicitDependencies)
+        expectNoDifference(written.launchConfiguration, original.launchConfiguration ?? "Debug")
+        expectNoDifference(written.archiveConfiguration, original.archiveConfiguration ?? "Release")
         let selection = try #require(try await describe(scheme: "Secondary", root: root).resolved)
         expectNoDifference(selection.application, originalSelection.application)
         expectNoDifference(selection.buildTargets, originalSelection.buildTargets)
@@ -218,12 +220,168 @@ struct XcodeSchemeTests {
                 let request = scoped.buildRequest()
                 expectNoDifference(request.configuredTargets.map(\.guid), selection.buildTargets.map(\.value))
                 #expect(!request.useImplicitDependencies)
+                expectNoDifference(request.parameters.configurationName, "Release")
                 let application = try await scoped.application()
                 expectNoDifference(application.name, "OtherApp")
             }
         }
     }
+
+    @Test(.requiresXcode) func usesSchemeBuildConfigurationsForCustomConfigs() async throws {
+        let temporary = try makeCustomConfigurationsProject()
+        let root = temporary.url.appending(path: "Projects")
+        let snapshot = try await XToolProject.testXcode(root.appending(path: "App.xcodeproj")).load()
+        try await snapshot.withConfiguredBuild(ConfiguredBuild.Parameters()) { build in
+            try await build.withScope(BuildScope(targets: .scheme("App Staging"), configuration: .debug, triple: triple)) { scoped in
+                let request = scoped.buildRequest()
+                expectNoDifference(request.parameters.configurationName, "Staging Debug")
+                expectNoDifference(request.parameters.action, "build")
+                let application = try await scoped.application()
+                expectNoDifference(application.bundleID, "sh.xtool.examples.App.staging.debug")
+            }
+            try await build.withScope(BuildScope(targets: .scheme("App Staging"), configuration: .release, triple: triple)) { scoped in
+                let request = scoped.buildRequest()
+                expectNoDifference(request.parameters.configurationName, "Staging Release")
+                expectNoDifference(request.parameters.action, "install")
+                let application = try await scoped.application()
+                expectNoDifference(application.bundleID, "sh.xtool.examples.App.staging.release")
+            }
+        }
+    }
     #endif
+
+    @Test func rejectsMissingBuildConfiguration() async throws {
+        let temporary = try makeCustomConfigurationsProject()
+        let root = temporary.url.appending(path: "Projects")
+        let snapshot = try await XToolProject.testXcode(root.appending(path: "App.xcodeproj")).load()
+        expectNoDifference(
+            try BuildScope(targets: .scheme("App Staging"), configuration: .debug, triple: triple)
+                .resolveTargets(in: snapshot).configurationName,
+            "Staging Debug"
+        )
+        expectNoDifference(
+            try BuildScope(targets: .scheme("App Staging"), configuration: .release, triple: triple)
+                .resolveTargets(in: snapshot).configurationName,
+            "Staging Release"
+        )
+        #expect(throws: Console.Error.self) {
+            try BuildScope(targets: .automatic, configuration: .debug, triple: triple).resolveTargets(in: snapshot)
+        }
+        #expect(throws: Console.Error.self) {
+            try BuildScope(targets: .automatic, configuration: .release, triple: triple).resolveTargets(in: snapshot)
+        }
+        #expect(throws: Console.Error.self) {
+            try BuildScope(targets: .scheme("App MissingConfig"), configuration: .debug, triple: triple).resolveTargets(in: snapshot)
+        }
+        let written = try XcodeScheme(named: "App Staging", containers: [root.appending(path: "App.xcodeproj")])
+        expectNoDifference(written.launchConfiguration, "Staging Debug")
+        expectNoDifference(written.archiveConfiguration, "Staging Release")
+        try written.write(in: root.appending(path: "App.xcodeproj"), shared: true)
+        let roundTripped = try XcodeScheme(named: "App Staging", containers: [root.appending(path: "App.xcodeproj")])
+        expectNoDifference(roundTripped.launchConfiguration, "Staging Debug")
+        expectNoDifference(roundTripped.archiveConfiguration, "Staging Release")
+        let umbrella = try #require(
+            snapshot.basePIF.workspace.projects.flatMap(\.targets).first { $0.id == XPIF.Workspace.umbrellaTargetGUID }
+        )
+        expectNoDifference(
+            umbrella.common.buildConfigs.map(\.name),
+            ["Staging Debug", "Staging Release", "Prod Debug", "Prod Release"]
+        )
+    }
+
+    private func makeCustomConfigurationsProject() throws -> TemporaryDirectory {
+        let temporary = try TemporaryDirectory(name: "CustomConfigs")
+        let root = temporary.url.appending(path: "Projects")
+        try FileManager.default.copyItem(at: projects(), to: root)
+        let projectURL = root.appending(path: "App.xcodeproj")
+        let xcprojURL = projectURL.appending(path: "project.xcproj")
+        var xcproj = try String(contentsOf: xcprojURL, encoding: .utf8)
+        xcproj = xcproj.replacingOccurrences(
+            of: #""default-configuration": "Debug","#,
+            with: #""default-configuration": "Prod Release","#
+        )
+        xcproj = xcproj.replacingOccurrences(
+            of: """
+              "configurations": [
+                { "id": "A80000000000000000000001", "name": "Debug" },
+                { "id": "A80000000000000000000002", "name": "Release" },
+              ],
+            """,
+            with: """
+              "configurations": [
+                { "id": "A80000000000000000000001", "name": "Staging Debug" },
+                { "id": "A80000000000000000000002", "name": "Staging Release" },
+                { "id": "A80000000000000000000005", "name": "Prod Debug" },
+                { "id": "A80000000000000000000006", "name": "Prod Release" },
+              ],
+            """
+        )
+        xcproj = xcproj.replacingOccurrences(
+            of: """
+                  "specialized-configurations": [
+                    { "id": "A80000000000000000000003", "name": "Debug" },
+                    { "id": "A80000000000000000000004", "name": "Release" },
+                  ],
+            """,
+            with: """
+                  "specialized-configurations": [
+                    { "id": "A80000000000000000000003", "name": "Staging Debug" },
+                    { "id": "A80000000000000000000004", "name": "Staging Release" },
+                    { "id": "A80000000000000000000007", "name": "Prod Debug" },
+                    { "id": "A80000000000000000000008", "name": "Prod Release" },
+                  ],
+            """
+        )
+        xcproj = xcproj.replacingOccurrences(
+            of: #""PRODUCT_BUNDLE_IDENTIFIER": "sh.xtool.examples.App","#,
+            with: """
+                "PRODUCT_BUNDLE_IDENTIFIER[config=Staging Debug]": "sh.xtool.examples.App.staging.debug",
+                "PRODUCT_BUNDLE_IDENTIFIER[config=Staging Release]": "sh.xtool.examples.App.staging.release",
+                "PRODUCT_BUNDLE_IDENTIFIER[config=Prod Debug]": "sh.xtool.examples.App.prod.debug",
+                "PRODUCT_BUNDLE_IDENTIFIER[config=Prod Release]": "sh.xtool.examples.App.prod.release",
+            """
+        )
+        try xcproj.write(to: xcprojURL, atomically: true, encoding: .utf8)
+
+        let schemesDir = projectURL.appending(path: "xcshareddata/xcschemes")
+        try FileManager.default.createDirectory(at: schemesDir, withIntermediateDirectories: true)
+        let stagingScheme = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <Scheme version="1.3">
+          <BuildAction buildImplicitDependencies="YES">
+            <BuildActionEntries>
+              <BuildActionEntry buildForRunning="YES">
+                <BuildableReference
+                  BuildableIdentifier="primary"
+                  BlueprintIdentifier="A50000000000000000000001"
+                  BuildableName="App.app"
+                  BlueprintName="App"
+                  ReferencedContainer="container:App.xcodeproj"/>
+              </BuildActionEntry>
+            </BuildActionEntries>
+          </BuildAction>
+          <LaunchAction buildConfiguration="Staging Debug">
+            <BuildableProductRunnable runnableDebuggingMode="0">
+              <BuildableReference
+                BuildableIdentifier="primary"
+                BlueprintIdentifier="A50000000000000000000001"
+                BuildableName="App.app"
+                BlueprintName="App"
+                ReferencedContainer="container:App.xcodeproj"/>
+            </BuildableProductRunnable>
+          </LaunchAction>
+          <ArchiveAction buildConfiguration="Staging Release" revealArchiveInOrganizer="YES"/>
+        </Scheme>
+        """
+        try Data(stagingScheme.utf8).write(to: schemesDir.appending(path: "App Staging.xcscheme"))
+
+        let missingConfigScheme = stagingScheme.replacingOccurrences(
+            of: #"buildConfiguration="Staging Debug""#,
+            with: #"buildConfiguration="Missing""#
+        )
+        try Data(missingConfigScheme.utf8).write(to: schemesDir.appending(path: "App MissingConfig.xcscheme"))
+        return temporary
+    }
 
     private func projects() -> URL {
         fixtureURL("Projects")
