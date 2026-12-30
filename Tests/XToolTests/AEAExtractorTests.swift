@@ -358,6 +358,33 @@ private func expectExtractionError(_ aea: Data, containing message: String) {
     )
 }
 
+@Test func aeaHardLinkClusterSurvivesAliasReplacement() throws {
+    // Replacing an alias must not orphan the cluster: the first file
+    // is still there for later members.
+    var payload = Data()
+    payload.append(aaEntry(
+        path: "Xcode.app/usr/bin/tool", type: "F",
+        data: Data("binary".utf8), hardLinkCluster: 7
+    ))
+    payload.append(aaEntry(
+        path: "Xcode.app/usr/bin/tool-alias", type: "F",
+        hardLinkCluster: 7, includeData: false
+    ))
+    payload.append(aaEntry(
+        path: "Xcode.app/usr/bin/tool-alias", type: "F",
+        data: Data("replaced".utf8)
+    ))
+    payload.append(aaEntry(
+        path: "Xcode.app/usr/bin/tool-other", type: "F",
+        hardLinkCluster: 7, includeData: false
+    ))
+    let (output, _) = try extractToTemporaryDirectory(makeAEA(payload: payload))
+    let alias = output.appendingPathComponent("Xcode.app/usr/bin/tool-alias")
+    let other = output.appendingPathComponent("Xcode.app/usr/bin/tool-other")
+    #expect(try String(contentsOf: alias, encoding: .utf8) == "replaced")
+    #expect(try String(contentsOf: other, encoding: .utf8) == "binary")
+}
+
 @Test func aeaRejectsImplausibleRawSize() {
     var aea = makeAEA(payload: syntheticPayload())
     // rawSize lives at the start of the root header (0xEC here).

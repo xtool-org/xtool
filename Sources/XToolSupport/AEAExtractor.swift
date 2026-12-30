@@ -477,10 +477,6 @@ private enum AppleArchive {
         }
         let target = parent.appendingPathComponent(String(components.last!))
 
-        // Replacing a path that a hard-link cluster points at orphans the
-        // cluster: later members would link to whatever is there now.
-        hardLinks = hardLinks.filter { !isSameFile($0.value, target) }
-
         switch entryType {
         case UInt8(ascii: "D"):
             guard (try? fileManager.destinationOfSymbolicLink(atPath: target.path)) == nil else {
@@ -494,7 +490,7 @@ private enum AppleArchive {
                 at: target.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            try removeExisting(at: target, path: path)
+            try removeExisting(at: target, path: path, hardLinks: &hardLinks)
             try fileManager.createSymbolicLink(
                 atPath: target.path, withDestinationPath: linkTarget
             )
@@ -511,7 +507,16 @@ private enum AppleArchive {
                         as? FileAttributeType == .typeRegular else {
                     throw Console.Error("Malformed Apple Archive entry '\(path)'.")
                 }
-                try removeExisting(at: target, path: path)
+                try removeExisting(at: target, path: path, hardLinks: &hardLinks)
+                // Removing the target may have removed the first file
+                // itself (same entry, another spelling); linking then
+                // would pick up whatever replaces it.
+                guard hardLinks[hardLinkCluster] != nil,
+                      (try? fileManager.destinationOfSymbolicLink(atPath: first.path)) == nil,
+                      (try? fileManager.attributesOfItem(atPath: first.path))?[.type]
+                        as? FileAttributeType == .typeRegular else {
+                    throw Console.Error("Malformed Apple Archive entry '\(path)'.")
+                }
                 do {
                     try fileManager.linkItem(at: first, to: target)
                 } catch {
@@ -521,7 +526,7 @@ private enum AppleArchive {
             }
             // Remove first so overwriting doesn't truncate through an
             // existing hard link and corrupt its other members.
-            try removeExisting(at: target, path: path)
+            try removeExisting(at: target, path: path, hardLinks: &hardLinks)
             _ = fileManager.createFile(atPath: target.path, contents: nil)
             let handle = try FileHandle(forWritingTo: target)
             defer { try? handle.close() }
@@ -550,35 +555,32 @@ private enum AppleArchive {
 
     // Clear whatever an entry replaces, but never recursively: a
     // non-empty directory in the way means the archive is malformed.
-    private static func removeExisting(at target: URL, path: String) throws {
+    private static func removeExisting(
+        at target: URL,
+        path: String,
+        hardLinks: inout [UInt64: URL]
+    ) throws {
         let fileManager = FileManager.default
         if (try? fileManager.destinationOfSymbolicLink(atPath: target.path)) != nil {
             try fileManager.removeItem(at: target)
-            return
+        } else if fileManager.fileExists(atPath: target.path) {
+            if (try? fileManager.attributesOfItem(atPath: target.path))?[.type]
+                as? FileAttributeType == .typeDirectory,
+               !(try fileManager.contentsOfDirectory(atPath: target.path)).isEmpty {
+                throw Console.Error("Malformed Apple Archive entry '\(path)'.")
+            }
+            try fileManager.removeItem(at: target)
         }
-        guard fileManager.fileExists(atPath: target.path) else { return }
-        if (try? fileManager.attributesOfItem(atPath: target.path))?[.type]
-            as? FileAttributeType == .typeDirectory,
-           !(try fileManager.contentsOfDirectory(atPath: target.path)).isEmpty {
-            throw Console.Error("Malformed Apple Archive entry '\(path)'.")
+        // A cluster only dies with its first file. Replacing an alias
+        // (same inode, different name) leaves the first file in place,
+        // so check existence instead of inode equality. This runs
+        // before the replacement is created, so a replaced first file
+        // is still missing here. destinationOfSymbolicLink keeps the
+        // check from following a symlink at the first path.
+        hardLinks = hardLinks.filter { _, first in
+            fileManager.fileExists(atPath: first.path)
+                || (try? fileManager.destinationOfSymbolicLink(atPath: first.path)) != nil
         }
-        try fileManager.removeItem(at: target)
-    }
-
-    // Same path, or same inode via a spelling the filesystem treats as
-    // equal (case variants on APFS).
-    private static func isSameFile(_ lhs: URL, _ rhs: URL) -> Bool {
-        if lhs.path == rhs.path { return true }
-        let fileManager = FileManager.default
-        guard let left = try? fileManager.attributesOfItem(atPath: lhs.path),
-              let right = try? fileManager.attributesOfItem(atPath: rhs.path),
-              let leftInode = left[.systemFileNumber] as? NSNumber,
-              let rightInode = right[.systemFileNumber] as? NSNumber,
-              let leftDevice = left[.systemNumber] as? NSNumber,
-              let rightDevice = right[.systemNumber] as? NSNumber else {
-            return false
-        }
-        return leftInode == rightInode && leftDevice == rightDevice
     }
 }
 
