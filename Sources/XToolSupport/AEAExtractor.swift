@@ -561,8 +561,10 @@ private enum AppleArchive {
         hardLinks: inout [UInt64: URL]
     ) throws {
         let fileManager = FileManager.default
+        var removed = false
         if (try? fileManager.destinationOfSymbolicLink(atPath: target.path)) != nil {
             try fileManager.removeItem(at: target)
+            removed = true
         } else if fileManager.fileExists(atPath: target.path) {
             if (try? fileManager.attributesOfItem(atPath: target.path))?[.type]
                 as? FileAttributeType == .typeDirectory,
@@ -570,7 +572,12 @@ private enum AppleArchive {
                 throw Console.Error("Malformed Apple Archive entry '\(path)'.")
             }
             try fileManager.removeItem(at: target)
+            removed = true
         }
+        // Nothing was replaced, so no cluster can have lost its first
+        // file here. Skipping the scan keeps extraction linear when
+        // most entries land at new paths.
+        guard removed, !hardLinks.isEmpty else { return }
         // A cluster only dies with its first file. Replacing an alias
         // (same inode, different name) leaves the first file in place,
         // so check existence instead of inode equality. This runs
