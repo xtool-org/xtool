@@ -25,12 +25,12 @@ struct SDKCommand: AsyncParsableCommand {
 struct DevSDKBuildCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "build",
-        abstract: "Build the Darwin SDK from Xcode.xip"
+        abstract: "Build the Darwin SDK from Xcode.xip or Xcode.aea"
     )
 
     @Argument(
-        help: "Path to Xcode.xip or Xcode.app",
-        completion: .file(extensions: ["xip", "app"])
+        help: "Path to Xcode.xip, Xcode.aea, or Xcode.app",
+        completion: .file(extensions: ["xip", "aea", "app"])
     )
     var path: String
 
@@ -86,8 +86,8 @@ struct DevSDKInstallCommand: AsyncParsableCommand {
     )
 
     @Argument(
-        help: "Path to Xcode.xip, Xcode.app, or darwin.xtoolsdk",
-        completion: .file(extensions: ["xip", "app", "xtoolsdk"])
+        help: "Path to Xcode.xip, Xcode.aea, Xcode.app, or darwin.xtoolsdk",
+        completion: .file(extensions: ["xip", "aea", "app", "xtoolsdk"])
     )
     var path: String
 
@@ -194,9 +194,9 @@ struct EnsureSDKOperation {
         func generateSDK() async throws {
             let path = try await Console.prompt("""
             Please download Xcode from http://developer.apple.com/download/all/?q=Xcode
-            and enter the path to the downloaded Xcode.xip.
+            and enter the path to the downloaded Xcode.xip or Xcode.aea.
 
-            Path to Xcode.xip: \("" /* pacify swiftlint trailing_whitespace */)
+            Path to Xcode archive: \("" /* pacify swiftlint trailing_whitespace */)
             """)
 
             let expanded = (path as NSString).expandingTildeInPath

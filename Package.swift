@@ -184,6 +184,12 @@ let package = Package(
             ],
             swiftSettings: swiftSettings,
         ),
+        .systemLibrary(
+            name: "CLZMA",
+            providers: [
+                .aptItem(["liblzma-dev"])
+            ]
+        ),
         .target(
             name: "XToolSupport",
             dependencies: [
@@ -195,6 +201,11 @@ let package = Package(
                 .product(name: "SystemPackage", package: "swift-system"),
                 .product(name: "Dependencies", package: "swift-dependencies"),
                 .product(name: "libunxip", package: "unxip"),
+                .product(name: "Crypto", package: "swift-crypto"),
+                .target(
+                    name: "CLZMA",
+                    condition: .when(platforms: [.linux, .android])
+                ),
             ],
             cSettings: cSettings,
             swiftSettings: swiftSettings,
