@@ -78,19 +78,14 @@ private struct Archive {
 
         guard segmentSize >= 4096, segmentSize <= 64 * 1024 * 1024,
               segmentsPerCluster >= 1, segmentsPerCluster <= 1024,
-              rawSize > 0, containerSize > 0, containerSize <= fileSize,
-              rawSize <= containerSize * 100 else {
+              rawSize > 0, containerSize > 0, containerSize <= fileSize else {
             throw Console.Error("The file at '\(path)' does not appear to be a valid AEA file.")
         }
 
-        let checksumSize: Int
-        switch checksumMode {
-        case 0: checksumSize = 0
-        case 1: checksumSize = 8
-        case 2: checksumSize = 32
-        default:
+        guard checksumMode == 2 else {
             throw Console.Error("Unsupported AEA checksum mode \(checksumMode) in '\(path)'.")
         }
+        let checksumSize = 32
         let entrySize = 8 + checksumSize
         let segmentCount = Int((rawSize + UInt64(segmentSize) - 1) / UInt64(segmentSize))
 
@@ -146,6 +141,9 @@ private struct Archive {
 
     func decompress(_ segment: Segment, index: Int) throws -> Data {
         let stored = try read(offset: segment.fileOffset, count: segment.compressedSize)
+        if compression == UInt8(ascii: "-"), segment.compressedSize != segment.originalSize {
+            throw Console.Error("Malformed AEA segment \(index).")
+        }
         let decoded: Data
         if segment.compressedSize == segment.originalSize {
             // Segments that don't compress are stored verbatim.
@@ -161,10 +159,11 @@ private struct Archive {
         guard decoded.count == segment.originalSize else {
             throw Console.Error("AEA segment \(index) decompressed to the wrong size.")
         }
+        // TODO: verify the archive signature/HMAC too
         if checksumMode == 2 {
             let digest = SHA256.hash(data: decoded)
             guard Array(digest) == Array(segment.checksum) else {
-                throw Console.Error("AEA segment \(index) failed checksum verification.")
+                throw Console.Error("Checksum mismatch in segment \(index).")
             }
         }
         return decoded
@@ -215,12 +214,11 @@ private struct Archive {
             count = originalSize
         }.withUnsafeBufferPointer { Data($0) }
         #else
-        throw Console.Error("LZMA decompression is not available on this platform.")
+        throw Console.Error("No LZMA decoder on this platform.")
         #endif
     }
 }
 
-// Random access to the decompressed payload, caching the last segment.
 private final class DecodedSource {
     let archive: Archive
     var size: UInt64 { archive.rawSize }
@@ -288,6 +286,8 @@ private enum AppleArchive {
 
         var wanted = 0
         var directoryModes: [(URL, UInt32)] = []
+        var hardLinks: [UInt64: URL] = [:]
+        var symlinkPaths: Set<String> = []
         var offset: UInt64 = 0
         var lastProgress = -1
 
@@ -311,6 +311,7 @@ private enum AppleArchive {
             var entryType: UInt8 = 0
             var mode: UInt32 = 0
             var linkTarget: String?
+            var hardLinkCluster: UInt64?
             var blobs: [(key: String, size: UInt64)] = []
 
             var cursor = 6
@@ -331,6 +332,7 @@ private enum AppleArchive {
                     cursor += byteCount
                     if key == "TYP" { entryType = UInt8(truncatingIfNeeded: value) }
                     if key == "MOD" { mode = UInt32(truncatingIfNeeded: value) }
+                    if key == "HLC" { hardLinkCluster = value }
                 case UInt8(ascii: "P"), UInt8(ascii: "p"):
                     let lengthSize = type == UInt8(ascii: "P") ? 2 : 4
                     guard cursor + lengthSize <= headerSize else {
@@ -373,15 +375,17 @@ private enum AppleArchive {
             var blobCursor = offset + UInt64(headerSize)
             var dataOffset = blobCursor
             var dataSize: UInt64 = 0
+            var hasData = false
             for blob in blobs {
                 if blob.key == "DAT" {
+                    hasData = true
                     dataOffset = blobCursor
                     dataSize = blob.size
                 }
+                guard blob.size <= source.size - blobCursor else {
+                    throw Console.Error("Truncated Apple Archive entry '\(path)'.")
+                }
                 blobCursor += blob.size
-            }
-            guard blobCursor <= source.size else {
-                throw Console.Error("Truncated Apple Archive entry '\(path)'.")
             }
 
             if !path.isEmpty {
@@ -393,11 +397,15 @@ private enum AppleArchive {
                     entryType: entryType,
                     mode: mode,
                     linkTarget: linkTarget,
+                    hardLinkCluster: hardLinkCluster,
+                    hasData: hasData,
                     dataOffset: dataOffset,
                     dataSize: dataSize,
                     source: source,
                     root: root,
-                    directoryModes: &directoryModes
+                    directoryModes: &directoryModes,
+                    hardLinks: &hardLinks,
+                    symlinkPaths: &symlinkPaths
                 )
             }
 
@@ -409,7 +417,11 @@ private enum AppleArchive {
             }
         }
 
+        if lastProgress != 100 {
+            progress(100)
+        }
         // Apply directory modes last so read-only directories don't block children.
+        // TODO: restore xattrs (XAT) if the SDK ever needs them
         for (url, mode) in directoryModes where mode != 0 {
             try? fileManager.setAttributes(
                 [.posixPermissions: NSNumber(value: mode & 0o777)],
@@ -424,15 +436,24 @@ private enum AppleArchive {
         entryType: UInt8,
         mode: UInt32,
         linkTarget: String?,
+        hardLinkCluster: UInt64?,
+        hasData: Bool,
         dataOffset: UInt64,
         dataSize: UInt64,
         source: DecodedSource,
         root: URL,
-        directoryModes: inout [(URL, UInt32)]
+        directoryModes: inout [(URL, UInt32)],
+        hardLinks: inout [UInt64: URL],
+        symlinkPaths: inout Set<String>
     ) throws {
         let components = path.split(separator: "/")
         guard !path.hasPrefix("/"), !components.contains("..") else {
-            throw Console.Error("Refusing to extract unsafe path '\(path)'.")
+            throw Console.Error("Unsafe path '\(path)'.")
+        }
+        // Writing through a symlinked parent would escape outDir.
+        for end in 1..<components.count
+        where symlinkPaths.contains(components[..<end].joined(separator: "/")) {
+            throw Console.Error("Unsafe path '\(path)'.")
         }
         let target = components.reduce(root) { $0.appendingPathComponent(String($1)) }
         let fileManager = FileManager.default
@@ -454,6 +475,7 @@ private enum AppleArchive {
             try fileManager.createSymbolicLink(
                 atPath: target.path, withDestinationPath: linkTarget
             )
+            symlinkPaths.insert(components.joined(separator: "/"))
         case UInt8(ascii: "F"):
             try fileManager.createDirectory(
                 at: target.deletingLastPathComponent(),
@@ -461,6 +483,22 @@ private enum AppleArchive {
             )
             if (try? fileManager.destinationOfSymbolicLink(atPath: target.path)) != nil {
                 try fileManager.removeItem(at: target)
+                symlinkPaths.remove(components.joined(separator: "/"))
+            }
+            guard hasData else {
+                // Later members of a hard-link cluster carry no DAT.
+                guard let hardLinkCluster, let first = hardLinks[hardLinkCluster] else {
+                    throw Console.Error("Malformed Apple Archive entry '\(path)'.")
+                }
+                if fileManager.fileExists(atPath: target.path) {
+                    try fileManager.removeItem(at: target)
+                }
+                do {
+                    try fileManager.linkItem(at: first, to: target)
+                } catch {
+                    try fileManager.copyItem(at: first, to: target)
+                }
+                return
             }
             _ = fileManager.createFile(atPath: target.path, contents: nil)
             let handle = try FileHandle(forWritingTo: target)
@@ -479,7 +517,11 @@ private enum AppleArchive {
                     ofItemAtPath: target.path
                 )
             }
+            if let hardLinkCluster, hardLinks[hardLinkCluster] == nil {
+                hardLinks[hardLinkCluster] = target
+            }
         default:
+            // FIFO/socket/device entries don't occur in Xcode; skip them.
             return
         }
     }

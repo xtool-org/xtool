@@ -24,7 +24,9 @@ private func aaEntry(
     type: Character,
     mode: UInt32 = 0o644,
     data: Data = Data(),
-    linkTarget: String? = nil
+    linkTarget: String? = nil,
+    hardLinkCluster: UInt64? = nil,
+    includeData: Bool = true
 ) -> Data {
     var fields = Data()
     func field(_ key: String, _ type: Character, _ payload: [UInt8]) {
@@ -40,7 +42,10 @@ private func aaEntry(
         let targetBytes = Array(linkTarget.utf8)
         field("LNK", "P", le16(UInt16(targetBytes.count)) + targetBytes)
     }
-    if type == "F" {
+    if let hardLinkCluster {
+        field("HLC", "8", le64(hardLinkCluster))
+    }
+    if type == "F", includeData {
         field("DAT", "B", le32(UInt32(data.count)))
     }
     var out = Data("AA01".utf8)
@@ -213,6 +218,50 @@ private func extractToTemporaryDirectory(_ aea: Data) throws -> (URL, Int) {
 @Test func aeaRejectsPathTraversal() {
     var payload = Data()
     payload.append(aaEntry(path: "../evil.txt", type: "F", data: Data("evil".utf8)))
+    #expect(throws: (any Error).self) {
+        _ = try extractToTemporaryDirectory(makeAEA(payload: payload))
+    }
+}
+
+@Test func aeaExtractsHardLinks() throws {
+    var payload = Data()
+    payload.append(aaEntry(
+        path: "Xcode.app/usr/bin/tool", type: "F",
+        data: Data("binary".utf8), hardLinkCluster: 7
+    ))
+    payload.append(aaEntry(
+        path: "Xcode.app/usr/bin/tool-alias", type: "F",
+        hardLinkCluster: 7, includeData: false
+    ))
+    let (output, _) = try extractToTemporaryDirectory(makeAEA(payload: payload))
+    let first = output.appendingPathComponent("Xcode.app/usr/bin/tool")
+    let alias = output.appendingPathComponent("Xcode.app/usr/bin/tool-alias")
+    #expect(try String(contentsOf: alias, encoding: .utf8) == "binary")
+    let firstInode = try FileManager.default
+        .attributesOfItem(atPath: first.path)[.systemFileNumber] as? NSNumber
+    let aliasInode = try FileManager.default
+        .attributesOfItem(atPath: alias.path)[.systemFileNumber] as? NSNumber
+    #expect(firstInode != nil && firstInode == aliasInode)
+}
+
+@Test func aeaRejectsFileWithoutDataOrHardLink() {
+    var payload = Data()
+    payload.append(aaEntry(
+        path: "Xcode.app/usr/bin/tool", type: "F", includeData: false
+    ))
+    #expect(throws: (any Error).self) {
+        _ = try extractToTemporaryDirectory(makeAEA(payload: payload))
+    }
+}
+
+@Test func aeaRejectsSymlinkParentTraversal() {
+    var payload = Data()
+    payload.append(aaEntry(
+        path: "Xcode.app/link", type: "L", mode: 0o777, linkTarget: "/tmp"
+    ))
+    payload.append(aaEntry(
+        path: "Xcode.app/link/evil.txt", type: "F", data: Data("evil".utf8)
+    ))
     #expect(throws: (any Error).self) {
         _ = try extractToTemporaryDirectory(makeAEA(payload: payload))
     }

@@ -204,7 +204,7 @@ let package = Package(
                 .product(name: "Crypto", package: "swift-crypto"),
                 .target(
                     name: "CLZMA",
-                    condition: .when(platforms: [.linux, .android])
+                    condition: .when(platforms: [.linux])
                 ),
             ],
             cSettings: cSettings,
