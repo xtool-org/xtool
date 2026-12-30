@@ -45,6 +45,7 @@ struct ProjectBuildOperation {
         let layout = ProjectLayout(project: d.workingDirectory)
         let output = layout.output.appending(path: installedProduct.lastPathComponent)
         try FileManager.default.atomicallyCopyItem(at: installedProduct, to: output, via: layout.staging)
+        if try await d.toolchain.swiftVersion.supportsCompilationCaching { try layout.writePrefixMap() }
         // the output directory may have been deleted since the project was loaded
         layout.updateBuildLink()
 

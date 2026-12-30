@@ -1,4 +1,5 @@
 import ConcurrencyExtras
+import CustomDump
 import Dependencies
 import Foundation
 import Testing
@@ -54,6 +55,20 @@ struct ProjectLayoutTests {
         )
         try layout.prepare()
         #expect(try linkDestination(layout) == layout.cache.path)
+    }
+
+    @Test(arguments: [
+        ("/Users/me/My App", ["/^project": "/Users/me/My App", "/^parent": "/Users/me"]),
+        // mapping the parent would affect every path
+        ("/app", ["/^project": "/app"]),
+        // compilers can't parse this
+        ("/Users/me/a=b", ["/^parent": "/Users/me"]),
+    ])
+    func prefixMapHidesWhereTheProjectIs(project: String, expected: [String: String]) {
+        let layout = ProjectLayout(project: URL(filePath: project))
+        var map = Dictionary(uniqueKeysWithValues: layout.prefixMap.map { ($0.prefix, $0.path) })
+        expectNoDifference(map.removeValue(forKey: "/^cache"), layout.cache.path)
+        expectNoDifference(map, expected)
     }
 
     @Test

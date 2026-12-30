@@ -1,3 +1,4 @@
+import Dependencies
 import Foundation
 import SwiftBuild
 import XUtils
@@ -13,6 +14,7 @@ extension ConfiguredBuild {
             projectDirectory: projectDirectory,
             targetInfo: try await targetInfo(triple: scope.triple),
             runtimeResourcePath: runtimeResourcePath,
+            cachesCompilations: try await d.toolchain.swiftVersion.supportsCompilationCaching,
             session: swiftBuildSession
         )
     }
@@ -33,12 +35,14 @@ extension ConfiguredBuild {
     /// - Parameters:
     ///   - targetInfo: The build service's info for `scope.triple`.
     ///   - runtimeResourcePath: The host toolchain's runtime resource directory.
+    ///   - cachesCompilations: Whether to reuse the results of earlier compilations with the same inputs.
     private static func makeRequest(
         parameters configured: Parameters,
         scope: BuildScope,
         projectDirectory: URL,
         targetInfo: SWBBuildTargetInfo,
         runtimeResourcePath: FilePath,
+        cachesCompilations: Bool,
         session: SwiftBuildSession
     ) -> SWBBuildRequest {
         let (configuration, triple) = (scope.configuration, scope.triple)
@@ -74,6 +78,9 @@ extension ConfiguredBuild {
         // host tools for this machine regardless, but would build their dependencies (e.g. swift-syntax) for
         // every architecture.
         overrides["ARCHS[__host_platform=YES][__destination_platform=NO]"] = "$(HOST_ARCH)"
+        if cachesCompilations {
+            overrides.merge(compilationCachingOverrides(layout: layout)) { $1 }
+        }
         // force ad-hoc signing during the build process. we'll provision & re-sign
         // with the proper identity later.
         #if os(macOS)
@@ -182,6 +189,34 @@ extension ConfiguredBuild {
         case .build: return request
         case .index: return request.withIndexBuildArena(in: layout.index)
         }
+    }
+
+    /// Settings that cache what compilers output, so that we don't have to compile the same inputs again after e.g.
+    /// cleaning the project, switching branches, or creating a worktree.
+    private static func compilationCachingOverrides(layout: ProjectLayout) -> [String: String] {
+        // Paths are part of what identifies a compilation. Replace the ones that depend on where the project is, so
+        // that copies of a project can use each other's results.
+        let mappings = layout.prefixMap.map { "\"\($0.path)=\($0.prefix)\"" }.joined(separator: " ")
+        var overrides = [
+            // only the default, so that projects can opt out
+            "COMPILATION_CACHE_ENABLE_CACHING_DEFAULT": "YES",
+            // swb would otherwise use up to half of the free space on the disk
+            "COMPILATION_CACHE_LIMIT_SIZE": "$(inherited:default=10G)",
+        ]
+        for compiler in ["CLANG", "SWIFT"] {
+            overrides["\(compiler)_ENABLE_PREFIX_MAPPING"] = "YES"
+            // This uses the same prefixes for different directories in each target, but debuggers need a single map
+            // for the whole app. Ours covers the same directories.
+            overrides["\(compiler)_ENABLE_PROJECT_PREFIX_MAPPING"] = "NO"
+            overrides["\(compiler)_OTHER_PREFIX_MAPPINGS"] = "$(inherited) \(mappings)"
+        }
+        #if !os(macOS)
+        // requires explicit modules, which swb doesn't use when building for Linux
+        overrides["SWIFT_ENABLE_COMPILE_CACHE[__destination_platform=NO]"] = "NO"
+        // only supported for Mach-O
+        overrides["CLANG_CACHE_FINE_GRAINED_OUTPUTS[__destination_platform=NO]"] = "NO"
+        #endif
+        return overrides
     }
 }
 

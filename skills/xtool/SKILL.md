@@ -30,7 +30,7 @@ Use `xtool dev run [--configuration debug|release] [--simulator]` to build and t
 
 When running on the simulator, the command attaches stdout/stderr.
 
-Build output is cached outside the project. If you need to build from scratch, use `xtool dev clean`: deleting the `xtool` directory only removes the finished app. This also cancels any other xtool commands that are running for the project. `xtool dev clean --all` does the same for every project, and also deletes the caches that they share: only use it if the user asks, or if `xtool dev clean` isn't enough.
+Build output is cached outside the project. To delete it, use `xtool dev clean`: deleting the `xtool` directory only removes the finished app. The next build can still reuse compiled code from a cache that every project shares. This also cancels any other xtool commands that are running for the project. `xtool dev clean --all` does the same for every project, and also deletes the caches that they share: only use it if the user asks, or if `xtool dev clean` isn't enough.
 
 ## Hot reloading SwiftUI
 

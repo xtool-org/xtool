@@ -15,10 +15,11 @@ struct ProjectLayout: Sendable {
     let cache: URL
     /// Caches that aren't specific to a project, like modules from the SDK. See ``SharedCache``.
     let shared: URL
-    private let name: String
+    /// The canonical path of the project directory.
+    private let project: URL
 
     init(project: URL) {
-        name = project.canonicalProjectDirectory.lastPathComponent
+        self.project = project.canonicalProjectDirectory
         output = project.appending(path: "xtool", directoryHint: .isDirectory)
         cache = ProjectCache(project: project).directory
         shared = SharedCache().directory
@@ -40,7 +41,7 @@ struct ProjectLayout: Sendable {
     var indexStore: URL { index.appending(path: "DataStore", directoryHint: .isDirectory) }
     /// The editor's database, which it derives from ``indexStore``.
     var indexDatabase: URL {
-        index.appending(path: "UniDB/\(name).xcindex", directoryHint: .isDirectory)
+        index.appending(path: "UniDB/\(project.lastPathComponent).xcindex", directoryHint: .isDirectory)
     }
     var hotReload: URL { cache.appending(path: "HotReload", directoryHint: .isDirectory) }
     /// Inputs to the build that we generate.
@@ -48,6 +49,29 @@ struct ProjectLayout: Sendable {
 
     func install(triple: String) -> URL {
         cache.appending(path: "Install/\(triple)", directoryHint: .isDirectory)
+    }
+
+    /// Directories that depend on where the project is, and what compilers should call them instead.
+    ///
+    /// This lets copies of a project share compiled output, but it means that debug info doesn't have the real paths.
+    /// See ``writePrefixMap()``.
+    var prefixMap: [(path: String, prefix: String)] {
+        [
+            (cache, "/^cache"),
+            (project, "/^project"),
+            // the working directory when compiling packages, and where local dependencies often are
+            (project.deletingLastPathComponent(), "/^parent"),
+        ].map { ($0.path, $1) }
+            // `/` would match everything, and `=` separates the path from its prefix
+            .filter { path, _ in path != "/" && !path.contains("=") }
+    }
+
+    /// Saves ``prefixMap`` where LLDB looks for it, i.e. in a directory that contains the finished app.
+    func writePrefixMap() throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let map = Dictionary(uniqueKeysWithValues: prefixMap.map { ($0.prefix, $0.path) })
+        try encoder.encode(map).write(to: output.appending(path: "compilation-prefix-map.json"), options: .atomic)
     }
 
     /// Creates ``cache`` and its link, and cleans up after older versions of xtool.
