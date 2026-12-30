@@ -70,6 +70,10 @@ extension ConfiguredBuild {
         // mode, the Xcode targets will use [arm64, x86_64] but the package targets will
         // only declare [arm64], causing the build to fail
         overrides["ONLY_ACTIVE_ARCH"] = "YES"
+        // swb ignores ONLY_ACTIVE_ARCH for targets that can't run on the destination. It builds macros and other
+        // host tools for this machine regardless, but would build their dependencies (e.g. swift-syntax) for
+        // every architecture.
+        overrides["ARCHS[__host_platform=YES][__destination_platform=NO]"] = "$(HOST_ARCH)"
         // force ad-hoc signing during the build process. we'll provision & re-sign
         // with the proper identity later.
         #if os(macOS)

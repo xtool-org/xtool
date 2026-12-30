@@ -87,14 +87,48 @@ struct BuildScopeRequestTests {
         }
     }
 
-    private func snapshot(root: URL) -> ProjectSnapshot {
+    @Test(.requiresXcode, arguments: [
+        // macros and plugins only run on this machine
+        ("arm64-apple-ios", "tool", ["$(HOST_ARCH)"]),
+        ("arm64-apple-ios", "app", ["arm64"]),
+        // here they're no different from any other target
+        ("x86_64-apple-macos14.0", "tool", ["x86_64"]),
+        // this can't run on the destination either, but it isn't for this machine
+        ("arm64-apple-ios", "simulator", ["arm64", "x86_64"]),
+    ] as [(String, String, [String])])
+    func buildsHostToolsForTheHostArchitecture(triple: String, target: String, expected: [String]) async throws {
+        let directory = try TemporaryDirectory(name: "BuildScopeRequestTests")
+        let targets = [("app", "iphoneos"), ("tool", "macosx"), ("simulator", "iphonesimulator")].map { id, sdk in
+            var settings = XPIF.BuildSettings()
+            settings[.SDKROOT] = sdk
+            settings[.SUPPORTED_PLATFORMS] = [sdk]
+            return XPIF.BaseTarget.target(XPIF.Target(
+                id: XPIF.GUID(id), productType: .framework, name: id, productName: id,
+                buildConfigs: [.init(id: XPIF.GUID("\(id)-debug"), name: "Debug", settings: settings)]
+            ))
+        }
+        try await snapshot(root: directory.url, targets: targets).withConfiguredBuild(ConfiguredBuild.Parameters()) { build in
+            let parameters = try await build.baseRequest(for: .test(triple: triple)).parameters
+            func archs(_ expression: String) async throws -> [String] {
+                try await build.swiftBuildSession.session.evaluateMacroExpressionAsStringList(
+                    expression, level: .target(target), buildParameters: parameters, overrides: nil
+                )
+            }
+            var expectedArchs: [String] = []
+            for arch in expected { expectedArchs += try await archs(arch) }
+            let actualArchs = try await archs("$(ARCHS)")
+            expectNoDifference(actualArchs.sorted(), expectedArchs.sorted())
+        }
+    }
+
+    private func snapshot(root: URL, targets: [XPIF.BaseTarget] = []) -> ProjectSnapshot {
         var projectSettings = XPIF.BuildSettings()
         projectSettings[.SDKROOT] = "auto"
         projectSettings[.IPHONEOS_DEPLOYMENT_TARGET] = "16.0"
         projectSettings[.MACOSX_DEPLOYMENT_TARGET] = "13.0"
         let project = XPIF.Project(
             id: "project", path: root.appending(path: "Package.swift").path, projectDir: root.path, name: "Package",
-            buildConfigs: [.init(id: "debug", name: "Debug", settings: projectSettings)]
+            buildConfigs: [.init(id: "debug", name: "Debug", settings: projectSettings)], targets: targets
         )
         let pif = XPIF.Container(workspace: .init(id: "workspace", name: "Package", path: root.path, projects: [project]))
         let xtoolProject = XToolProject.swiftPM(.init(
