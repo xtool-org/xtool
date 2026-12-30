@@ -10,7 +10,7 @@ import XSwiftPM
 /// Resolves all Xcode package references as one SwiftPM graph.
 struct XcodePackagePIFBuilder {
     let builder: XcodePIFBuilder
-    /// The xtool project's root directory, whose derived data holds package checkouts.
+    /// The xtool project's root directory, whose derived data holds package checkouts by default.
     let rootDirectory: URL
 
     func build() async throws -> (projects: [XPIF.Project], sources: SourceMetadata) {
@@ -24,8 +24,8 @@ struct XcodePackagePIFBuilder {
         @Dependency(\.swiftPMPIFDumper) var dumper
         let dumped = try await dumper.dump(
             dependencies: dependencies,
-            scratchDirectory: XToolProject.derivedDataDirectory(projectDirectory: rootDirectory)
-                .appending(path: "SourcePackages"),
+            scratchDirectory: dumper.sourcePackagesDirectory
+                ?? XToolProject.derivedDataDirectory(projectDirectory: rootDirectory).appending(path: "SourcePackages"),
             resolvedFile: swiftPMDirectory.appending(path: "Package.resolved"),
             configurationDirectory: swiftPMDirectory.appending(path: "configuration"),
             xcode: XcodePackageIntegration(
