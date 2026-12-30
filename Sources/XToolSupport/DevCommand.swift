@@ -29,6 +29,11 @@ struct PackOperation {
         )
         var disableSandbox = false
 
+        @Option(
+            help: "Directory for an Xcode project's package checkouts",
+            completion: .directory
+        ) var sourcePackagesPath: String?
+
         init() {}
 
         // this is load bearing: synthesized init doesn't work with ArgumentParser
@@ -37,11 +42,13 @@ struct PackOperation {
             verbose: Bool = false,
             scheme: String? = nil,
             disableSandbox: Bool = false,
+            sourcePackagesPath: String? = nil,
         ) {
             self.configuration = configuration
             self.verbose = verbose
             self.scheme = scheme
             self.disableSandbox = disableSandbox
+            self.sourcePackagesPath = sourcePackagesPath
         }
 
         var targets: BuildScope.Targets {
@@ -88,13 +95,21 @@ struct PackOperation {
     private func configure() async throws -> (directory: URL, build: ConfiguredBuild) {
         let directory = d.workingDirectory
         let project = try await XToolProject.discover(start: directory)
+        if case .swiftPM = project, buildOptions.sourcePackagesPath != nil {
+            throw Console.Error("--source-packages-path requires an Xcode project or workspace.")
+        }
 
         await project.tryEnsureLSPConfig()
 
         @Dependency(\.projectStore) var projectStore
         let model = try await projectStore.model(
             directory: directory,
-            options: ProjectModel.Options(disableSandbox: buildOptions.disableSandbox)
+            options: ProjectModel.Options(
+                disableSandbox: buildOptions.disableSandbox,
+                sourcePackagesDirectory: buildOptions.sourcePackagesPath.map {
+                    URL(filePath: $0, directoryHint: .isDirectory, relativeTo: directory).absoluteURL
+                }
+            )
         )
         let build = try await model.configuredBuild(for: ConfiguredBuild.Parameters(hotReloadable: hotReloadable))
         return (model.directory, build)

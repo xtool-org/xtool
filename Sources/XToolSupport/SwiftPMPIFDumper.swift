@@ -16,6 +16,7 @@ struct SwiftPMPIFDumper: DependencyKey, Sendable {
     static var testValue: Self { liveValue }
 
     var disableManifestSandbox = false
+    var sourcePackagesDirectory: URL?
 
     // NB: in the returned PIFs, host tool paths contain a placeholder; see `relocatingPluginTools(hostSuffix:)`.
 

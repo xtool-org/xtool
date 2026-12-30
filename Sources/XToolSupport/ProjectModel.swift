@@ -12,6 +12,8 @@ actor ProjectModel {
     struct Options: Hashable, Sendable {
         /// Disables the sandbox when evaluating Swift Package manifests.
         var disableSandbox = false
+        /// Where Xcode projects keep their package checkouts. If nil, they're in the project's derived data.
+        var sourcePackagesDirectory: URL?
     }
 
     enum Update: Sendable {
@@ -123,6 +125,7 @@ actor ProjectModel {
             let attempt = await withDependencies {
                 $0.out = output.commandOutput
                 $0.swiftPMPIFDumper.disableManifestSandbox = options.disableSandbox
+                $0.swiftPMPIFDumper.sourcePackagesDirectory = options.sourcePackagesDirectory
             } operation: {
                 await ProjectLoader.attempt(directory: directory)
             }
