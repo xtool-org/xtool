@@ -1,5 +1,5 @@
 {
-  "originHash" : "f90f3129de70568b341e3d56a17d7d3737bed8cfa4bc5a77ab262648cf13dfc4",
+  "originHash" : "e8a7ff8b38f90212dda2cdb8128b36004306a786b8d8c16bd87731e001b0be18",
   "pins" : [
     {
       "identity" : "aexml",
@@ -142,7 +142,7 @@
       "location" : "https://github.com/xtool-org/swift-build",
       "state" : {
         "branch" : "release/6.4.x",
-        "revision" : "99791cd680907523337e4b8477e5867764d2cb24"
+        "revision" : "dec355f118e1f66b5a42a837d5fca5b946b38f68"
       }
     },
     {
