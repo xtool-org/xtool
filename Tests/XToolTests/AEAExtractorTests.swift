@@ -201,26 +201,31 @@ private func extractToTemporaryDirectory(_ aea: Data) throws -> (URL, Int) {
     #expect(try String(contentsOf: plist, encoding: .utf8) == "plist")
 }
 
+private func expectExtractionError(_ aea: Data, containing message: String) {
+    do {
+        _ = try extractToTemporaryDirectory(aea)
+        Issue.record("expected extraction to throw")
+    } catch {
+        #expect(String(describing: error).contains(message))
+    }
+}
+
 @Test func aeaRejectsChecksumMismatch() {
     let aea = makeAEA(payload: syntheticPayload(), corruptChecksum: true)
-    #expect(throws: (any Error).self) {
-        _ = try extractToTemporaryDirectory(aea)
-    }
+    expectExtractionError(aea, containing: "Checksum mismatch in segment 0.")
 }
 
 @Test func aeaRejectsEncryptedProfile() {
     let aea = makeAEA(payload: syntheticPayload(), profile: 5)
-    #expect(throws: (any Error).self) {
-        _ = try extractToTemporaryDirectory(aea)
-    }
+    expectExtractionError(aea, containing: "uses profile 5, which is encrypted")
 }
 
 @Test func aeaRejectsPathTraversal() {
     var payload = Data()
     payload.append(aaEntry(path: "../evil.txt", type: "F", data: Data("evil".utf8)))
-    #expect(throws: (any Error).self) {
-        _ = try extractToTemporaryDirectory(makeAEA(payload: payload))
-    }
+    expectExtractionError(
+        makeAEA(payload: payload), containing: "Unsafe path '../evil.txt'."
+    )
 }
 
 @Test func aeaExtractsHardLinks() throws {
@@ -249,9 +254,10 @@ private func extractToTemporaryDirectory(_ aea: Data) throws -> (URL, Int) {
     payload.append(aaEntry(
         path: "Xcode.app/usr/bin/tool", type: "F", includeData: false
     ))
-    #expect(throws: (any Error).self) {
-        _ = try extractToTemporaryDirectory(makeAEA(payload: payload))
-    }
+    expectExtractionError(
+        makeAEA(payload: payload),
+        containing: "Malformed Apple Archive entry 'Xcode.app/usr/bin/tool'."
+    )
 }
 
 @Test func aeaRejectsSymlinkParentTraversal() {
@@ -262,7 +268,99 @@ private func extractToTemporaryDirectory(_ aea: Data) throws -> (URL, Int) {
     payload.append(aaEntry(
         path: "Xcode.app/link/evil.txt", type: "F", data: Data("evil".utf8)
     ))
-    #expect(throws: (any Error).self) {
-        _ = try extractToTemporaryDirectory(makeAEA(payload: payload))
-    }
+    expectExtractionError(
+        makeAEA(payload: payload),
+        containing: "Unsafe path 'Xcode.app/link/evil.txt'."
+    )
+}
+
+@Test func aeaRejectsDotSlashSymlinkParentTraversal() {
+    var payload = Data()
+    payload.append(aaEntry(
+        path: "Xcode.app/link", type: "L", mode: 0o777, linkTarget: "/tmp"
+    ))
+    payload.append(aaEntry(
+        path: "./Xcode.app/link/evil.txt", type: "F", data: Data("evil".utf8)
+    ))
+    expectExtractionError(
+        makeAEA(payload: payload),
+        containing: "Unsafe path './Xcode.app/link/evil.txt'."
+    )
+}
+
+@Test func aeaRejectsCaseVariantSymlinkParentTraversal() throws {
+    // Only meaningful where the filesystem folds case (default APFS);
+    // on Linux "LINK" is a different directory and extraction is fine.
+    let probe = FileManager.default.temporaryDirectory
+        .appendingPathComponent("xtool-case-probe-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: probe, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: probe) }
+    try Data().write(to: probe.appendingPathComponent("CaseProbe"))
+    guard FileManager.default.fileExists(
+        atPath: probe.appendingPathComponent("caseprobe").path
+    ) else { return }
+
+    var payload = Data()
+    payload.append(aaEntry(
+        path: "Xcode.app/LINK", type: "L", mode: 0o777, linkTarget: "/tmp"
+    ))
+    payload.append(aaEntry(
+        path: "Xcode.app/link/evil.txt", type: "F", data: Data("evil".utf8)
+    ))
+    expectExtractionError(
+        makeAEA(payload: payload),
+        containing: "Unsafe path 'Xcode.app/link/evil.txt'."
+    )
+}
+
+@Test func aeaRejectsDirectoryOnSymlink() {
+    var payload = Data()
+    payload.append(aaEntry(
+        path: "Xcode.app/link", type: "L", mode: 0o777, linkTarget: "/tmp"
+    ))
+    payload.append(aaEntry(path: "Xcode.app/link", type: "D", mode: 0o755))
+    expectExtractionError(
+        makeAEA(payload: payload), containing: "Unsafe path 'Xcode.app/link'."
+    )
+}
+
+@Test func aeaDirectoryModeSkipsReplacedSymlink() throws {
+    var payload = Data()
+    payload.append(aaEntry(path: "Xcode.app/real", type: "D", mode: 0o755))
+    payload.append(aaEntry(path: "Xcode.app/dir", type: "D", mode: 0o777))
+    payload.append(aaEntry(
+        path: "Xcode.app/dir", type: "L", mode: 0o777, linkTarget: "real"
+    ))
+    let (output, _) = try extractToTemporaryDirectory(makeAEA(payload: payload))
+    let real = output.appendingPathComponent("Xcode.app/real")
+    let permissions = try FileManager.default
+        .attributesOfItem(atPath: real.path)[.posixPermissions] as? NSNumber
+    #expect(permissions?.intValue == 0o755)
+}
+
+@Test func aeaRejectsHardLinkAfterSourceReplaced() {
+    var payload = Data()
+    payload.append(aaEntry(
+        path: "Xcode.app/usr/bin/tool", type: "F",
+        data: Data("binary".utf8), hardLinkCluster: 7
+    ))
+    payload.append(aaEntry(
+        path: "Xcode.app/usr/bin/tool", type: "L",
+        mode: 0o777, linkTarget: "/bin/sh"
+    ))
+    payload.append(aaEntry(
+        path: "Xcode.app/usr/bin/tool-alias", type: "F",
+        hardLinkCluster: 7, includeData: false
+    ))
+    expectExtractionError(
+        makeAEA(payload: payload),
+        containing: "Malformed Apple Archive entry 'Xcode.app/usr/bin/tool-alias'."
+    )
+}
+
+@Test func aeaRejectsImplausibleRawSize() {
+    var aea = makeAEA(payload: syntheticPayload())
+    // rawSize lives at the start of the root header (0xEC here).
+    aea.replaceSubrange(0xEC..<0xEC + 8, with: Data(le64(UInt64.max)))
+    expectExtractionError(aea, containing: "does not appear to be a valid AEA file")
 }

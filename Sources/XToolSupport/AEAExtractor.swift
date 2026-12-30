@@ -87,7 +87,15 @@ private struct Archive {
         }
         let checksumSize = 32
         let entrySize = 8 + checksumSize
-        let segmentCount = Int((rawSize + UInt64(segmentSize) - 1) / UInt64(segmentSize))
+        // Each segment costs a table entry plus at least a byte of data in
+        // the file, so a rawSize implying more segments than that is bogus.
+        // Check before it drives any arithmetic or allocation.
+        let segmentCount64 = rawSize / UInt64(segmentSize)
+            + (rawSize % UInt64(segmentSize) == 0 ? 0 : 1)
+        guard segmentCount64 <= fileSize / UInt64(entrySize + 1) else {
+            throw Console.Error("The file at '\(path)' does not appear to be a valid AEA file.")
+        }
+        let segmentCount = Int(segmentCount64)
 
         var segments: [Segment] = []
         segments.reserveCapacity(segmentCount)
@@ -287,7 +295,6 @@ private enum AppleArchive {
         var wanted = 0
         var directoryModes: [(URL, UInt32)] = []
         var hardLinks: [UInt64: URL] = [:]
-        var symlinkPaths: Set<String> = []
         var offset: UInt64 = 0
         var lastProgress = -1
 
@@ -404,13 +411,13 @@ private enum AppleArchive {
                     source: source,
                     root: root,
                     directoryModes: &directoryModes,
-                    hardLinks: &hardLinks,
-                    symlinkPaths: &symlinkPaths
+                    hardLinks: &hardLinks
                 )
             }
 
             offset = blobCursor
-            let percent = source.size > 0 ? Int(offset * 100 / source.size) : 100
+            let percent = source.size > 0
+                ? Int(Double(offset) / Double(source.size) * 100) : 100
             if percent != lastProgress {
                 lastProgress = percent
                 progress(percent)
@@ -423,6 +430,11 @@ private enum AppleArchive {
         // Apply directory modes last so read-only directories don't block children.
         // TODO: restore xattrs (XAT) if the SDK ever needs them
         for (url, mode) in directoryModes where mode != 0 {
+            // The path may have been replaced by a symlink since; setting
+            // attributes would follow it out of the extraction directory.
+            guard (try? fileManager.destinationOfSymbolicLink(atPath: url.path)) == nil,
+                  (try? fileManager.attributesOfItem(atPath: url.path))?[.type]
+                    as? FileAttributeType == .typeDirectory else { continue }
             try? fileManager.setAttributes(
                 [.posixPermissions: NSNumber(value: mode & 0o777)],
                 ofItemAtPath: url.path
@@ -443,23 +455,37 @@ private enum AppleArchive {
         source: DecodedSource,
         root: URL,
         directoryModes: inout [(URL, UInt32)],
-        hardLinks: inout [UInt64: URL],
-        symlinkPaths: inout Set<String>
+        hardLinks: inout [UInt64: URL]
     ) throws {
-        let components = path.split(separator: "/")
-        guard !path.hasPrefix("/"), !components.contains("..") else {
+        // "." components are noise; dropping them keeps "./link/x" from
+        // slipping past the checks below.
+        let components = path.split(separator: "/").filter { $0 != "." }
+        guard !path.hasPrefix("/"), !components.isEmpty, !components.contains("..") else {
             throw Console.Error("Unsafe path '\(path)'.")
         }
-        // Writing through a symlinked parent would escape outDir.
-        for end in 1..<components.count
-        where symlinkPaths.contains(components[..<end].joined(separator: "/")) {
-            throw Console.Error("Unsafe path '\(path)'.")
-        }
-        let target = components.reduce(root) { $0.appendingPathComponent(String($1)) }
         let fileManager = FileManager.default
+        // Check the parents as they are on disk, not as spelled in the
+        // archive: writing through a symlinked parent escapes outDir, and
+        // the disk lookup also catches case variants on case-insensitive
+        // filesystems.
+        var parent = root
+        for component in components.dropLast() {
+            parent.appendPathComponent(String(component))
+            if (try? fileManager.destinationOfSymbolicLink(atPath: parent.path)) != nil {
+                throw Console.Error("Unsafe path '\(path)'.")
+            }
+        }
+        let target = parent.appendingPathComponent(String(components.last!))
+
+        // Replacing a path that a hard-link cluster points at orphans the
+        // cluster: later members would link to whatever is there now.
+        hardLinks = hardLinks.filter { !isSameFile($0.value, target) }
 
         switch entryType {
         case UInt8(ascii: "D"):
+            guard (try? fileManager.destinationOfSymbolicLink(atPath: target.path)) == nil else {
+                throw Console.Error("Unsafe path '\(path)'.")
+            }
             try fileManager.createDirectory(at: target, withIntermediateDirectories: true)
             directoryModes.append((target, mode))
         case UInt8(ascii: "L"):
@@ -468,31 +494,24 @@ private enum AppleArchive {
                 at: target.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            if fileManager.fileExists(atPath: target.path)
-                || (try? fileManager.destinationOfSymbolicLink(atPath: target.path)) != nil {
-                try fileManager.removeItem(at: target)
-            }
+            try removeExisting(at: target, path: path)
             try fileManager.createSymbolicLink(
                 atPath: target.path, withDestinationPath: linkTarget
             )
-            symlinkPaths.insert(components.joined(separator: "/"))
         case UInt8(ascii: "F"):
             try fileManager.createDirectory(
                 at: target.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            if (try? fileManager.destinationOfSymbolicLink(atPath: target.path)) != nil {
-                try fileManager.removeItem(at: target)
-                symlinkPaths.remove(components.joined(separator: "/"))
-            }
             guard hasData else {
                 // Later members of a hard-link cluster carry no DAT.
-                guard let hardLinkCluster, let first = hardLinks[hardLinkCluster] else {
+                guard let hardLinkCluster, let first = hardLinks[hardLinkCluster],
+                      (try? fileManager.destinationOfSymbolicLink(atPath: first.path)) == nil,
+                      (try? fileManager.attributesOfItem(atPath: first.path))?[.type]
+                        as? FileAttributeType == .typeRegular else {
                     throw Console.Error("Malformed Apple Archive entry '\(path)'.")
                 }
-                if fileManager.fileExists(atPath: target.path) {
-                    try fileManager.removeItem(at: target)
-                }
+                try removeExisting(at: target, path: path)
                 do {
                     try fileManager.linkItem(at: first, to: target)
                 } catch {
@@ -500,6 +519,9 @@ private enum AppleArchive {
                 }
                 return
             }
+            // Remove first so overwriting doesn't truncate through an
+            // existing hard link and corrupt its other members.
+            try removeExisting(at: target, path: path)
             _ = fileManager.createFile(atPath: target.path, contents: nil)
             let handle = try FileHandle(forWritingTo: target)
             defer { try? handle.close() }
@@ -524,6 +546,39 @@ private enum AppleArchive {
             // FIFO/socket/device entries don't occur in Xcode; skip them.
             return
         }
+    }
+
+    // Clear whatever an entry replaces, but never recursively: a
+    // non-empty directory in the way means the archive is malformed.
+    private static func removeExisting(at target: URL, path: String) throws {
+        let fileManager = FileManager.default
+        if (try? fileManager.destinationOfSymbolicLink(atPath: target.path)) != nil {
+            try fileManager.removeItem(at: target)
+            return
+        }
+        guard fileManager.fileExists(atPath: target.path) else { return }
+        if (try? fileManager.attributesOfItem(atPath: target.path))?[.type]
+            as? FileAttributeType == .typeDirectory,
+           !(try fileManager.contentsOfDirectory(atPath: target.path)).isEmpty {
+            throw Console.Error("Malformed Apple Archive entry '\(path)'.")
+        }
+        try fileManager.removeItem(at: target)
+    }
+
+    // Same path, or same inode via a spelling the filesystem treats as
+    // equal (case variants on APFS).
+    private static func isSameFile(_ lhs: URL, _ rhs: URL) -> Bool {
+        if lhs.path == rhs.path { return true }
+        let fileManager = FileManager.default
+        guard let left = try? fileManager.attributesOfItem(atPath: lhs.path),
+              let right = try? fileManager.attributesOfItem(atPath: rhs.path),
+              let leftInode = left[.systemFileNumber] as? NSNumber,
+              let rightInode = right[.systemFileNumber] as? NSNumber,
+              let leftDevice = left[.systemNumber] as? NSNumber,
+              let rightDevice = right[.systemNumber] as? NSNumber else {
+            return false
+        }
+        return leftInode == rightInode && leftDevice == rightDevice
     }
 }
 
