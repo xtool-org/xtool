@@ -15,7 +15,16 @@ struct SDKBuilder {
 
     enum Input {
         case xip(String)
+        case aea(String)
         case app(String)
+
+        var archiveKind: String {
+            switch self {
+            case .xip: "xip"
+            case .aea: "aea"
+            case .app: "app"
+            }
+        }
 
         init(path: String) throws {
             var isDir: ObjCBool = false
@@ -38,16 +47,17 @@ struct SDKBuilder {
                     """)
                 }
             } else {
-                self = .xip(path)
                 let handle = try FileHandle(forReadingFrom: url)
                 defer { try? handle.close() }
 
-                let expectedMagic = "xar!".utf8
-                let actualMagic = try handle.read(upToCount: expectedMagic.count) ?? Data()
-
-                guard actualMagic.elementsEqual(expectedMagic) else {
+                let magic = try handle.read(upToCount: 4) ?? Data()
+                if magic.elementsEqual("xar!".utf8) {
+                    self = .xip(path)
+                } else if magic.elementsEqual("AEA1".utf8) {
+                    self = .aea(path)
+                } else {
                     throw Console.Error("""
-                    The file at '\(path)' does not appear to be a valid XIP file.
+                    The file at '\(path)' does not appear to be a valid XIP or AEA file.
                     """)
                 }
             }
@@ -485,10 +495,10 @@ struct SDKBuilder {
         let wanted: Int?
 
         switch (input, mode) {
-        case (.xip(let inputPath), .buildSlim):
+        case (.xip(let inputPath), .buildSlim), (.aea(let inputPath), .buildSlim):
             let stage = output.appendingPathComponent("DeveloperStage")
             try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
-            wanted = try await extractXIP(inputPath: inputPath, outDir: stage.path)
+            wanted = try await extractArchive(inputPath: inputPath, outDir: stage.path)
             try Task.checkCancellation()
             let contents = try FileManager.default.contentsOfDirectory(
                 at: stage,
@@ -497,20 +507,20 @@ struct SDKBuilder {
             let apps = contents.filter { $0.pathExtension == "app" }
             switch apps.count {
             case 0:
-                throw Console.Error("Unrecognized xip layout (Xcode.app not found)")
+                throw Console.Error("Unrecognized \(input.archiveKind) layout (Xcode.app not found)")
             case 1:
                 appDir = apps[0]
             default:
-                throw Console.Error("Unrecognized xip layout (multiple apps found)")
+                throw Console.Error("Unrecognized \(input.archiveKind) layout (multiple apps found)")
             }
             cleanupStageDir = stage
-        case (.xip(let inputPath), .buildNormal):
-            wanted = try await extractXIP(inputPath: inputPath, outDir: output.path)
+        case (.xip(let inputPath), .buildNormal), (.aea(let inputPath), .buildNormal):
+            wanted = try await extractArchive(inputPath: inputPath, outDir: output.path)
             appDir = expectedAppDir
             cleanupStageDir = nil
             try cleanUpXcode(appDir)
-        case (.xip, .update):
-            throw Console.Error("Can't update with xip input")
+        case (.xip, .update), (.aea, .update):
+            throw Console.Error("Can't update with \(input.archiveKind) input")
         case (.app(let appPath), .buildSlim):
             appDir = URL(fileURLWithPath: appPath)
             wanted = nil
@@ -686,10 +696,31 @@ struct SDKBuilder {
         let missingChildren = expectedChildren.subtracting(contents.map(\.lastPathComponent))
         guard missingChildren.isEmpty else {
             let missing = missingChildren.sorted().joined(separator: ", ")
-            throw Console.Error("Unrecognized xip layout: missing \(missing)")
+            throw Console.Error("Unrecognized archive layout: missing \(missing)")
         }
         for child in contents where !expectedChildren.contains(child.lastPathComponent) {
             try FileManager.default.removeItem(at: child)
+        }
+    }
+
+    private func extractArchive(inputPath: String, outDir: String) async throws -> Int {
+        switch input {
+        case .xip:
+            return try await extractXIP(inputPath: inputPath, outDir: outDir)
+        case .aea:
+            return try AEAExtractor.extract(
+                inputPath: inputPath,
+                outDir: outDir,
+                isWanted: { Self.isWanted($0[...]) },
+                progress: { percent in
+                    d.out.print("\r[Extracting AEA] \(percent)%", terminator: "", flush: true)
+                    if percent == 100 {
+                        d.out.print()
+                    }
+                }
+            )
+        case .app:
+            throw Console.Error("Cannot extract an app bundle as an archive")
         }
     }
 

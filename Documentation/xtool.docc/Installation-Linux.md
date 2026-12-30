@@ -66,9 +66,9 @@ sudo apt-get install usbmuxd
 > # ...
 > ```
 
-### Xcode.xip
+### Xcode archive
 
-Download **Xcode 27.1** from <https://developer.apple.com/download/all/?q=Xcode>. Note the path where `Xcode.xip` is saved.
+Download **Xcode** from <https://developer.apple.com/download/all/?q=Xcode>. Note the path where the archive is saved. Both the older `Xcode.xip` and the newer `Xcode.aea` formats are supported.
 
 > Note:
 >
@@ -123,15 +123,15 @@ Once you select a login mode, you'll be asked to provide the corresponding crede
 
 ### 3. Configure xtool: SDK
 
-After you're logged in, you'll be asked to provide the path to the `Xcode.xip` file you downloaded earlier.
+After you're logged in, you'll be asked to provide the path to the Xcode archive you downloaded earlier.
 
 ```
 Choice (0-1): 0
 ...
-Path to Xcode.xip:
+Path to Xcode archive:
 ```
 
-Enter the path (for example `~/Downloads/Xcode_27.1.xip`) and hit enter. xtool will extract the Xcode XIP to generate and install an iOS Swift SDK for you.
+Enter the path (for example `~/Downloads/Xcode_27.3.aea`) and hit enter. xtool will extract the Xcode archive to generate and install an iOS Swift SDK for you.
 
 Confirm that it worked:
 
