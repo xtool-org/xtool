@@ -52,6 +52,77 @@ extension FileManager {
 
         try self.copyItem(at: srcURL, to: dstURL)
     }
+
+    /// Removes the item at `url`, relaxing owner permissions on nested directories
+    /// (without following symbolic links) if the initial removal fails due to permissions.
+    package func removeItemForcingWritable(at url: URL) throws {
+        do {
+            try removeItem(at: url)
+        } catch {
+            guard Self.isPermissionError(error) else {
+                throw error
+            }
+            makeDirectoriesWritable(under: url)
+            try removeItem(at: url)
+        }
+    }
+
+    private func makeDirectoriesWritable(under url: URL) {
+        var stack: [URL] = [url]
+        while let current = stack.popLast() {
+            var path = current.path
+            while path.count > 1 && path.hasSuffix("/") {
+                path.removeLast()
+            }
+            guard let attributes = try? attributesOfItem(atPath: path),
+                  let fileType = attributes[.type] as? FileAttributeType,
+                  fileType == .typeDirectory
+            else {
+                continue
+            }
+
+            let existingPermissions = (attributes[.posixPermissions] as? Int)
+                ?? (attributes[.posixPermissions] as? NSNumber)?.intValue
+                ?? 0
+            let writablePermissions = existingPermissions | 0o700
+            if writablePermissions != existingPermissions {
+                try? setAttributes([.posixPermissions: writablePermissions], ofItemAtPath: path)
+            }
+
+            if let children = try? contentsOfDirectory(at: current, includingPropertiesForKeys: nil) {
+                stack.append(contentsOf: children)
+            }
+        }
+    }
+
+    private static func isPermissionError(_ error: Error) -> Bool {
+        var current: Error? = error
+        var depth = 0
+        while let err = current, depth < 8 {
+            depth += 1
+            if let cocoaError = err as? CocoaError,
+               cocoaError.code == .fileWriteNoPermission || cocoaError.code == .fileReadNoPermission {
+                return true
+            }
+            if let posixError = err as? POSIXError,
+               posixError.code == .EACCES || posixError.code == .EPERM {
+                return true
+            }
+            let nsError = err as NSError
+            if nsError.domain == NSCocoaErrorDomain,
+               nsError.code == CocoaError.fileWriteNoPermission.rawValue
+                   || nsError.code == CocoaError.fileReadNoPermission.rawValue {
+                return true
+            }
+            if nsError.domain == NSPOSIXErrorDomain,
+               nsError.code == Int(POSIXError.EACCES.rawValue)
+                   || nsError.code == Int(POSIXError.EPERM.rawValue) {
+                return true
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? Error
+        }
+        return false
+    }
 }
 
 package func stderrPrint(_ message: String, terminator: String = "\n") {
