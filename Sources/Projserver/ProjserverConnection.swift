@@ -112,9 +112,16 @@ extension Error {
     }
 }
 
+// Tests run in parallel, and can be starved of CPU time or threads for seconds at a time, so timeouts
+// are longer in tests. Tests for the timeouts themselves override them.
+
+private enum ProjserverConnectTimeoutKey: DependencyKey {
+    static let liveValue = Duration.seconds(1)
+    static let testValue = Duration.seconds(30)
+}
+
 private enum ProjserverHandshakeTimeoutKey: DependencyKey {
     static let liveValue = Duration.seconds(2)
-    // Tests run in parallel, and some block threads for seconds at a time. Tests for the timeout override this.
     static let testValue = Duration.seconds(30)
 }
 
@@ -128,6 +135,12 @@ extension DependencyValues {
     var projserverFlushTimeout: Duration {
         get { self[ProjserverFlushTimeoutKey.self] }
         set { self[ProjserverFlushTimeoutKey.self] = newValue }
+    }
+
+    /// How long a client waits for its connection to the server to open.
+    var projserverConnectTimeout: Duration {
+        get { self[ProjserverConnectTimeoutKey.self] }
+        set { self[ProjserverConnectTimeoutKey.self] = newValue }
     }
 
     /// How long each side of a new connection waits for the other's next handshake packet.

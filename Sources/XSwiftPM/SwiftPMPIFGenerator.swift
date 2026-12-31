@@ -37,10 +37,13 @@ package struct SwiftPMPIFGenerator: Sendable {
 
     /// The `swift` executable of the toolchain used to compile manifests and plugins.
     package var swiftTool: URL
+    /// The JSON output of `swiftTool -print-target-info`.
+    package var targetInfo: Data
     package var disableSandbox: Bool
 
-    package init(swiftTool: URL, disableSandbox: Bool) {
+    package init(swiftTool: URL, targetInfo: Data, disableSandbox: Bool) {
         self.swiftTool = swiftTool
+        self.targetInfo = targetInfo
         self.disableSandbox = disableSandbox
     }
 
@@ -116,6 +119,9 @@ package struct SwiftPMPIFGenerator: Sendable {
                 fileSystem: localFileSystem
             ),
             environment: environment,
+            // Otherwise SwiftPM blocks this thread while it asks the compiler. SWIFT_EXEC overrides
+            // the compiler, so our info might not apply to it.
+            customTargetInfo: processEnvironment["SWIFT_EXEC"] == nil ? JSON(data: targetInfo) : nil,
             observabilityScope: scope,
             fileSystem: localFileSystem
         )

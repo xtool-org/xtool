@@ -52,8 +52,10 @@ struct SwiftPMPIFDumper: DependencyKey, Sendable {
         // SwiftPM copies the environment's PATH into plugin commands
         DarwinBuildEnvironment.applyIfInstalled()
         #endif
+        let toolchain = try await d.toolchain
         return SwiftPMPIFGenerator(
-            swiftTool: URL(filePath: try await d.toolchain.swiftTool.string),
+            swiftTool: URL(filePath: toolchain.swiftTool.string),
+            targetInfo: toolchain.targetInfo,
             disableSandbox: disableManifestSandbox
         )
     }
