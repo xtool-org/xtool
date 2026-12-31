@@ -65,6 +65,14 @@ struct StringCatalogCompiler: Sendable {
                     }
                     continue
                 }
+                // App Shortcuts phrases use indexed keys even for a single value.
+                if let set = localization.stringSet {
+                    for (index, value) in set.values.enumerated() {
+                        let indexedKey = "#!SET#!_\(key)[\(index)]"
+                        result.tables[language, default: Table()].strings[indexedKey] = .string(value)
+                    }
+                    continue
+                }
                 let context = Context(key: key, language: language, substitutions: localization.substitutions ?? [:])
                 // Mutate the table in place: copying it out would copy its dictionaries
                 // for every string, which is quadratic.
@@ -111,7 +119,8 @@ struct StringCatalogCompiler: Sendable {
         guard let localization else {
             return alwaysBuild ? Localization(stringUnit: .init(value: key)) : nil
         }
-        if !alwaysBuild, localization.variations == nil, localization.stringUnit?.state == "new" {
+        let state = localization.stringUnit?.state ?? localization.stringSet?.state
+        if !alwaysBuild, localization.variations == nil, state == "new" {
             return nil
         }
         return localization
