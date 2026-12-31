@@ -1,0 +1,41 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "#!SET#!_k[0]": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "clash"
+          }
+        }
+      }
+    },
+    "k": {
+      "localizations": {
+        "fr": {
+          "stringSet": {
+            "state": "translated",
+            "values": [
+              "x",
+              "y"
+            ]
+          }
+        }
+      }
+    },
+    "unaffected": {
+      "localizations": {
+        "fr": {
+          "stringSet": {
+            "state": "translated",
+            "values": [
+              "z"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

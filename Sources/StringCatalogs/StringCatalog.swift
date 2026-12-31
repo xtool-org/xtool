@@ -58,13 +58,30 @@ struct StringCatalog: Decodable, Sendable {
     }
 
     struct StringSet: Decodable, Sendable {
-        var state: String?
+        var state: String
         var values: [String]
     }
 
     struct Variations: Decodable, Sendable {
         var plural: [String: Localization]?
         var device: [String: Localization]?
+
+        private enum CodingKeys: String, CodingKey {
+            case plural, device
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            plural = try container.decodeIfPresent([String: Localization].self, forKey: .plural)
+            device = try container.decodeIfPresent([String: Localization].self, forKey: .device)
+            // Like xcstringstool, reject these up front so that --dry-run fails too.
+            for (key, variant) in [plural, device].compactMap(\.self).joined() where variant.stringSet != nil {
+                throw StringCatalogDiagnostic("""
+                Found a string set nested in a variation, at variationKey '\(key)'. \
+                Variations cannot contain string sets.
+                """)
+            }
+        }
     }
 
     struct Substitution: Decodable, Sendable {

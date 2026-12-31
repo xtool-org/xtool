@@ -1,0 +1,119 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "empty": {
+      "localizations": {
+        "fr": {
+          "stringSet": {
+            "state": "translated",
+            "values": []
+          }
+        }
+      }
+    },
+    "manual": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringSet": {
+            "state": "new",
+            "values": [
+              "One",
+              "Two"
+            ]
+          }
+        },
+        "ja": {
+          "stringSet": {
+            "state": "translated",
+            "values": [
+              "一"
+            ]
+          }
+        }
+      }
+    },
+    "set and variations": {
+      "localizations": {
+        "fr": {
+          "stringSet": {
+            "state": "translated",
+            "values": [
+              "a",
+              "b"
+            ]
+          },
+          "variations": {
+            "device": {
+              "iphone": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Tap"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Press"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "set is new": {
+      "localizations": {
+        "en": {
+          "stringSet": {
+            "state": "new",
+            "values": [
+              "a"
+            ]
+          },
+          "stringUnit": {
+            "state": "translated",
+            "value": "b"
+          }
+        }
+      }
+    },
+    "translated source": {
+      "localizations": {
+        "en": {
+          "stringSet": {
+            "state": "translated",
+            "values": [
+              "a",
+              "a",
+              ""
+            ]
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "unit"
+          }
+        }
+      }
+    },
+    "unit is new": {
+      "localizations": {
+        "en": {
+          "stringSet": {
+            "state": "translated",
+            "values": [
+              "a"
+            ]
+          },
+          "stringUnit": {
+            "state": "new",
+            "value": "b"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

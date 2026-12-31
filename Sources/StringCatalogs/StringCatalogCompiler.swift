@@ -65,12 +65,9 @@ struct StringCatalogCompiler: Sendable {
                     }
                     continue
                 }
-                // App Shortcuts phrases use indexed keys even for a single value.
-                if let set = localization.stringSet {
-                    for (index, value) in set.values.enumerated() {
-                        let indexedKey = "#!SET#!_\(key)[\(index)]"
-                        result.tables[language, default: Table()].strings[indexedKey] = .string(value)
-                    }
+                // Variations take precedence over sets, which take precedence over units.
+                if localization.variations == nil, let set = localization.stringSet {
+                    compile(set, key: key, language: language, into: &result)
                     continue
                 }
                 let context = Context(key: key, language: language, substitutions: localization.substitutions ?? [:])
@@ -91,6 +88,27 @@ struct StringCatalogCompiler: Sendable {
             }
         }
         return result
+    }
+
+    /// Compiles a set of App Shortcuts phrases into a `.strings` value per phrase. These
+    /// use indexed keys even if there's only one phrase.
+    private func compile(
+        _ set: StringCatalog.StringSet,
+        key: String,
+        language: String,
+        into result: inout Result
+    ) {
+        for (index, value) in set.values.enumerated() {
+            let indexedKey = "#!SET#!_\(key)[\(index)]"
+            if let other = catalog.strings[indexedKey], localization(of: indexedKey, other, in: language) != nil {
+                result.diagnostics.append(StringCatalogDiagnostic(
+                    "String key '\(indexedKey)' conflicts with compiled set element for '\(key)'",
+                    language: language,
+                    key: indexedKey
+                ))
+            }
+            result.tables[language, default: Table()].strings[indexedKey] = .string(value)
+        }
     }
 
     /// Whether untranslated languages need a placeholder for this string.
@@ -119,7 +137,7 @@ struct StringCatalogCompiler: Sendable {
         guard let localization else {
             return alwaysBuild ? Localization(stringUnit: .init(value: key)) : nil
         }
-        let state = localization.stringUnit?.state ?? localization.stringSet?.state
+        let state = localization.stringSet?.state ?? localization.stringUnit?.state
         if !alwaysBuild, localization.variations == nil, state == "new" {
             return nil
         }
