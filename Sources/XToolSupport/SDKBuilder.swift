@@ -94,7 +94,7 @@ struct SDKBuilder {
     func buildSDK() async throws {
         let sdkVersion = Self.currentSDKVersion
 
-        try? FileManager.default.removeItem(at: output)
+        try? FileManager.default.removeItemForcingWritable(at: output)
         try FileManager.default.createDirectory(
             at: output,
             withIntermediateDirectories: true
