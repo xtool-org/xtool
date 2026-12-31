@@ -78,6 +78,59 @@ struct XCStringsToolTests {
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("forced/fr.lproj").path))
     }
 
+    @Test func compilesAppShortcutPhrases() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let input = fixtureURL("XCStrings/AppShortcuts.xcstrings")
+        let result = try await run(["compile", "-o", "out", input.path], in: root)
+        try #require(result.status == 0, "\(result.stderr)")
+
+        let french = try readPlist(root.appendingPathComponent("out/fr.lproj/AppShortcuts.strings"))
+        #expect(french["#!SET#!_Open ${applicationName}[0]"] as? String == "Ouvrir ${applicationName}")
+        #expect(french["#!SET#!_Open ${applicationName}[1]"] as? String == "Lancer ${applicationName}")
+        let japanese = try readPlist(root.appendingPathComponent("out/ja.lproj/AppShortcuts.strings"))
+        #expect(japanese["#!SET#!_Open ${applicationName}[0]"] as? String == "${applicationName}を開く")
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("out/en.lproj/AppShortcuts.strings").path))
+    }
+
+    @Test func rejectsStringSetsThatConflictWithKeys() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let input = fixtureURL("XCStrings/StringSetConflicts.xcstrings")
+
+        let result = try await run(["compile", "-o", "out", input.path], in: root)
+        #expect(result.status == 1)
+        #expect(result.stderr == """
+        \(input.path): error: String key '#!SET#!_k[0]' conflicts with compiled set element for 'k' (fr: #!SET#!_k[0])
+
+        """)
+    }
+
+    @Test(arguments: [
+        (
+            #"{"variations": {"device": {"iphone": {"stringSet": {"state": "translated", "values": ["i"]}}}}}"#,
+            "Found a string set nested in a variation, at variationKey 'iphone'. Variations cannot contain string sets."
+        ),
+        (
+            #"{"stringSet": {"values": ["a"]}}"#,
+            "Missing required key 'state' inside 'strings' -> 'k' -> 'localizations' -> 'fr' -> 'stringSet'"
+        ),
+    ])
+    func rejectsMalformedStringSets(localization: String, message: String) async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let input = root.appendingPathComponent("Broken.xcstrings")
+        try Data(#"{"sourceLanguage": "en", "strings": {"k": {"localizations": {"fr": \#(localization)}}}}"#.utf8)
+            .write(to: input)
+
+        // These are decoding errors, so even a dry run reports them.
+        for mode in [["compile"], ["compile", "--dry-run"], ["generate-symbols", "-l", "swift"]] {
+            let result = try await run(mode + ["-o", "out", input.path], in: root)
+            #expect(result.status == 1)
+            #expect(result.stderr == "\(input.path): error: \(message)\n")
+        }
+    }
+
     @Test func compilesVariations() async throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -336,7 +389,8 @@ struct XCStringsToolTests {
 
     static let fixtures = [
         "Localizable", "Variations", "CompileErrors", "ManualFallbacks", "Symbols", "symbol-names",
-        "no-manual-strings", "EdgeCases",
+        "no-manual-strings", "EdgeCases", "AppShortcuts",
+        "StringSets", "StringSetConflicts",
     ]
 
     /// Checks that we produce the same output as Xcode's xcstringstool.

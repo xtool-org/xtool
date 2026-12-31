@@ -22,6 +22,7 @@ struct StringCatalog: Decodable, Sendable {
     /// meaningful on a top-level localization, where they apply to every nested case.
     struct Localization: Decodable, Sendable {
         var stringUnit: StringUnit?
+        var stringSet: StringSet?
         var variations: Variations?
         var substitutions: [String: Substitution]?
 
@@ -32,16 +33,17 @@ struct StringCatalog: Decodable, Sendable {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case stringUnit, variations, substitutions
+            case stringUnit, stringSet, variations, substitutions
         }
 
         init(from decoder: any Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             stringUnit = try container.decodeIfPresent(StringUnit.self, forKey: .stringUnit)
+            stringSet = try container.decodeIfPresent(StringSet.self, forKey: .stringSet)
             variations = try container.decodeIfPresent(Variations.self, forKey: .variations)
             substitutions = try container.decodeIfPresent([String: Substitution].self, forKey: .substitutions)
             // Like xcstringstool, require a value.
-            if stringUnit == nil && variations == nil {
+            if stringUnit == nil && stringSet == nil && variations == nil {
                 throw DecodingError.keyNotFound(
                     CodingKeys.stringUnit,
                     .init(codingPath: container.codingPath, debugDescription: "Missing value")
@@ -55,9 +57,31 @@ struct StringCatalog: Decodable, Sendable {
         var value: String
     }
 
+    struct StringSet: Decodable, Sendable {
+        var state: String
+        var values: [String]
+    }
+
     struct Variations: Decodable, Sendable {
         var plural: [String: Localization]?
         var device: [String: Localization]?
+
+        private enum CodingKeys: String, CodingKey {
+            case plural, device
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            plural = try container.decodeIfPresent([String: Localization].self, forKey: .plural)
+            device = try container.decodeIfPresent([String: Localization].self, forKey: .device)
+            // Like xcstringstool, reject these up front so that --dry-run fails too.
+            for (key, variant) in [plural, device].compactMap(\.self).joined() where variant.stringSet != nil {
+                throw StringCatalogDiagnostic("""
+                Found a string set nested in a variation, at variationKey '\(key)'. \
+                Variations cannot contain string sets.
+                """)
+            }
+        }
     }
 
     struct Substitution: Decodable, Sendable {
