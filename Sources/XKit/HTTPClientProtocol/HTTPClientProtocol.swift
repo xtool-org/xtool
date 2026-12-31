@@ -29,15 +29,21 @@ extension HTTPClientProtocol {
         _ request: HTTPRequest,
         body: HTTPBody? = nil
     ) async throws -> (response: HTTPResponse, body: HTTPBody?) {
+        // OpenAPI transports append the request's path and query to baseURL,
+        // so the base URL should only contain the scheme and authority.
+        guard let url = request.url,
+              var baseComponents = URLComponents(url: url, resolvingAgainstBaseURL: false)
+              else { throw HTTPRequestURLError(request: request) }
+        baseComponents.percentEncodedPath = ""
+        baseComponents.percentEncodedQuery = nil
+        baseComponents.percentEncodedFragment = nil
+        guard let baseURL = baseComponents.url
+              else { throw HTTPRequestURLError(request: request) }
         let transport = asOpenAPITransport
-        let request = request
-        var baseComponents = URLComponents()
-        baseComponents.scheme = request.scheme
-        baseComponents.host = request.authority
         return try await transport.send(
             request,
             body: body,
-            baseURL: baseComponents.url!,
+            baseURL: baseURL,
             operationID: "dummy"
         )
     }
@@ -67,7 +73,7 @@ extension HTTPClientProtocol {
             let errorBody = (try? await responseBody.collect()) ?? Data()
             throw HTTPResponseError(
                 method: request.method,
-                url: "\(request.scheme ?? "https")://\(request.authority ?? "")\(request.path ?? "")",
+                url: request.url?.absoluteString ?? "<bad URL>",
                 status: response.status,
                 // we don't use `decoding:as:` because we want to validate the UTF8
                 body: String(data: errorBody, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -102,6 +108,29 @@ extension HTTPBody {
             return data
         }
     }
+}
+
+public struct HTTPRequestURLError: Error, LocalizedError, Sendable, CustomStringConvertible {
+    public let method: HTTPRequest.Method
+    public let scheme: String?
+    public let authority: String?
+    public let path: String?
+
+    init(request: HTTPRequest) {
+        method = request.method
+        scheme = request.scheme
+        authority = request.authority
+        path = request.path
+    }
+
+    public var description: String {
+        """
+        \(method.rawValue) request has an invalid URL \
+        (scheme: \(scheme ?? "nil"), authority: \(authority ?? "nil"), path: \(path ?? "nil"))
+        """
+    }
+
+    public var errorDescription: String? { description }
 }
 
 public struct HTTPResponseError: Error, LocalizedError, Sendable, CustomStringConvertible {

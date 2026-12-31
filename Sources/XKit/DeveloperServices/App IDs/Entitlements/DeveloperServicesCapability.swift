@@ -99,6 +99,12 @@ extension AssociatedDomainsEntitlement: EntitlementWithCapability {
     }
 }
 
+extension AutoFillCredentialProviderEntitlement: EntitlementWithCapability {
+    var capability: DeveloperServicesCapability {
+        DeveloperServicesCapability(.autofillCredentialProvider, isFree: false)
+    }
+}
+
 extension HealthKitEntitlement: EntitlementWithCapability {
     var capability: DeveloperServicesCapability {
         DeveloperServicesCapability(.healthkit, isFree: true)
@@ -111,6 +117,12 @@ extension HomeKitEntitlement: EntitlementWithCapability {
     }
 }
 
+extension IncreasedMemoryLimitEntitlement: EntitlementWithCapability {
+    var capability: DeveloperServicesCapability {
+        DeveloperServicesCapability(rawName: "INCREASED_MEMORY_LIMIT", isFree: true)
+    }
+}
+
 extension InterAppAudioEntitlement: EntitlementWithCapability {
     var capability: DeveloperServicesCapability {
         DeveloperServicesCapability(.interAppAudio, isFree: true)
@@ -120,6 +132,12 @@ extension InterAppAudioEntitlement: EntitlementWithCapability {
 extension MultipathEntitlement: EntitlementWithCapability {
     var capability: DeveloperServicesCapability {
         DeveloperServicesCapability(.multipath, isFree: false)
+    }
+}
+
+extension NFCReaderSessionFormatsEntitlement: EntitlementWithCapability {
+    var capability: DeveloperServicesCapability {
+        DeveloperServicesCapability(.nfcTagReading, isFree: false)
     }
 }
 

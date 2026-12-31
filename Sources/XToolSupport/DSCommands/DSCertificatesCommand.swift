@@ -1,4 +1,5 @@
 import XUtils
+import XCLIUtils
 import Foundation
 import ArgumentParser
 import XKit
@@ -10,9 +11,65 @@ struct DSCertificatesCommand: AsyncParsableCommand {
         abstract: "Interact with certificates",
         subcommands: [
             DSCertificatesListCommand.self,
+            DSCertificatesRevokeCommand.self,
         ],
         defaultSubcommand: DSCertificatesListCommand.self
     )
+}
+
+struct DSCertificatesRevokeCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "revoke",
+        abstract: "Revoke certificates"
+    )
+
+    @Argument(help: "IDs of the certificates to revoke, as shown by `xtool ds certificates list`")
+    var ids: [String]
+
+    @Flag(name: [.short, .long], help: "Don't ask for confirmation")
+    var yes = false
+
+    func run() async throws {
+        let client = DeveloperAPIClient(auth: try AuthToken.saved().authData())
+
+        let certificates = try await DeveloperAPIPages(\.links.next) {
+            try await client.certificatesGetCollection().ok.body.json
+        }
+        .map(\.data)
+        .reduce(into: [], +=)
+        let certificatesByID = Dictionary(certificates.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        // resolve every ID before revoking anything, so a typo doesn't leave us half-done
+        let targets = try Array(Set(ids)).sorted().map {
+            try certificatesByID[$0].orThrow(Console.Error("No certificate with ID '\($0)'."))
+        }
+
+        d.out.print("The following certificates will be revoked:")
+        for certificate in targets {
+            d.out.print("- \(Self.describe(certificate))")
+        }
+
+        if !yes {
+            guard try await Console.confirm("Continue?") else { throw CancellationError() }
+        }
+
+        for certificate in targets {
+            _ = try await client.certificatesDeleteInstance(path: .init(id: certificate.id)).noContent
+            d.out.print("Revoked \(certificate.id)")
+        }
+    }
+
+    private static func describe(_ certificate: DeveloperServicesCertificate) -> String {
+        var parts: [String] = []
+        if let attributes = certificate.attributes {
+            if let name = attributes.name { parts.append(name) }
+            if let serialNumber = attributes.serialNumber { parts.append("serial \(serialNumber)") }
+            if let expirationDate = attributes.expirationDate {
+                parts.append("expires \(expirationDate.formatted(date: .abbreviated, time: .shortened))")
+            }
+        }
+        return parts.isEmpty ? certificate.id : "\(certificate.id): \(parts.joined(separator: ", "))"
+    }
 }
 
 struct DSCertificatesListCommand: AsyncParsableCommand {
