@@ -10,6 +10,8 @@ public struct Toolchain: Sendable {
     public var runtimeResourcePath: FilePath
     /// The compiler's default target triple, i.e. the host.
     public var hostTriple: String
+    /// The JSON output of `swift -print-target-info`.
+    public var targetInfo: Data
 }
 
 public struct ToolchainProvider: DependencyKey, Sendable {
@@ -56,17 +58,15 @@ public struct ToolchainProvider: DependencyKey, Sendable {
             }
             var paths: Paths
         }
+        let targetInfoData: Data
         let targetInfo: SwiftTargetInfo
         do {
-            let process = try await Subprocess.run(
+            targetInfoData = try await Subprocess.run(
                 .path(swiftTool),
                 arguments: ["-print-target-info"],
                 output: .data(limit: .max)
-            ).checkSuccess()
-            targetInfo = try JSONDecoder().decode(
-                SwiftTargetInfo.self,
-                from: process.standardOutput
-            )
+            ).checkSuccess().standardOutput
+            targetInfo = try JSONDecoder().decode(SwiftTargetInfo.self, from: targetInfoData)
         } catch {
             throw Console.Error("Failed to query Swift compiler info: \(error)")
         }
@@ -95,6 +95,7 @@ public struct ToolchainProvider: DependencyKey, Sendable {
             swiftVersion: swiftVersion,
             runtimeResourcePath: FilePath(runtimeResourcePath),
             hostTriple: targetInfo.target.triple,
+            targetInfo: targetInfoData,
         )
     }
 }

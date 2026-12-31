@@ -3,6 +3,7 @@ import Foundation
 import ArgumentParser
 import Dependencies
 import ConcurrencyExtras
+import NIOCore
 import NIOPosix
 import XUtils
 
@@ -155,8 +156,9 @@ package actor ProjserverClient {
     }
 
     func connect(to endpoint: ProjserverEndpoint) async throws -> ConnectedServer {
+        @Dependency(\.projserverConnectTimeout) var timeout
         let connection = try await ClientBootstrap(group: .singletonMultiThreadedEventLoopGroup)
-            .connectTimeout(.seconds(1))
+            .connectTimeout(TimeAmount(timeout))
             .connect(host: "127.0.0.1", port: endpoint.port) { ProjserverClientConnection.install(on: $0) }
         do {
             let hello = try await receiveHello(connection)
