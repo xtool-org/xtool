@@ -142,7 +142,7 @@
       "location" : "https://github.com/xtool-org/swift-build",
       "state" : {
         "branch" : "release/6.4.x",
-        "revision" : "dec355f118e1f66b5a42a837d5fca5b946b38f68"
+        "revision" : "a4d3d927bbc786dfb7ffe2fb55f7cf2c3f8a0503"
       }
     },
     {
