@@ -1,5 +1,5 @@
 {
-  "originHash" : "c933c0989735263f95910a647d94191887899f812cc025f6b119aa216e1bb645",
+  "originHash" : "11b16fa8318465e9001f25ac5378f37c4710825275c6e5cbd719f4dfc07c5568",
   "pins" : [
     {
       "identity" : "aexml",
@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/xtool-org/AssetKit",
       "state" : {
-        "revision" : "661f97b56dfe793079035150d7a697e817c09675",
-        "version" : "1.3.0"
+        "revision" : "4616522e7445448792ff46628513c985bcc841c6",
+        "version" : "1.4.0"
       }
     },
     {

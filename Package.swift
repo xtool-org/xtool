@@ -64,7 +64,7 @@ let package = Package(
         .package(url: "https://github.com/xtool-org/xtool-core", .upToNextMinor(from: "1.5.1")),
         .package(url: "https://github.com/xtool-org/SwiftyMobileDevice", .upToNextMinor(from: "1.7.0")),
         .package(url: "https://github.com/xtool-org/xtool-rs-libs", .upToNextMinor(from: "0.3.0")),
-        .package(url: "https://github.com/xtool-org/AssetKit", .upToNextMinor(from: "1.3.0")),
+        .package(url: "https://github.com/xtool-org/AssetKit", .upToNextMinor(from: "1.4.0")),
         .package(url: "https://github.com/xtool-org/swift-build", branch: "release/6.4.x"),
         .package(url: "https://github.com/xtool-org/swift-package-manager", branch: "release/6.4.x"),
 
