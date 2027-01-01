@@ -42,10 +42,11 @@ struct ProjectBuildOperation {
 
         Signposter.track("Build completed")
 
-        let xtoolDir = d.workingDirectory.appending(path: "xtool")
-        let output = xtoolDir.appending(path: installedProduct.lastPathComponent)
-        let staging = xtoolDir.appending(path: ".xtool-tmp/copy-stage")
-        try FileManager.default.atomicallyCopyItem(at: installedProduct, to: output, via: staging)
+        let layout = ProjectLayout(project: d.workingDirectory)
+        let output = layout.output.appending(path: installedProduct.lastPathComponent)
+        try FileManager.default.atomicallyCopyItem(at: installedProduct, to: output, via: layout.staging)
+        // the output directory may have been deleted since the project was loaded
+        layout.updateBuildLink()
 
         if verbose {
             d.out.print("Build completed.")

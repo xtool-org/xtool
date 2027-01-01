@@ -33,6 +33,8 @@ actor ProjectModel {
     private(set) var builds: [ConfiguredBuild.Parameters: SharedBuild] = [:]
     private var subscribers: [UUID: AsyncStream<Update>.Continuation] = [:]
     private var isClosed = false
+    /// Taken by the first load, and kept until we're closed: configured builds rely on their build output.
+    private var cacheLease: ProjectCache.Lease?
 
     struct Reload {
         let id = UUID()
@@ -127,11 +129,27 @@ actor ProjectModel {
                 $0.swiftPMPIFDumper.disableManifestSandbox = options.disableSandbox
                 $0.swiftPMPIFDumper.sourcePackagesDirectory = options.sourcePackagesDirectory
             } operation: {
-                await ProjectLoader.attempt(directory: directory)
+                do {
+                    try await self.prepareCache()
+                } catch {
+                    return ProjectLoader.Attempt(result: .failure(error), inputs: RecordedInputs())
+                }
+                return await ProjectLoader.attempt(directory: directory)
             }
             await self.finishReload(attempt)
         }
         reload = Reload(task: task, output: output)
+    }
+
+    /// Makes sure that the project's cache exists, and that nobody deletes it while we're using it.
+    private func prepareCache() async throws {
+        // reloads are serialized, so nobody else is doing this
+        if cacheLease == nil {
+            cacheLease = try await ProjectCache.lease(project: directory)
+            // this can take a while, and nothing depends on it
+            Task(priority: .background) { @concurrent in ProjectCache.pruneIfNeeded() }
+        }
+        try ProjectLayout(project: directory).prepare()
     }
 
     /// Waits for `reload` to finish, showing its output to the caller.
@@ -258,6 +276,8 @@ actor ProjectModel {
         for build in builds {
             await (try? build.task.value)?.close()
         }
+        cacheLease?.release()
+        cacheLease = nil
     }
 }
 

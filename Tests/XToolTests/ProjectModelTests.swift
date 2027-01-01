@@ -42,9 +42,9 @@ struct ProjectModelTests {
         #expect(try await model.snapshot().generation == 1)
 
         // the PIF refers to these
-        let output = root.appending(path: "xtool")
-        let generated = [".xtool-tmp/empty.c", ".xtool-tmp/App-App/Info.plist"].map { output.appending(path: $0) }
-        for (generation, deleted) in zip(2..., [output] + generated) {
+        let directory = ProjectLayout(project: root).generated
+        let generated = ["empty.c", "App-App/Info.plist"].map { directory.appending(path: $0) }
+        for (generation, deleted) in zip(2..., [directory] + generated) {
             try FileManager.default.removeItem(at: deleted)
             #expect(await model.isAffected(by: [(deleted.path, .deleted)]))
             #expect(try await model.snapshot().generation == generation)

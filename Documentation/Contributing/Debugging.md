@@ -11,7 +11,13 @@ Some environment variables that help with debugging. Use these as e.g. `XTL_FOO=
 ### Disk
 
 - `XTL_DEBUG_TMP`: Set to `1` to log details when xtool creates/destroys temporary directories.
-- `XTL_TMPDIR`: Control the location where xtool stores temporary directories. Must be an absolute path. We also respect `XDG_CACHE_HOME` on Linux.
+- `XTL_TMPDIR`: Control the location where xtool stores temporary directories and build output. Must be an absolute path. We also respect `XDG_CACHE_HOME` on Linux.
+
+Each project's build output (e.g. `DerivedData`) is stored outside the project, in `proj/<name>-<hash>` inside xtool's cache directory. The hash is based on the project's path, so if you move or copy a project then the next build starts from scratch. There's a symlink to the current location at `xtool/.xtool-tmp/build` in the project.
+
+Use `xtool dev clean` to delete a project's build output. xtool automatically deletes it if you haven't built the project in 30 days, or 7 days if the project no longer exists.
+
+Caches that don't depend on the project, like compiled SDK modules, are in `shared` inside xtool's cache directory. Every project uses these, so `xtool dev clean` leaves them alone. Use `xtool dev clean --all` to delete them, along with every project's build output.
 
 ### Building
 

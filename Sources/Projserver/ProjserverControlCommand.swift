@@ -58,12 +58,7 @@ struct ProjserverDownCommand: AsyncParsableCommand {
             try await ProjserverClient(options: serverOptions).shutdown()
             return
         }
-        try await withThrowingTaskGroup { group in
-            for client in ProjserverClient.allServers(options: serverOptions) {
-                group.addTask { try await client.shutdown() }
-            }
-            try await group.waitForAll()
-        }
+        try await ProjserverClient.shutdownAll(options: serverOptions)
     }
 }
 
@@ -138,18 +133,11 @@ struct ProjserverRunCommand: AsyncParsableCommand {
         let project = (project.map { URL(filePath: $0) } ?? d.workingDirectory).canonicalProjectDirectory
         let directory = d.projectCacheDirectory(for: project)
         let endpointURL = ProjserverClient.endpointURL(in: directory)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        // Keep the lock file in place so all contenders lock the same inode.
-        let lock = try XUtils.FileDescriptor.open(
-            FilePath(ProjserverClient.lockURL(in: directory).path),
-            .readWrite,
-            options: [.create, .closeOnExec],
-            permissions: [.ownerRead, .ownerWrite]
-        )
-        defer { try? lock.close() }
-        guard try lock.tryLock(mode: .exclusive) else {
+        let lockURL = ProjserverClient.lockURL(in: directory)
+        guard let lock = try XUtils.FileDescriptor.tryLockingFile(at: lockURL, mode: .exclusive) else {
             throw Console.Error("A project server is already running")
         }
+        defer { try? lock.unlockAndClose() }
         // If the last server crashed, don't let its endpoint be mistaken for ours while we start.
         try? FileManager.default.removeItem(at: endpointURL)
 

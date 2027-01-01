@@ -101,10 +101,6 @@ enum XToolProject {
             return ProjectSnapshot(project: self, basePIF: pif, schemes: .xcode(builder.schemeResolver), sources: sources)
         }
     }
-
-    static func derivedDataDirectory(projectDirectory: URL) -> URL {
-        projectDirectory.appending(path: "xtool/.xtool-tmp/DerivedData")
-    }
 }
 
 extension XToolProject.Base {

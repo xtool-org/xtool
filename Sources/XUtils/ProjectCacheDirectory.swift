@@ -8,6 +8,11 @@ extension DependencyValues {
         cacheDirectory.appending(path: "proj", directoryHint: .isDirectory)
     }
 
+    /// The directory containing caches that every project shares.
+    package var sharedCacheDirectory: URL {
+        cacheDirectory.appending(path: "shared", directoryHint: .isDirectory)
+    }
+
     /// Where xtool keeps its own state for the project in `project`, outside of the project itself.
     ///
     /// The directory is named after the project, to make it easy to identify, followed by a hash of

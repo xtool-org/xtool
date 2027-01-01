@@ -47,7 +47,8 @@ package actor ProjserverClient {
     }
 
     static func endpointURL(in directory: URL) -> URL { directory.appending(path: "projserver.json") }
-    static func lockURL(in directory: URL) -> URL { directory.appending(path: "projserver.lock") }
+    /// Locked by the project's server for as long as it's running.
+    package static func lockURL(in directory: URL) -> URL { directory.appending(path: "projserver.lock") }
 
     nonisolated var endpointURL: URL { Self.endpointURL(in: directory) }
     nonisolated var lockURL: URL { Self.lockURL(in: directory) }
@@ -61,6 +62,16 @@ package actor ProjserverClient {
         return directories.sorted { $0.path < $1.path }.compactMap { directory in
             guard let endpoint = try? ProjserverEndpoint.read(from: endpointURL(in: directory)) else { return nil }
             return ProjserverClient(options: options, project: URL(filePath: endpoint.project), directory: directory)
+        }
+    }
+
+    /// Shuts down every project's server, and waits for them to clean up.
+    package static func shutdownAll(options: ProjserverServerOptions) async throws {
+        try await withThrowingTaskGroup { group in
+            for client in allServers(options: options) {
+                group.addTask { try await client.shutdown() }
+            }
+            try await group.waitForAll()
         }
     }
 
@@ -237,7 +248,7 @@ package actor ProjserverClient {
     }
 
     /// Shuts down the server, if it's running, and waits for it to clean up.
-    func shutdown() async throws {
+    package func shutdown() async throws {
         let server: ConnectedServer
         switch try await findServer() {
         case .notRunning: return
@@ -411,14 +422,9 @@ package actor ProjserverClient {
     }
 
     private func lockIsAvailable() throws -> Bool {
-        let lock = try FileDescriptor.open(
-            FilePath(lockURL.path),
-            .readWrite,
-            options: [.create, .closeOnExec],
-            permissions: [.ownerRead, .ownerWrite]
-        )
-        defer { try? lock.close() }
-        return try lock.tryLock(mode: .exclusive)
+        guard let lock = try FileDescriptor.tryLockingFile(at: lockURL, mode: .exclusive) else { return false }
+        try lock.unlockAndClose()
+        return true
     }
 
     private func spawn() throws {

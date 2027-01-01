@@ -14,7 +14,7 @@ private let cacheDirectoryName = "sh.xtool"
 @Test func testsUseSafeSystemDirectories() {
     #expect(!FileManager.default.fileExists(atPath: d.systemDirectories.home.path))
     #expect(d.persistentDirectory.path.hasPrefix(d.systemDirectories.home.path))
-    #expect(d.systemDirectories.caches.lastPathComponent == "xtool-tests")
+    #expect(d.systemDirectories.caches.pathComponents.contains("xtool-tests"))
 }
 
 @Test func cacheDirectoryIsInsideCaches() {
