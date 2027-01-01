@@ -25,6 +25,15 @@ extension SwiftVersion {
     public var supportsSwiftBuild: Bool {
         self >= SwiftVersion(6, 4)
     }
+
+    /// Whether it's safe to cache what the compiler outputs.
+    var supportsCompilationCaching: Bool {
+        // TODO: Enable this check
+        // Before 6.5, the cache ignores changes to the implementations of macros, so their expansions can be outdated.
+        // See https://github.com/swiftlang/swift/pull/93167.
+        // self >= SwiftVersion(6, 5)
+        true
+    }
 }
 
 extension SwiftVersion: LosslessStringConvertible, CustomStringConvertible {

@@ -121,6 +121,34 @@ struct BuildScopeRequestTests {
         }
     }
 
+    @Test(.requiresXcode, arguments: [nil, "NO"] as [String?])
+    func cachesCompilationsUnlessTheProjectOptsOut(setting: String?) async throws {
+        let directory = try TemporaryDirectory(name: "BuildScopeRequestTests")
+        let root = directory.url.appending(path: "My App")
+        var settings = XPIF.BuildSettings()
+        settings[.SDKROOT] = "iphoneos"
+        if let setting { settings[single: "COMPILATION_CACHE_ENABLE_CACHING"] = setting }
+        let target = XPIF.BaseTarget.target(XPIF.Target(
+            id: "app", productType: .framework, name: "app", productName: "app",
+            buildConfigs: [.init(id: "app-debug", name: "Debug", settings: settings)]
+        ))
+        try await snapshot(root: root, targets: [target]).withConfiguredBuild(ConfiguredBuild.Parameters()) { build in
+            let parameters = try await build.baseRequest(for: .test(triple: "arm64-apple-ios")).parameters
+            let layout = ProjectLayout(project: root)
+            for compiler in ["CLANG", "SWIFT"] {
+                let isEnabled = try await build.swiftBuildSession.session.evaluateMacroAsBoolean(
+                    "\(compiler)_ENABLE_COMPILE_CACHE", level: .target("app"), buildParameters: parameters, overrides: nil
+                )
+                #expect(isEnabled == (setting == nil))
+                // these are split on spaces if we don't quote them correctly
+                let mappings = try await build.swiftBuildSession.session.evaluateMacroAsStringList(
+                    "\(compiler)_OTHER_PREFIX_MAPPINGS", level: .target("app"), buildParameters: parameters, overrides: nil
+                )
+                expectNoDifference(mappings, layout.prefixMap.map { "\($0.path)=\($0.prefix)" })
+            }
+        }
+    }
+
     private func snapshot(root: URL, targets: [XPIF.BaseTarget] = []) -> ProjectSnapshot {
         var projectSettings = XPIF.BuildSettings()
         projectSettings[.SDKROOT] = "auto"

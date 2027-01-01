@@ -17,7 +17,7 @@ Each project's build output (e.g. `DerivedData`) is stored outside the project, 
 
 Use `xtool dev clean` to delete a project's build output. xtool automatically deletes it if you haven't built the project in 30 days, or 7 days if the project no longer exists.
 
-Caches that don't depend on the project, like compiled SDK modules, are in `shared` inside xtool's cache directory. Every project uses these, so `xtool dev clean` leaves them alone. Use `xtool dev clean --all` to delete them, along with every project's build output.
+Caches that are independent of the project, like compiled SDK modules and LLVM CAS caches, are in `shared` inside xtool's cache directory. Every project uses these, so `xtool dev clean` leaves them alone. Use `xtool dev clean --all` to delete them, along with every project's build output.
 
 ### Building
 
