@@ -1,8 +1,12 @@
+import Dependencies
+import XInputTracking
 import Foundation
 private import XcodeProj
 
 extension XcodeWorkspace {
     public init(url: URL) throws {
+        @Dependency(\.inputRecorder) var inputRecorder
+        inputRecorder?.recordContents(url.appendingPathComponent("contents.xcworkspacedata").path)
         let workspace = try XCWorkspace(pathString: url.path)
         self.init(workspace.data, url: url)
     }

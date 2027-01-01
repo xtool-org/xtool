@@ -8,8 +8,16 @@
 
 #include <stdlib.h>
 #include <string.h>
+// The OpenSSL XCFramework (used on Darwin) spells its headers `OpenSSL/`, while system
+// OpenSSL (used elsewhere) spells them `openssl/`. The lowercase spelling only finds the
+// framework on case-insensitive filesystems, which breaks building for Darwin from Linux.
+#if __has_include(<OpenSSL/pkcs7.h>)
+#include <OpenSSL/pkcs7.h>
+#include <OpenSSL/bio.h>
+#else
 #include <openssl/pkcs7.h>
 #include <openssl/bio.h>
+#endif
 #include "mobileprovision.h"
 
 struct mobileprovision {

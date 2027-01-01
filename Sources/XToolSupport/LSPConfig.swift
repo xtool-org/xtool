@@ -1,6 +1,5 @@
 import XUtils
 import Foundation
-import PackLib
 
 enum LSPConfig {
     static let bsp: (String, String) = (
@@ -27,31 +26,31 @@ enum LSPConfig {
         """
     )
 
+    /// Ensures that `d.workingDirectory` is set up for IDE support.
     nonisolated(nonsending) static func tryEnsure(
         using schema: PackSchema,
-        quiet: Bool = false,
-        currentDirectory directory: URL = URL(filePath: FileManager.default.currentDirectoryPath)
+        quiet: Bool = false
     ) async {
         do {
-            try await ensure(using: schema, quiet: quiet, currentDirectory: directory)
+            try await ensure(using: schema, quiet: quiet)
         } catch {
             d.out.print("warning: failed to validate LSP configuration: \(error)")
         }
     }
 
+    /// Ensures that `d.workingDirectory` is set up for IDE support.
     nonisolated(nonsending) static func ensure(
         using schema: PackSchema,
-        quiet: Bool = false,
-        currentDirectory directory: URL = URL(filePath: FileManager.default.currentDirectoryPath)
+        quiet: Bool = false
     ) async throws {
         if schema.skipLSP == true {
             return
         }
 
-        if try await SwiftVersion.current.supportsSwiftBuild {
-            try await ensure(primary: bsp, secondary: legacyLSP, quiet: quiet, currentDirectory: directory)
+        if try await d.toolchain.swiftVersion.supportsSwiftBuild {
+            try await ensure(primary: bsp, secondary: legacyLSP, quiet: quiet)
         } else {
-            try await ensure(primary: legacyLSP, secondary: bsp, quiet: quiet, currentDirectory: directory)
+            try await ensure(primary: legacyLSP, secondary: bsp, quiet: quiet)
         }
     }
 
@@ -59,9 +58,9 @@ enum LSPConfig {
     private nonisolated(nonsending) static func ensure(
         primary: (String, String),
         secondary: (String, String),
-        quiet: Bool,
-        currentDirectory directory: URL
+        quiet: Bool
     ) async throws {
+        let directory = d.workingDirectory
         let primaryURL = directory.appendingPathComponent(primary.0)
         if FileManager.default.fileExists(atPath: primaryURL.path) {
             return

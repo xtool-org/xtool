@@ -11,7 +11,15 @@ Some environment variables that help with debugging. Use these as e.g. `XTL_FOO=
 ### Disk
 
 - `XTL_DEBUG_TMP`: Set to `1` to log details when xtool creates/destroys temporary directories.
-- `XTL_TMPDIR`: Control the location where xtool stores temporary directories. We also respect `XDG_CACHE_HOME` on Linux.
+- `XTL_TMPDIR`: Control the location where xtool stores temporary directories. Must be an absolute path. We also respect `XDG_CACHE_HOME` on Linux.
+
+### Building
+
+- `XTL_ENV_<NAME>`: Builds don't inherit your shell environment. xtool hardcodes some env vars (like `PATH`) and forwards only a few others (like `HOME`). Set `XTL_ENV_<NAME>=<value>` to forward `<NAME>=<value>`. E.g. `XTL_ENV_FOO=BAR` sets `FOO=BAR` during the build, so that build scripts and package manifests have access to it.
+
+### Project server
+
+- `XTL_IDLE_TIMEOUT`: A project server will exit if it's idle (without clients) for this many seconds. Set to `0` to never exit. Default: 3 hours.
 
 ### Networking
 

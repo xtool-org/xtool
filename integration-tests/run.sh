@@ -42,8 +42,8 @@ mkdir /testroot
 cd /testroot
 export XDG_CONFIG_HOME="/testroot/config"
 
-echo "Installing SDK"
-xtool sdk install --slim "$XTL_TEST_XCODE_APP"
+echo "Installing Xcode"
+xtool xcode install --symlink "$XTL_TEST_XCODE_APP"
 
 echo "Running tests..."
 bats "$project_dir/integration-tests/suite"

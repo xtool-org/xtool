@@ -1,3 +1,5 @@
+import Dependencies
+import XInputTracking
 import Foundation
 private import XcodeProj
 @_exported import XcodeProjectFormat
@@ -52,13 +54,18 @@ public struct XcodeProject: Equatable, Sendable {
         let url = url.standardizedFileURL.resolvingSymlinksInPath()
         self.url = url
         let xcprojURL = url.appending(path: "project.xcproj")
-        lazy var pbxprojURL = url.appending(path: "project.pbxproj")
+        let pbxprojURL = url.appending(path: "project.pbxproj")
+        @Dependency(\.inputRecorder) var recorder
+        recorder?.recordProbe(xcprojURL.path)
         if FileManager.default.fileExists(atPath: xcprojURL.path) {
-            let data = try Data(contentsOf: xcprojURL)
+            let data = try Self.readRecordingContents(xcprojURL)
             self.project = try XCSchema.Project(jsonRepresentation: data)
             self.format = .xcproj
-        } else if FileManager.default.fileExists(atPath: pbxprojURL.path) {
-            let data = try Data(contentsOf: pbxprojURL)
+            return
+        }
+        recorder?.recordProbe(pbxprojURL.path)
+        if FileManager.default.fileExists(atPath: pbxprojURL.path) {
+            let data = try Self.readRecordingContents(pbxprojURL)
             let pbxproj = try PBXProj(data: data)
             self.project = try XCSchema.Project(jsonRepresentation: pbxproj.xcprojData())
             self.projectDirPath = try pbxproj.rootProject()?.projectDirPath ?? ""
@@ -66,6 +73,13 @@ public struct XcodeProject: Equatable, Sendable {
         } else {
             throw Errors.missingProjectFile(url.path)
         }
+    }
+
+    private static func readRecordingContents(_ url: URL) throws -> Data {
+        let data = Result { try Data(contentsOf: url) }
+        @Dependency(\.inputRecorder) var recorder
+        recorder?.recordContents(url.path, data: try? data.get())
+        return try data.get()
     }
 
     /// Sets the format in which the project should be serialized.

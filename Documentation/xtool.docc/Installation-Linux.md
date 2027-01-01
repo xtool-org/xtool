@@ -121,7 +121,7 @@ Choice (0-1):
 
 Once you select a login mode, you'll be asked to provide the corresponding credentials (API key or email+password+2FA). Needless to say, *your credentials are only sent to Apple* and nobody else (feel free to build xtool from source and check!)
 
-### 3. Configure xtool: SDK
+### 3. Configure xtool: Xcode
 
 After you're logged in, you'll be asked to provide the path to the `Xcode.xip` file you downloaded earlier.
 
@@ -131,14 +131,17 @@ Choice (0-1): 0
 Path to Xcode.xip:
 ```
 
-Enter the path (for example `~/Downloads/Xcode_27.1.xip`) and hit enter. xtool will extract the Xcode XIP to generate and install an iOS Swift SDK for you.
+Enter the path (for example `~/Downloads/Xcode_27.1.xip`) and hit enter. xtool will extract Xcode into its data directory.
 
 Confirm that it worked:
 
 ```bash
-swift sdk list
-# darwin
+xtool xcode status
+# Xcode status: installed
+# ...
 ```
+
+> Tip: If you already have an extracted copy of `Xcode.app`, you can point xtool to it with `xtool xcode install --symlink /path/to/Xcode.app` (or `--hardlink`) to avoid making a copy. Alternatively, set `XTL_XCODE_APP` to the path of `Xcode.app` and xtool will use it directly.
 
 ## Next steps
 

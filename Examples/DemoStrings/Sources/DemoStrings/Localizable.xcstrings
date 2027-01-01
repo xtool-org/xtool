@@ -1,0 +1,98 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "%lld items" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld item" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld items" } }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld élément" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld éléments" } }
+            }
+          }
+        }
+      }
+    },
+    "birds_in_trees" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : { "state" : "translated", "value" : "%#@birds@ in %#@trees@" },
+          "substitutions" : {
+            "birds" : {
+              "argNum" : 1,
+              "formatSpecifier" : "lld",
+              "variations" : {
+                "plural" : {
+                  "one" : { "stringUnit" : { "state" : "translated", "value" : "%arg bird" } },
+                  "other" : { "stringUnit" : { "state" : "translated", "value" : "%arg birds" } }
+                }
+              }
+            },
+            "trees" : {
+              "argNum" : 2,
+              "formatSpecifier" : "lld",
+              "variations" : {
+                "plural" : {
+                  "one" : { "stringUnit" : { "state" : "translated", "value" : "%arg tree" } },
+                  "other" : { "stringUnit" : { "state" : "translated", "value" : "%arg trees" } }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "farewell" : {
+      "comment" : "Shown when the demo finishes",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Goodbye" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Au revoir" } }
+      }
+    },
+    "greeting" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Hello, %@!" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Bonjour, %@ !" } }
+      }
+    },
+    "Hello" : {
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Hallo" } },
+        "fr" : { "stringUnit" : { "state" : "translated", "value" : "Bonjour" } }
+      }
+    },
+    "item_count" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld item" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld items" } }
+            }
+          }
+        },
+        "fr" : {
+          "variations" : {
+            "plural" : {
+              "one" : { "stringUnit" : { "state" : "translated", "value" : "%lld élément" } },
+              "other" : { "stringUnit" : { "state" : "translated", "value" : "%lld éléments" } }
+            }
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

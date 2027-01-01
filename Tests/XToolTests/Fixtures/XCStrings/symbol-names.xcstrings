@@ -1,0 +1,372 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    " space": {
+      "extractionState": "manual"
+    },
+    "$x": {
+      "extractionState": "manual"
+    },
+    "-leading": {
+      "extractionState": "manual"
+    },
+    ".dot": {
+      "extractionState": "manual"
+    },
+    "1a2b": {
+      "extractionState": "manual"
+    },
+    "A": {
+      "extractionState": "manual"
+    },
+    "ABCdef": {
+      "extractionState": "manual"
+    },
+    "Any": {
+      "extractionState": "manual"
+    },
+    "HTTPServer": {
+      "extractionState": "manual"
+    },
+    "Hello, World!": {
+      "extractionState": "manual"
+    },
+    "Int": {
+      "extractionState": "manual"
+    },
+    "MixedCASE word": {
+      "extractionState": "manual"
+    },
+    "Protocol": {
+      "extractionState": "manual"
+    },
+    "Self": {
+      "extractionState": "manual"
+    },
+    "String": {
+      "extractionState": "manual"
+    },
+    "Type2": {
+      "extractionState": "manual"
+    },
+    "URLs": {
+      "extractionState": "manual"
+    },
+    "_": {
+      "extractionState": "manual"
+    },
+    "__double": {
+      "extractionState": "manual"
+    },
+    "a$b": {
+      "extractionState": "manual"
+    },
+    "a'b": {
+      "extractionState": "manual"
+    },
+    "a1B": {
+      "extractionState": "manual"
+    },
+    "a_b": {
+      "extractionState": "manual"
+    },
+    "ab1": {
+      "extractionState": "manual"
+    },
+    "ab__cd": {
+      "extractionState": "manual"
+    },
+    "abc123def": {
+      "extractionState": "manual"
+    },
+    "actor": {
+      "extractionState": "manual"
+    },
+    "any": {
+      "extractionState": "manual"
+    },
+    "as": {
+      "extractionState": "manual"
+    },
+    "associatedtype": {
+      "extractionState": "manual"
+    },
+    "async": {
+      "extractionState": "manual"
+    },
+    "await": {
+      "extractionState": "manual"
+    },
+    "borrowing": {
+      "extractionState": "manual"
+    },
+    "break": {
+      "extractionState": "manual"
+    },
+    "case": {
+      "extractionState": "manual"
+    },
+    "catch": {
+      "extractionState": "manual"
+    },
+    "consuming": {
+      "extractionState": "manual"
+    },
+    "continue": {
+      "extractionState": "manual"
+    },
+    "convenience": {
+      "extractionState": "manual"
+    },
+    "copy": {
+      "extractionState": "manual"
+    },
+    "defer": {
+      "extractionState": "manual"
+    },
+    "deinit": {
+      "extractionState": "manual"
+    },
+    "didSet": {
+      "extractionState": "manual"
+    },
+    "discard": {
+      "extractionState": "manual"
+    },
+    "do": {
+      "extractionState": "manual"
+    },
+    "dynamic": {
+      "extractionState": "manual"
+    },
+    "each": {
+      "extractionState": "manual"
+    },
+    "else": {
+      "extractionState": "manual"
+    },
+    "enum": {
+      "extractionState": "manual"
+    },
+    "extension": {
+      "extractionState": "manual"
+    },
+    "fallthrough": {
+      "extractionState": "manual"
+    },
+    "false": {
+      "extractionState": "manual"
+    },
+    "fileprivate": {
+      "extractionState": "manual"
+    },
+    "final": {
+      "extractionState": "manual"
+    },
+    "for": {
+      "extractionState": "manual"
+    },
+    "func": {
+      "extractionState": "manual"
+    },
+    "get": {
+      "extractionState": "manual"
+    },
+    "guard": {
+      "extractionState": "manual"
+    },
+    "iOS version": {
+      "extractionState": "manual"
+    },
+    "if": {
+      "extractionState": "manual"
+    },
+    "import": {
+      "extractionState": "manual"
+    },
+    "in": {
+      "extractionState": "manual"
+    },
+    "indirect": {
+      "extractionState": "manual"
+    },
+    "infix": {
+      "extractionState": "manual"
+    },
+    "init": {
+      "extractionState": "manual"
+    },
+    "inout": {
+      "extractionState": "manual"
+    },
+    "internal": {
+      "extractionState": "manual"
+    },
+    "is": {
+      "extractionState": "manual"
+    },
+    "isEnabled": {
+      "extractionState": "manual"
+    },
+    "isolated": {
+      "extractionState": "manual"
+    },
+    "lazy": {
+      "extractionState": "manual"
+    },
+    "left": {
+      "extractionState": "manual"
+    },
+    "let": {
+      "extractionState": "manual"
+    },
+    "macro": {
+      "extractionState": "manual"
+    },
+    "mutating": {
+      "extractionState": "manual"
+    },
+    "myURL": {
+      "extractionState": "manual"
+    },
+    "nil": {
+      "extractionState": "manual"
+    },
+    "none": {
+      "extractionState": "manual"
+    },
+    "nonisolated": {
+      "extractionState": "manual"
+    },
+    "nonmutating": {
+      "extractionState": "manual"
+    },
+    "open": {
+      "extractionState": "manual"
+    },
+    "operator": {
+      "extractionState": "manual"
+    },
+    "optional": {
+      "extractionState": "manual"
+    },
+    "override": {
+      "extractionState": "manual"
+    },
+    "package": {
+      "extractionState": "manual"
+    },
+    "postfix": {
+      "extractionState": "manual"
+    },
+    "precedencegroup": {
+      "extractionState": "manual"
+    },
+    "prefix": {
+      "extractionState": "manual"
+    },
+    "private": {
+      "extractionState": "manual"
+    },
+    "protocol": {
+      "extractionState": "manual"
+    },
+    "public": {
+      "extractionState": "manual"
+    },
+    "repeat": {
+      "extractionState": "manual"
+    },
+    "required": {
+      "extractionState": "manual"
+    },
+    "rethrows": {
+      "extractionState": "manual"
+    },
+    "return": {
+      "extractionState": "manual"
+    },
+    "right": {
+      "extractionState": "manual"
+    },
+    "selfie": {
+      "extractionState": "manual"
+    },
+    "set": {
+      "extractionState": "manual"
+    },
+    "some": {
+      "extractionState": "manual"
+    },
+    "static": {
+      "extractionState": "manual"
+    },
+    "struct": {
+      "extractionState": "manual"
+    },
+    "subscript": {
+      "extractionState": "manual"
+    },
+    "super": {
+      "extractionState": "manual"
+    },
+    "switch": {
+      "extractionState": "manual"
+    },
+    "throw": {
+      "extractionState": "manual"
+    },
+    "throws": {
+      "extractionState": "manual"
+    },
+    "true": {
+      "extractionState": "manual"
+    },
+    "try": {
+      "extractionState": "manual"
+    },
+    "type": {
+      "extractionState": "manual"
+    },
+    "typealias": {
+      "extractionState": "manual"
+    },
+    "types": {
+      "extractionState": "manual"
+    },
+    "unowned": {
+      "extractionState": "manual"
+    },
+    "var": {
+      "extractionState": "manual"
+    },
+    "weak": {
+      "extractionState": "manual"
+    },
+    "where": {
+      "extractionState": "manual"
+    },
+    "while": {
+      "extractionState": "manual"
+    },
+    "willSet": {
+      "extractionState": "manual"
+    },
+    "word_ID": {
+      "extractionState": "manual"
+    },
+    "x\ny": {
+      "extractionState": "manual"
+    },
+    "x!y": {
+      "extractionState": "manual"
+    },
+    "ÜBER": {
+      "extractionState": "manual"
+    },
+    "über": {
+      "extractionState": "manual"
+    }
+  },
+  "version": "1.0"
+}

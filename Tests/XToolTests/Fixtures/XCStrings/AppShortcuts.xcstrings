@@ -1,0 +1,29 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "Open ${applicationName}": {
+      "extractionState": "extracted_with_value",
+      "localizations": {
+        "en": {
+          "stringSet": {
+            "state": "new",
+            "values": ["Open ${applicationName}"]
+          }
+        },
+        "fr": {
+          "stringSet": {
+            "state": "translated",
+            "values": ["Ouvrir ${applicationName}", "Lancer ${applicationName}"]
+          }
+        },
+        "ja": {
+          "stringSet": {
+            "state": "translated",
+            "values": ["${applicationName}を開く"]
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

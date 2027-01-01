@@ -2,16 +2,17 @@ import Foundation
 import Testing
 import Dependencies
 import XKit
+import XUtils
 
 struct DirectoryStorageTests {
     private let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("DirectoryStorageTests-\(UUID().uuidString)")
 
-    private var dataDirectory: URL { root.appendingPathComponent("data") }
+    private var dataDirectory: URL { root.appendingPathComponent(".config/xtool/data") }
 
     private func withStorage<T>(_ body: (DirectoryStorage) throws -> T) rethrows -> T {
         try withDependencies {
-            $0.persistentDirectory = root
+            $0.systemDirectories.home = root
         } operation: {
             try body(DirectoryStorage())
         }
