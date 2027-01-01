@@ -22,17 +22,25 @@ public struct XcodeScheme: Sendable {
     public let buildTargets: [TargetReference]
     public let runnable: TargetReference?
     public let buildImplicitDependencies: Bool
+    /// The build configuration of the scheme's Run (`LaunchAction`) action, if present.
+    public let launchConfiguration: String?
+    /// The build configuration of the scheme's Archive (`ArchiveAction`) action, if present.
+    public let archiveConfiguration: String?
 
     public init(
         name: String,
         buildTargets: [TargetReference],
         runnable: TargetReference?,
         buildImplicitDependencies: Bool = true,
+        launchConfiguration: String? = nil,
+        archiveConfiguration: String? = nil,
     ) {
         self.name = name
         self.buildTargets = buildTargets
         self.runnable = runnable
         self.buildImplicitDependencies = buildImplicitDependencies
+        self.launchConfiguration = launchConfiguration
+        self.archiveConfiguration = archiveConfiguration
     }
 
     /// Finds shared schemes and the current user's schemes in the supplied containers.
@@ -87,6 +95,8 @@ public struct XcodeScheme: Sendable {
             .filter { $0.buildFor.contains(.running) }
             .map { try reference($0.buildableReference) }
         buildImplicitDependencies = scheme.buildAction?.buildImplicitDependencies ?? true
+        launchConfiguration = scheme.launchAction.flatMap { $0.buildConfiguration.isEmpty ? nil : $0.buildConfiguration }
+        archiveConfiguration = scheme.archiveAction.flatMap { $0.buildConfiguration.isEmpty ? nil : $0.buildConfiguration }
         if let runnable = scheme.launchAction?.runnable {
             guard runnable is XCScheme.BuildableProductRunnable, let target = runnable.buildableReference else {
                 throw SchemeError("Scheme '\(name)' does not launch a target product.")
@@ -125,10 +135,12 @@ public struct XcodeScheme: Sendable {
                 buildImplicitDependencies: buildImplicitDependencies,
             ),
             testAction: XCScheme.TestAction(buildConfiguration: "Debug", macroExpansion: nil),
-            launchAction: XCScheme.LaunchAction(runnable: runnable, buildConfiguration: "Debug"),
+            launchAction: XCScheme.LaunchAction(runnable: runnable, buildConfiguration: launchConfiguration ?? "Debug"),
             profileAction: XCScheme.ProfileAction(runnable: runnable, buildConfiguration: "Release"),
             analyzeAction: XCScheme.AnalyzeAction(buildConfiguration: "Debug"),
-            archiveAction: XCScheme.ArchiveAction(buildConfiguration: "Release", revealArchiveInOrganizer: true),
+            archiveAction: XCScheme.ArchiveAction(
+                buildConfiguration: archiveConfiguration ?? "Release", revealArchiveInOrganizer: true
+            ),
         )
         let directory = container.appending(
             path: shared ? "xcshareddata/xcschemes" : "xcuserdata/\(NSUserName()).xcuserdatad/xcschemes",
