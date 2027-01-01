@@ -286,7 +286,7 @@
       "location" : "https://github.com/xtool-org/swift-llbuild.git",
       "state" : {
         "branch" : "release/6.4.x",
-        "revision" : "cb8b25e399e8f2fa82c5894736def23bea5dceb3"
+        "revision" : "db2c17440c8d11c70b9ed7cb3d02c8bb1952725c"
       }
     },
     {
