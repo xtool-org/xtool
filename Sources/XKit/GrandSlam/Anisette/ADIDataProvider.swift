@@ -247,6 +247,9 @@ public struct ADIDataProvider: AnisetteDataProvider {
     private func serialNumber() -> String {
         if let override = ProcessInfo.processInfo.environment[DeviceSerialNumber.overrideEnvironmentKey],
            DeviceSerialNumber.isValid(override) {
+            // persist it so later commands (without the variable) keep presenting
+            // the same serial until `xtool auth logout --reset-2fa`
+            try? storage.setString(override, forKey: Self.serialNumberKey)
             return override
         }
         if let stored = try? storage.string(forKey: Self.serialNumberKey),
