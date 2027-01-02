@@ -113,6 +113,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
     private static let providerIDKey = "XTLADIProviderID"
     private static let provisioningKey = "XTLProvisioningInfo"
     private static let routingInfoKey = "XTLRoutingInfo"
+    private static let serialNumberKey = "XTLSerialNumber"
 
     private struct GSARequest<T: Encodable>: Encodable {
         let header: [String: String] = [:]
@@ -238,10 +239,27 @@ public struct ADIDataProvider: AnisetteDataProvider {
     public func resetProvisioning() {
         try? storage.setData(nil, forKey: Self.provisioningKey)
         try? storage.setString(nil, forKey: Self.routingInfoKey)
+        // a new pseudo-device gets a new serial number too
+        try? storage.setString(nil, forKey: Self.serialNumberKey)
+    }
+
+    /// This install's pseudo-Mac serial number, generated and stored on first use.
+    private func serialNumber() -> String {
+        if let override = ProcessInfo.processInfo.environment[DeviceSerialNumber.overrideEnvironmentKey],
+           DeviceSerialNumber.isValid(override) {
+            return override
+        }
+        if let stored = try? storage.string(forKey: Self.serialNumberKey),
+           DeviceSerialNumber.isValid(stored) {
+            return stored
+        }
+        let serial = DeviceSerialNumber.random()
+        try? storage.setString(serial, forKey: Self.serialNumberKey)
+        return serial
     }
 
     private static var providerID: String? {
-        "mac-omnisette-v2"
+        "mac-omnisette-v3"
     }
 
     public var providerID: String? { Self.providerID }
@@ -285,6 +303,7 @@ public struct ADIDataProvider: AnisetteDataProvider {
             deviceID: localUserUID.uuidString,
             clientInfo: clientInfo.clientInfo,
             akdUserAgent: clientInfo.akdUserAgent,
+            serialNumber: serialNumber(),
         )
     }
 
